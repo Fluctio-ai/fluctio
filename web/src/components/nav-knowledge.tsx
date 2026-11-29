@@ -19,6 +19,7 @@ import {
   LightbulbIcon,
   LinkIcon,
   StickyNoteIcon,
+  TelescopeIcon,
   WorkflowIcon,
 } from "lucide-react";
 import { useT } from "@/lib/i18n";
@@ -103,6 +104,7 @@ export function NavKnowledge({ agentId }: { agentId: string | null }) {
     router.prefetch(`/agents/${agentId}/knowledge/`);
     router.prefetch(`/agents/${agentId}/wiki/`);
     router.prefetch(`/agents/${agentId}/workflows/`);
+    router.prefetch(`/agents/${agentId}/research/`);
   }, [agentId, router]);
 
   if (!agentId) return null;
@@ -123,6 +125,7 @@ export function NavKnowledge({ agentId }: { agentId: string | null }) {
     { title: t("knowledge.cards"), url: `/agents/${agentId}/knowledge/cards/`, icon: LayersIcon },
     { title: t("nav.knowledge.wiki"), url: `/agents/${agentId}/wiki/`, icon: BookMarkedIcon },
     { title: t("nav.workflow"), url: `/agents/${agentId}/workflows/`, icon: WorkflowIcon },
+    { title: t("nav.research"), url: `/agents/${agentId}/research/`, icon: TelescopeIcon },
   ];
 
   return (

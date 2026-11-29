@@ -4082,3 +4082,86 @@ export async function resumeWorkflowStream(
     }
   }
 }
+
+// --- Research canvas (specs/research-canvas/SPEC.md): per-agent
+// knowledge-map explorations. Nodes form a tree via parentId; turns run
+// async server-side, so the canvas polls getResearchTree while any node
+// is still "running". ---
+
+export interface ResearchSummary {
+  id: string;
+  agent_id: string;
+  title: string;
+  question: string;
+  created_at: string;
+  updated_at: string;
+  node_count: number;
+}
+
+export type ResearchNodeStatus = "running" | "done" | "failed";
+
+export interface ResearchNodeRow {
+  id: string;
+  research_id: string;
+  agent_id: string;
+  parent_id: string;
+  question: string;
+  answer_md: string;
+  options_json: string;
+  sources_json: string;
+  status: ResearchNodeStatus;
+  error: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export async function listResearches(agentId: string): Promise<ResearchSummary[]> {
+  const res = await apiFetch(`/api/agents/${agentId}/research`);
+  if (!res.ok) return [];
+  const data = await res.json();
+  return data.researches || [];
+}
+
+export async function createResearch(agentId: string, question: string): Promise<{ ok: boolean; nodeId?: string; research?: { id: string }; error?: string }> {
+  const res = await apiFetch(`/api/agents/${agentId}/research`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ question }),
+  });
+  return res.json();
+}
+
+export async function getResearchTree(
+  agentId: string,
+  researchId: string,
+): Promise<{ research: ResearchSummary; nodes: ResearchNodeRow[] } | null> {
+  const res = await apiFetch(`/api/agents/${agentId}/research/${encodeURIComponent(researchId)}`);
+  if (!res.ok) return null;
+  const data = await res.json();
+  return { research: data.research, nodes: data.nodes || [] };
+}
+
+export async function deleteResearch(agentId: string, researchId: string): Promise<boolean> {
+  const res = await apiFetch(
+    `/api/agents/${agentId}/research/${encodeURIComponent(researchId)}`,
+    { method: "DELETE" },
+  );
+  return res.ok;
+}
+
+export async function createResearchNode(
+  agentId: string,
+  researchId: string,
+  parentId: string,
+  question: string,
+): Promise<{ ok: boolean; nodeId?: string; error?: string }> {
+  const res = await apiFetch(
+    `/api/agents/${agentId}/research/${encodeURIComponent(researchId)}/nodes`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ parentId, question }),
+    },
+  );
+  return res.json();
+}
