@@ -1,75 +1,141 @@
 "use client";
 
 // Research canvas (specs/research-canvas/SPEC.md): renders a research
-// knowledge map — one node per retrieval-grounded Q&A, edges parent→child.
-// Deliberately a light custom SVG+div tree (a research tree is tens of
-// nodes): no vis-network/Pixi dependency, pointer-drag pan + wheel zoom.
-// The detail drawer rides on ChatMarkdown so answers render exactly like
-// chat bubbles.
+// knowledge map as an answer-card tree — answer cards ARE the canvas (the
+// question sits in a row above each card), and not-yet-expanded follow-up
+// options render as pills in the child column (click spawns a child in
+// place). Deliberately a light custom SVG+div tree (a research tree is tens
+// of nodes): no vis-network/Pixi dependency, pointer-drag pan + cursor-
+// anchored wheel zoom over a functional dot-grid backdrop. The detail
+// drawer rides on ChatMarkdown so answers render exactly like chat bubbles.
 
 import * as React from "react";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
-import { Loader2, Minus, Plus, Send, X } from "lucide-react";
+import {
+  ChevronsRightIcon,
+  Loader2,
+  Minus,
+  Plus,
+  RotateCcwIcon,
+  Send,
+  X,
+} from "lucide-react";
 import { cn } from "@/lib/utils";
 import { ChatMarkdown } from "@/components/chat-markdown";
-import { useT } from "@/lib/i18n";
+import { useLocale, useT } from "@/lib/i18n";
+import { formatListTime } from "@/lib/time";
 import type { ResearchNodeRow } from "@/lib/api";
 
-const NODE_W = 224;
-const NODE_H = 96;
+// Pinned by zhiduoshao-measured layout: cards grow left→right by depth,
+// children top-align with the parent card's top edge (the question row
+// lives outside the card, so card top is the alignment datum).
+const CARD_W = 380;
 const COL_GAP = 72;
-const ROW_GAP = 28;
+const ROW_GAP = 16;
+const Q_ROW_H = 28; // question row height above each card
+const EDGE_DY = 27; // edge anchor: 27px below card top on both ends
+const PILL_H = 44;  // unexpanded follow-up pill
 
-interface Positioned {
-  node: ResearchNodeRow;
-  x: number;
-  y: number;
+type LayoutItem =
+  | { kind: "card"; node: ResearchNodeRow; x: number; y: number; h: number }
+  | { kind: "pill"; parentId: string; question: string; x: number; y: number };
+
+// estHeight estimates a card's laid-out height from its content — the pure
+// layout pass needs a number before render. Rough char-based line estimate
+// (≈34 chars/line at 14px in a 380-16*2px column), clamped 140–600. The
+// rendered card is fixed to this height, so the answer area scrolls inside
+// instead of ever overlapping the next row.
+function estHeight(node: ResearchNodeRow): number {
+  if (node.status === "running") return 56;
+  if (node.status === "failed") {
+    return 32 + Math.min(4, Math.max(1, Math.ceil(node.error.length / 34))) * 20;
+  }
+  const lines = Math.max(2, Math.ceil(node.answer_md.length / 34));
+  return Math.min(600, Math.max(140, 32 + lines * 21 + 36));
 }
 
-// layoutResearchTree places nodes by depth (x = column) and breadth order
-// (y = row within the column), parents centered-ish above children by
-// simple row stacking — deterministic and good enough at tens of nodes.
-export function layoutResearchTree(nodes: ResearchNodeRow[]): Positioned[] {
+// layoutTree places cards by depth (x = column) top-aligned to their
+// parent's card top, with a per-column cursor preventing overlap. Pills are
+// layout items too: for every done node, each options_json text that has no
+// matching child yet becomes a pill in the next column, after that parent's
+// real children. Orphans/cycles fall back to a trailing column (same as the
+// old BFS fallback). Deterministic, pure, good enough at tens of nodes.
+export function layoutTree(nodes: ResearchNodeRow[]): LayoutItem[] {
   const byId = new Map(nodes.map((n) => [n.id, n]));
+  const childrenOf = new Map<string, ResearchNodeRow[]>();
+  const roots: ResearchNodeRow[] = [];
+  for (const n of nodes) {
+    if (n.parent_id && byId.has(n.parent_id)) {
+      const list = childrenOf.get(n.parent_id);
+      if (list) list.push(n);
+      else childrenOf.set(n.parent_id, [n]);
+    } else {
+      roots.push(n);
+    }
+  }
+  // Depth via BFS from the roots.
   const depth = new Map<string, number>();
-  const depthOrder: string[][] = [];
-  const roots = nodes.filter((n) => !n.parent_id || !byId.has(n.parent_id));
-  const queue = roots.map((n) => n.id);
-  for (const id of queue) depth.set(id, 0);
+  const bfsOrder: ResearchNodeRow[] = [];
+  const queue = [...roots];
+  for (const r of roots) depth.set(r.id, 0);
   let head = 0;
   while (head < queue.length) {
-    const id = queue[head++];
-    const d = depth.get(id) || 0;
-    (depthOrder[d] ||= []).push(id);
-    for (const n of nodes) {
-      if (n.parent_id === id && !depth.has(n.id)) {
-        depth.set(n.id, d + 1);
-        queue.push(n.id);
+    const n = queue[head++];
+    bfsOrder.push(n);
+    for (const c of childrenOf.get(n.id) ?? []) {
+      if (!depth.has(c.id)) {
+        depth.set(c.id, (depth.get(n.id) ?? 0) + 1);
+        queue.push(c);
       }
     }
   }
-  // orphans (cycle safety): place them as their own roots at max depth+1
-  const maxD = depthOrder.length;
+  // Cycle safety: anything unreached becomes its own head in a trailing column.
+  const fallbackD =
+    bfsOrder.reduce((m, n) => Math.max(m, depth.get(n.id) ?? 0), 0) + 1;
   for (const n of nodes) {
     if (!depth.has(n.id)) {
-      (depthOrder[maxD] ||= []).push(n.id);
-      depth.set(n.id, maxD);
+      depth.set(n.id, fallbackD);
+      bfsOrder.push(n);
     }
   }
-  const out: Positioned[] = [];
-  depthOrder.forEach((ids, d) => {
-    ids.forEach((id, i) => {
-      const n = byId.get(id);
-      if (!n) return;
-      out.push({
-        node: n,
-        x: d * (NODE_W + COL_GAP),
-        y: i * (NODE_H + ROW_GAP),
-      });
-    });
-  });
+
+  const colCursor: number[] = [];
+  const topOf = new Map<string, number>();
+  const placed = new Set<string>();
+  const out: LayoutItem[] = [];
+  const colX = (d: number) => d * (CARD_W + COL_GAP);
+
+  const placeCard = (n: ResearchNodeRow, parentTop: number) => {
+    if (placed.has(n.id)) return;
+    placed.add(n.id);
+    const d = depth.get(n.id) ?? fallbackD;
+    const h = estHeight(n);
+    // Top-align with the parent card; the column cursor only pushes down.
+    const y = Math.max(colCursor[d] ?? 0, parentTop);
+    colCursor[d] = y + h + ROW_GAP;
+    topOf.set(n.id, y);
+    out.push({ kind: "card", node: n, x: colX(d), y, h });
+  };
+
+  for (const n of bfsOrder) {
+    if (!placed.has(n.id)) placeCard(n, 0); // root / fallback column head
+    const d = depth.get(n.id) ?? fallbackD;
+    const myTop = topOf.get(n.id) ?? 0;
+    const kids = childrenOf.get(n.id) ?? [];
+    for (const c of kids) placeCard(c, myTop);
+    // Pills: unexpanded follow-ups (options with no matching child yet),
+    // stacked in the next column after this parent's real children.
+    if (n.status === "done") {
+      const childQuestions = new Set(kids.map((c) => c.question));
+      for (const o of parseOptions(n)) {
+        if (!o || childQuestions.has(o)) continue;
+        const y = Math.max(colCursor[d + 1] ?? 0, myTop);
+        colCursor[d + 1] = y + PILL_H + ROW_GAP;
+        out.push({ kind: "pill", parentId: n.id, question: o, x: colX(d + 1), y });
+      }
+    }
+  }
   return out;
 }
 
@@ -111,28 +177,63 @@ function statusDotClass(status: string): string {
   }
 }
 
+// Source tier dot: 1=official/independent (emerald), 2=secondary (amber),
+// else neutral. Shared by the card meta row and the drawer source badges.
+function tierDotClass(tier: number): string {
+  return tier === 1 ? "bg-emerald-500" : tier === 2 ? "bg-amber-500" : "bg-muted-foreground/40";
+}
+
 export function ResearchCanvas({
   nodes,
   selectedId,
   onSelect,
+  onSpawnPill,
+  spawning,
 }: {
   nodes: ResearchNodeRow[];
   selectedId: string | null;
   onSelect: (n: ResearchNodeRow) => void;
+  onSpawnPill: (parentId: string, question: string) => void;
+  spawning: boolean;
 }) {
-  const pos = React.useMemo(() => layoutResearchTree(nodes), [nodes]);
-  const [offset, setOffset] = React.useState({ x: 24, y: 24 });
+  const t = useT();
+  const { locale } = useLocale();
+  const items = React.useMemo(() => layoutTree(nodes), [nodes]);
+  const [offset, setOffset] = React.useState({ x: 24, y: 56 });
   const [scale, setScale] = React.useState(1);
   const dragRef = React.useRef<{ px: number; py: number; ox: number; oy: number } | null>(null);
   const containerRef = React.useRef<HTMLDivElement>(null);
 
   const bounds = React.useMemo(() => {
-    if (pos.length === 0) return { w: 0, h: 0 };
-    return {
-      w: Math.max(...pos.map((p) => p.x + NODE_W)),
-      h: Math.max(...pos.map((p) => p.y + NODE_H)),
-    };
-  }, [pos]);
+    let w = 0;
+    let h = 0;
+    for (const p of items) {
+      w = Math.max(w, p.x + CARD_W);
+      h = Math.max(h, p.kind === "pill" ? p.y + PILL_H : p.y + p.h);
+    }
+    return { w, h };
+  }, [items]);
+
+  // Current-path highlighting: the selected node's ancestor chain stays at
+  // full opacity (plus all pills, which are always invitations); everything
+  // else dims to 60%. null selection = everything full.
+  const activeIds = React.useMemo(() => {
+    if (!selectedId) return null;
+    const byId = new Map(nodes.map((n) => [n.id, n]));
+    const set = new Set<string>();
+    let cur = byId.get(selectedId);
+    while (cur) {
+      set.add(cur.id);
+      cur = cur.parent_id ? byId.get(cur.parent_id) : undefined;
+    }
+    return set;
+  }, [nodes, selectedId]);
+
+  const cardPosById = React.useMemo(() => {
+    const m = new Map<string, { x: number; y: number }>();
+    for (const p of items) if (p.kind === "card") m.set(p.node.id, { x: p.x, y: p.y });
+    return m;
+  }, [items]);
 
   const onPointerDown = (e: React.PointerEvent) => {
     (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
@@ -165,6 +266,15 @@ export function ResearchCanvas({
     <div
       ref={containerRef}
       className="relative h-full w-full overflow-hidden select-none touch-none cursor-grab active:cursor-grabbing"
+      style={{
+        // Functional dot grid (spatial reference while panning, not
+        // decoration): 22px content-space spacing glued to the transform —
+        // spacing scales with zoom, position tracks the pan offset.
+        backgroundImage:
+          "radial-gradient(circle, color-mix(in oklab, var(--muted-foreground) 15%, transparent) 1px, transparent 1px)",
+        backgroundSize: `${22 * scale}px ${22 * scale}px`,
+        backgroundPosition: `${offset.x}px ${offset.y}px`,
+      }}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
@@ -179,63 +289,122 @@ export function ResearchCanvas({
         }}
       >
         <svg className="absolute inset-0 pointer-events-none" width={bounds.w} height={bounds.h}>
-          {pos.map((p) => {
-            if (!p.node.parent_id) return null;
-            const parent = pos.find((q) => q.node.id === p.node.parent_id);
+          {items.map((p, i) => {
+            const parentId = p.kind === "card" ? p.node.parent_id : p.parentId;
+            const parent = parentId ? cardPosById.get(parentId) : undefined;
             if (!parent) return null;
-            const x1 = parent.x + NODE_W;
-            const y1 = parent.y + NODE_H / 2;
+            const x1 = parent.x + CARD_W;
+            const y1 = parent.y + EDGE_DY;
             const x2 = p.x;
-            const y2 = p.y + NODE_H / 2;
-            const mx = (x1 + x2) / 2;
+            const y2 = p.kind === "pill" ? p.y + PILL_H / 2 : p.y + EDGE_DY;
+            const off = Math.max(28, (x2 - x1) / 2);
+            const dimmed = activeIds != null && p.kind === "card" && !activeIds.has(p.node.id);
             return (
               <path
-                key={p.node.id}
-                d={`M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`}
+                key={p.kind === "card" ? p.node.id : `pill-${p.parentId}-${i}`}
+                d={`M ${x1} ${y1} C ${x1 + off} ${y1}, ${x2 - off} ${y2}, ${x2} ${y2}`}
                 fill="none"
                 stroke="currentColor"
-                className="text-muted-foreground/30"
+                className={cn(dimmed ? "text-muted-foreground/15" : "text-muted-foreground/30")}
                 strokeWidth={1.5}
               />
             );
           })}
         </svg>
-        {pos.map((p) => {
+        {items.map((p, i) => {
+          if (p.kind === "pill") {
+            return (
+              <button
+                key={`pill-${p.parentId}-${i}`}
+                type="button"
+                disabled={spawning}
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={() => onSpawnPill(p.parentId, p.question)}
+                className="absolute flex items-center gap-2 rounded-lg border bg-card/70 px-3 text-left shadow-xs transition-colors cursor-pointer hover:border-surge-cyan/60 disabled:cursor-default disabled:opacity-60"
+                style={{ left: p.x, top: p.y, width: CARD_W, height: PILL_H }}
+              >
+                <span className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground">
+                  {p.question}
+                </span>
+                <ChevronsRightIcon className="h-3.5 w-3.5 shrink-0 text-muted-foreground/60" />
+              </button>
+            );
+          }
           const n = p.node;
           const sources = parseSources(n);
           const domains = new Set(sources.map((s) => s.domain)).size;
+          const bestTier = sources.length > 0 ? Math.min(...sources.map((s) => s.tier)) : 0;
+          const dimmed = activeIds != null && !activeIds.has(n.id);
           return (
-            <button
+            <div
               key={n.id}
-              type="button"
-              className={cn(
-                "absolute text-left rounded-md border bg-card p-2.5 shadow-xs hover:border-surge-cyan/50 transition-colors cursor-pointer",
-                selectedId === n.id && "border-surge-cyan ring-1 ring-surge-cyan/40",
-                n.status === "failed" && "border-destructive/40",
-              )}
-              style={{ left: p.x, top: p.y, width: NODE_W, minHeight: NODE_H }}
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={() => onSelect(n)}
+              className={cn("absolute", dimmed && "opacity-60")}
+              style={{ left: p.x, top: p.y - Q_ROW_H, width: CARD_W }}
             >
-              <div className="flex items-center gap-1.5">
-                <span className={cn("h-1.5 w-1.5 rounded-full shrink-0", statusDotClass(n.status))} />
-                <span className="text-xs font-medium line-clamp-2 leading-snug">{n.question}</span>
+              {/* Question row above the card — the card top is the layout datum */}
+              <div className="flex h-7 items-center gap-2">
+                <span className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground">
+                  {n.question}
+                </span>
+                <span className="shrink-0 text-2xs text-muted-foreground/60">
+                  {formatListTime(n.updated_at, locale)}
+                </span>
               </div>
-              {n.status === "done" && sources.length > 0 && (
-                <div className="mt-1.5 flex gap-1 flex-wrap">
-                  <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
-                    {sources.length} 来源 · {domains} 域
-                  </Badge>
-                </div>
-              )}
-              {n.status === "failed" && (
-                <div className="mt-1.5 text-[10px] text-destructive line-clamp-2">{n.error}</div>
-              )}
-            </button>
+              <div
+                className={cn(
+                  "flex flex-col rounded-lg border bg-card p-4 shadow-xs transition-[box-shadow,border-color] hover:shadow-sm",
+                  selectedId === n.id && "border-surge-cyan ring-1 ring-surge-cyan/40",
+                  n.status === "failed" && "border-destructive/40",
+                )}
+                style={{ height: p.h }}
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                {n.status === "running" && (
+                  <div className="flex items-center gap-2 text-sm text-muted-foreground">
+                    <Loader2 className="h-4 w-4 animate-spin" /> {t("research.nodeRunning")}
+                  </div>
+                )}
+                {n.status === "failed" && (
+                  <div className="text-sm text-destructive line-clamp-4 break-words">{n.error}</div>
+                )}
+                {n.status === "done" && (
+                  <>
+                    <div className="min-h-0 flex-1 overflow-y-auto text-sm">
+                      <ChatMarkdown text={n.answer_md} />
+                    </div>
+                    <div className="mt-3 flex shrink-0 items-center gap-1.5">
+                      <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", tierDotClass(bestTier))} />
+                      <span className="min-w-0 truncate text-2xs text-muted-foreground">
+                        {t("research.sourcesCount", { n: sources.length })} · {domains} 域
+                      </span>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="ml-auto h-6 shrink-0 px-2 text-2xs text-muted-foreground hover:text-foreground"
+                        onClick={() => onSelect(n)}
+                      >
+                        {t("research.detail")}
+                      </Button>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
           );
         })}
       </div>
-      <div className="absolute bottom-3 right-3 flex flex-col gap-1">
+      <div className="absolute bottom-3 right-3 flex items-center gap-1">
+        <Button
+          variant="outline"
+          size="icon"
+          className="h-7 w-7 bg-card"
+          onClick={() => setScale((s) => Math.max(0.4, s / 1.2))}
+        >
+          <Minus className="h-3.5 w-3.5" />
+        </Button>
+        <span className="w-10 text-center text-xs tabular-nums text-muted-foreground" aria-live="polite">
+          {Math.round(scale * 100)}%
+        </span>
         <Button
           variant="outline"
           size="icon"
@@ -248,20 +417,12 @@ export function ResearchCanvas({
           variant="outline"
           size="icon"
           className="h-7 w-7 bg-card"
-          onClick={() => setScale((s) => Math.max(0.4, s / 1.2))}
-        >
-          <Minus className="h-3.5 w-3.5" />
-        </Button>
-        <Button
-          variant="outline"
-          size="icon"
-          className="h-7 w-7 bg-card"
           onClick={() => {
             setScale(1);
-            setOffset({ x: 24, y: 24 });
+            setOffset({ x: 24, y: 56 });
           }}
         >
-          <X className="h-3.5 w-3.5" />
+          <RotateCcwIcon className="h-3.5 w-3.5" />
         </Button>
       </div>
     </div>
@@ -332,12 +493,7 @@ export function ResearchNodeDrawer({
                       rel="noopener noreferrer"
                       className="inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] hover:border-surge-cyan/50"
                     >
-                      <span
-                        className={cn(
-                          "h-1.5 w-1.5 rounded-full",
-                          s.tier === 1 ? "bg-emerald-500" : s.tier === 2 ? "bg-amber-500" : "bg-muted-foreground/40",
-                        )}
-                      />
+                      <span className={cn("h-1.5 w-1.5 rounded-full", tierDotClass(s.tier))} />
                       {s.domain}
                     </a>
                   ))}

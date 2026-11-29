@@ -176,6 +176,7 @@ const en: Record<string, string> = {
   "research.followUpPlaceholder": "Ask a follow-up on this node…",
   "research.listError": "Failed to load",
   "research.rootQuestion": "Root question",
+  "research.detail": "Details",
   "nav.wiki": "Wiki",
   "nav.knowledgeBase": "Knowledge Base",
   "nav.memory": "Vectorization",

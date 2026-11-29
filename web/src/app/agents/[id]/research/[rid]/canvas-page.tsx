@@ -91,6 +91,16 @@ export default function ResearchCanvasPage() {
     }
   };
 
+  // Pill click on the canvas: same spawn flow, but the parent comes from
+  // the pill (an option of that card not yet expanded into a real node).
+  const onSpawnPill = (parentId: string, question: string) => {
+    if (!agentId || !rid || spawning) return;
+    setSpawning(true);
+    createResearchNode(agentId, rid, parentId, question)
+      .then(() => load())
+      .finally(() => setSpawning(false));
+  };
+
   return (
     <div className="flex h-full">
       <div className="relative flex-1 min-w-0 flex flex-col">
@@ -119,7 +129,13 @@ export default function ResearchCanvasPage() {
               {t("research.notFound")}
             </div>
           ) : (
-            <ResearchCanvas nodes={nodes} selectedId={selected?.id ?? null} onSelect={setSelected} />
+            <ResearchCanvas
+              nodes={nodes}
+              selectedId={selected?.id ?? null}
+              onSelect={setSelected}
+              onSpawnPill={onSpawnPill}
+              spawning={spawning}
+            />
           )}
         </div>
         {/* Drawer is an absolute overlay on the main area (right slide-in);

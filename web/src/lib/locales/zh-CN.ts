@@ -176,6 +176,7 @@ const zhCN: Record<string, string> = {
   "research.followUpPlaceholder": "对此节点追问…",
   "research.listError": "加载失败",
   "research.rootQuestion": "根问题",
+  "research.detail": "查看详情",
   "nav.wiki": "知识维基",
   "nav.knowledgeBase": "知识库",
   "nav.memory": "向量化处理",
