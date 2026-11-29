@@ -103,6 +103,10 @@ type AgentHandle interface {
 	// ReloadWorkflows re-reads this agent's workflow dir and rebuilds its
 	// Service, so edits take effect without a daemon restart.
 	ReloadWorkflows()
+	// RunResearchNodeTurn executes one research-canvas node turn: a
+	// retrieval-grounded loop (web_search/web_fetch only) under the
+	// research grounding contract. See specs/research-canvas/SPEC.md.
+	RunResearchNodeTurn(ctx context.Context, ancestors []agent.ResearchAncestor, question string) (*agent.ResearchNodeResult, error)
 }
 
 // AgentProvider is implemented by gateway.UserSpace's agent manager — used
@@ -389,6 +393,12 @@ func (s *Server) Run(ctx context.Context) error {
 	mux.HandleFunc("POST /api/agents/{agentID}/workflows/{wfID}/schedules", auth(s.handleWorkflowScheduleCreate))
 	mux.HandleFunc("PATCH /api/agents/{agentID}/workflows/{wfID}/schedules/{schedID}", auth(s.handleWorkflowScheduleToggle))
 	mux.HandleFunc("DELETE /api/agents/{agentID}/workflows/{wfID}/schedules/{schedID}", auth(s.handleWorkflowScheduleDelete))
+	// Research canvas (specs/research-canvas/SPEC.md)
+	mux.HandleFunc("GET /api/agents/{agentID}/research", auth(s.handleResearchList))
+	mux.HandleFunc("POST /api/agents/{agentID}/research", auth(s.handleResearchCreate))
+	mux.HandleFunc("GET /api/agents/{agentID}/research/{rid}", auth(s.handleResearchGet))
+	mux.HandleFunc("DELETE /api/agents/{agentID}/research/{rid}", auth(s.handleResearchDelete))
+	mux.HandleFunc("POST /api/agents/{agentID}/research/{rid}/nodes", auth(s.handleResearchNodeCreate))
 	mux.HandleFunc("POST /api/chat/stream", auth(s.handleChatStream))
 	mux.HandleFunc("POST /api/chat/team/stream", auth(s.handleTeamChatStream))
 	mux.HandleFunc("POST /api/chat/steer", auth(s.handleChatSteer))

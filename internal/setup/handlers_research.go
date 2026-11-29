@@ -1,0 +1,303 @@
+package setup
+
+// Research canvas handlers (specs/research-canvas/SPEC.md) — the list,
+// tree, and node-spawn endpoints for the per-agent research module.
+// Node turns run async: handlers insert a running row and spawn a
+// goroutine; the canvas page polls GET research while any node is
+// still running.
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/fluctio-ai/fluctio/internal/agent"
+	"github.com/fluctio-ai/fluctio/internal/store"
+)
+
+// researchTitleMaxRunes caps the auto title derived from the root question.
+const researchTitleMaxRunes = 60
+
+// researchTurnTimeout bounds one node turn — same wall-time budget as a
+// subagent run (search + fetch iterations included).
+const researchTurnTimeout = 15 * time.Minute
+
+// generateResearchID mints research/node ids in the platform's
+// `<prefix>_<hex20>` shape (see generateProjectID).
+func generateResearchID(prefix string) string {
+	var buf [10]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return prefix + "_rngerror"
+	}
+	return prefix + "_" + hex.EncodeToString(buf[:])
+}
+
+// handleResearchList — GET /api/agents/{agentID}/research
+func (s *Server) handleResearchList(w http.ResponseWriter, r *http.Request) {
+	agentID := r.PathValue("agentID")
+	if s.resolveAgent(r, agentID) == nil {
+		jsonResponse(w, http.StatusNotFound, map[string]any{"ok": false, "error": "agent not found"})
+		return
+	}
+	list, err := s.dataStore.ListResearches(r.Context(), agentID)
+	if err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if list == nil {
+		list = []*store.Research{}
+	}
+	jsonResponse(w, http.StatusOK, map[string]any{"ok": true, "researches": list})
+}
+
+// handleResearchCreate — POST /api/agents/{agentID}/research
+// Body {"question": "..."} → creates the research + its root node (status
+// running) and spawns the turn.
+func (s *Server) handleResearchCreate(w http.ResponseWriter, r *http.Request) {
+	agentID := r.PathValue("agentID")
+	ag := s.resolveAgent(r, agentID)
+	if ag == nil {
+		jsonResponse(w, http.StatusNotFound, map[string]any{"ok": false, "error": "agent not found"})
+		return
+	}
+	question, err := decodeResearchQuestion(r)
+	if err != nil {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	res := &store.Research{
+		ID:       generateResearchID("res"),
+		AgentID:  agentID,
+		Title:    truncateResearchTitle(question),
+		Question: question,
+	}
+	if err := s.dataStore.CreateResearch(r.Context(), res); err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	nodeID, err := s.insertResearchNode(r.Context(), agentID, res.ID, "", question)
+	if err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	s.spawnResearchNodeTurn(ag, agentID, res.ID, nodeID, nil, question)
+	jsonResponse(w, http.StatusOK, map[string]any{"ok": true, "research": res, "nodeId": nodeID})
+}
+
+// handleResearchGet — GET /api/agents/{agentID}/research/{rid}
+// Returns the research header plus every node; the canvas builds the tree
+// client-side from parent_id.
+func (s *Server) handleResearchGet(w http.ResponseWriter, r *http.Request) {
+	agentID, rid, ok := s.resolveResearch(r)
+	if !ok {
+		jsonResponse(w, http.StatusNotFound, map[string]any{"ok": false, "error": "research not found"})
+		return
+	}
+	res, err := s.dataStore.GetResearch(r.Context(), agentID, rid)
+	if err != nil {
+		jsonResponse(w, http.StatusNotFound, map[string]any{"ok": false, "error": "research not found"})
+		return
+	}
+	nodes, err := s.dataStore.ListResearchNodes(r.Context(), agentID, rid)
+	if err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if nodes == nil {
+		nodes = []*store.ResearchNode{}
+	}
+	jsonResponse(w, http.StatusOK, map[string]any{"ok": true, "research": res, "nodes": nodes})
+}
+
+// handleResearchDelete — DELETE /api/agents/{agentID}/research/{rid}
+func (s *Server) handleResearchDelete(w http.ResponseWriter, r *http.Request) {
+	agentID, rid, ok := s.resolveResearch(r)
+	if !ok {
+		jsonResponse(w, http.StatusNotFound, map[string]any{"ok": false, "error": "research not found"})
+		return
+	}
+	if err := s.dataStore.DeleteResearch(r.Context(), agentID, rid); err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	jsonResponse(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleResearchNodeCreate — POST /api/agents/{agentID}/research/{rid}/nodes
+// Body {"parentId": "...", "question": "..."}; parentId omitted → an
+// additional root. The parent must be a done node of the same research.
+func (s *Server) handleResearchNodeCreate(w http.ResponseWriter, r *http.Request) {
+	agentID, rid, ok := s.resolveResearch(r)
+	if !ok {
+		jsonResponse(w, http.StatusNotFound, map[string]any{"ok": false, "error": "research not found"})
+		return
+	}
+	ag := s.resolveAgent(r, agentID)
+	var body struct {
+		ParentID string `json:"parentId"`
+		Question string `json:"question"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad input JSON: " + err.Error()})
+		return
+	}
+	question := strings.TrimSpace(body.Question)
+	if question == "" {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "question is required"})
+		return
+	}
+
+	var ancestors []agent.ResearchAncestor
+	if body.ParentID != "" {
+		parent, err := s.dataStore.GetResearchNode(r.Context(), agentID, rid, body.ParentID)
+		if err != nil {
+			jsonResponse(w, http.StatusNotFound, map[string]any{"ok": false, "error": "parent node not found"})
+			return
+		}
+		if parent.Status != store.ResearchNodeDone {
+			jsonResponse(w, http.StatusConflict, map[string]any{"ok": false, "error": "parent node is not answered yet"})
+			return
+		}
+		ancestors, err = s.researchAncestorChain(r.Context(), agentID, rid, parent)
+		if err != nil {
+			jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+	}
+
+	nodeID, err := s.insertResearchNode(r.Context(), agentID, rid, body.ParentID, question)
+	if err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	s.spawnResearchNodeTurn(ag, agentID, rid, nodeID, ancestors, question)
+	jsonResponse(w, http.StatusOK, map[string]any{"ok": true, "nodeId": nodeID})
+}
+
+// researchAncestorChain walks from the parent node up to the root and
+// returns the premises root-first; conclusions are truncated downstream by
+// buildResearchTask.
+func (s *Server) researchAncestorChain(ctx context.Context, agentID, rid string, parent *store.ResearchNode) ([]agent.ResearchAncestor, error) {
+	nodes, err := s.dataStore.ListResearchNodes(ctx, agentID, rid)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]*store.ResearchNode, len(nodes))
+	for _, n := range nodes {
+		byID[n.ID] = n
+	}
+	var chain []*store.ResearchNode
+	for n := parent; n != nil; {
+		chain = append(chain, n)
+		if n.ParentID == "" {
+			break
+		}
+		n = byID[n.ParentID]
+	}
+	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
+		chain[i], chain[j] = chain[j], chain[i]
+	}
+	out := make([]agent.ResearchAncestor, 0, len(chain))
+	for _, n := range chain {
+		out = append(out, agent.ResearchAncestor{
+			Question:   n.Question,
+			Conclusion: n.AnswerMD,
+		})
+	}
+	return out, nil
+}
+
+// insertResearchNode writes a running row and returns its id.
+func (s *Server) insertResearchNode(ctx context.Context, agentID, researchID, parentID, question string) (string, error) {
+	n := &store.ResearchNode{
+		ID:         generateResearchID("rn"),
+		ResearchID: researchID,
+		AgentID:    agentID,
+		ParentID:   parentID,
+		Question:   question,
+		Status:     store.ResearchNodeRunning,
+	}
+	if err := s.dataStore.CreateResearchNode(ctx, n); err != nil {
+		return "", err
+	}
+	return n.ID, nil
+}
+
+// spawnResearchNodeTurn runs the node turn off the request path and writes
+// the outcome. Finish calls use a fresh context: the turn's context can
+// expire (its timeout is exactly the interesting failure case) and the row
+// must still be updated.
+func (s *Server) spawnResearchNodeTurn(ag AgentHandle, agentID, researchID, nodeID string, ancestors []agent.ResearchAncestor, question string) {
+	go func() {
+		if ag == nil {
+			// resolveAgent already failed — mark the row failed so the
+			// canvas doesn't poll a forever-running node.
+			_ = s.dataStore.FinishResearchNode(context.Background(), agentID, researchID, nodeID,
+				store.ResearchNodeFailed, "", "", "", "agent not found")
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), researchTurnTimeout)
+		defer cancel()
+		res, err := ag.RunResearchNodeTurn(ctx, ancestors, question)
+		finishCtx := context.Background()
+		if err != nil {
+			slog.Warn("research node turn failed", "agent", agentID, "node", nodeID, "err", err)
+			_ = s.dataStore.FinishResearchNode(finishCtx, agentID, researchID, nodeID,
+				store.ResearchNodeFailed, "", "", "", err.Error())
+			return
+		}
+		optsJSON, _ := json.Marshal(res.Options)
+		srcJSON, _ := json.Marshal(res.Sources)
+		if err := s.dataStore.FinishResearchNode(finishCtx, agentID, researchID, nodeID,
+			store.ResearchNodeDone, res.AnswerMD, string(optsJSON), string(srcJSON), ""); err != nil {
+			slog.Warn("research node finish write failed", "agent", agentID, "node", nodeID, "err", err)
+		}
+	}()
+}
+
+// resolveResearch validates agent access + that the research belongs to it.
+func (s *Server) resolveResearch(r *http.Request) (agentID, rid string, ok bool) {
+	agentID = r.PathValue("agentID")
+	rid = r.PathValue("rid")
+	if s.resolveAgent(r, agentID) == nil {
+		return "", "", false
+	}
+	if _, err := s.dataStore.GetResearch(r.Context(), agentID, rid); err != nil {
+		return "", "", false
+	}
+	return agentID, rid, true
+}
+
+// decodeResearchQuestion reads {"question": "..."} bodies.
+func decodeResearchQuestion(r *http.Request) (string, error) {
+	var body struct {
+		Question string `json:"question"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if errors.Is(err, io.EOF) {
+			return "", errors.New("question is required")
+		}
+		return "", errors.New("bad input JSON: " + err.Error())
+	}
+	q := strings.TrimSpace(body.Question)
+	if q == "" {
+		return "", errors.New("question is required")
+	}
+	return q, nil
+}
+
+// truncateResearchTitle derives the list-page title from the root question.
+func truncateResearchTitle(q string) string {
+	r := []rune(strings.TrimSpace(q))
+	if len(r) > researchTitleMaxRunes {
+		return string(r[:researchTitleMaxRunes]) + "…"
+	}
+	return string(r)
+}

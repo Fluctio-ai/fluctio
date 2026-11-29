@@ -35,7 +35,20 @@ func (a *Agent) RunSubagent(ctx context.Context, task string, maxIterations int)
 			"phase": "done",
 		}})
 	}()
-	return a.runSubagentLoop(ctx, task, maxIterations)
+	return a.runSubagentLoop(ctx, task, maxIterations, subagentLoopOpts{emitProgress: true})
+}
+
+// subagentLoopOpts tunes runSubagentLoop for callers other than
+// delegate_task. Zero value = the delegate_task behavior.
+type subagentLoopOpts struct {
+	// systemSuffix replaces subagentSystemSuffix when set.
+	systemSuffix func() string
+	// allowedTools restricts the visible toolset to these names (nil =
+	// everything except delegate_task).
+	allowedTools map[string]bool
+	// emitProgress forwards heartbeat events to the parent chat stream.
+	// Research node turns run outside any chat stream, so they skip it.
+	emitProgress bool
 }
 
 // runSubagentLoop is a self-contained ReAct loop used by delegate_task.
@@ -63,7 +76,7 @@ func (a *Agent) RunSubagent(ctx context.Context, task string, maxIterations int)
 // A non-nil error is returned only for plumbing failures (no provider,
 // transient API error during a Chat call); callers fold that into the
 // tool_result so the parent agent can react.
-func (a *Agent) runSubagentLoop(ctx context.Context, task string, maxIterations int) (string, error) {
+func (a *Agent) runSubagentLoop(ctx context.Context, task string, maxIterations int, opts subagentLoopOpts) (string, error) {
 	if a.provider == nil {
 		return "", fmt.Errorf("agent has no provider configured")
 	}
@@ -81,7 +94,11 @@ func (a *Agent) runSubagentLoop(ctx context.Context, task string, maxIterations 
 	defer cancel()
 	ctx = subCtx
 
-	systemPrompt := a.ctxBuilder.BuildSystemPrompt() + subagentSystemSuffix()
+	suffix := subagentSystemSuffix
+	if opts.systemSuffix != nil {
+		suffix = opts.systemSuffix
+	}
+	systemPrompt := a.ctxBuilder.BuildSystemPrompt() + suffix()
 	messages := []provider.Message{
 		{Role: "system", Content: systemPrompt},
 		{Role: "user", Content: task},
@@ -96,6 +113,9 @@ func (a *Agent) runSubagentLoop(ctx context.Context, task string, maxIterations 
 	var toolDefs []provider.Tool
 	for _, t := range a.registry.DefinitionsForMode(modeAllow) {
 		if t.Function.Name == "delegate_task" {
+			continue
+		}
+		if opts.allowedTools != nil && !opts.allowedTools[t.Function.Name] {
 			continue
 		}
 		toolDefs = append(toolDefs, t)
@@ -123,11 +143,13 @@ func (a *Agent) runSubagentLoop(ctx context.Context, task string, maxIterations 
 		// the start of every iteration plus right before tool execution
 		// (with the tool name) so the user sees both "thinking" and
 		// "running web_search" phases.
-		emitEvent(ctx, ChatEvent{Type: "subagent_progress", Data: map[string]any{
-			"iteration": i + 1,
-			"max":       maxIterations,
-			"phase":     "thinking",
-		}})
+		if opts.emitProgress {
+			emitEvent(ctx, ChatEvent{Type: "subagent_progress", Data: map[string]any{
+				"iteration": i + 1,
+				"max":       maxIterations,
+				"phase":     "thinking",
+			}})
+		}
 
 		callTools := toolDefs
 		llmMsgs := messages
@@ -204,12 +226,14 @@ func (a *Agent) runSubagentLoop(ctx context.Context, task string, maxIterations 
 		for _, tc := range resp.ToolCalls {
 			toolNames = append(toolNames, tc.Function.Name)
 		}
-		emitEvent(ctx, ChatEvent{Type: "subagent_progress", Data: map[string]any{
-			"iteration": i + 1,
-			"max":       maxIterations,
-			"phase":     "running",
-			"tools":     toolNames,
-		}})
+		if opts.emitProgress {
+			emitEvent(ctx, ChatEvent{Type: "subagent_progress", Data: map[string]any{
+				"iteration": i + 1,
+				"max":       maxIterations,
+				"phase":     "running",
+				"tools":     toolNames,
+			}})
+		}
 
 		// Authorization gate: the subagent inherits the parent's registry,
 		// so without this check every ask/auto/dangerous/hardline rule the
@@ -263,11 +287,13 @@ func (a *Agent) runSubagentLoop(ctx context.Context, task string, maxIterations 
 	// HandleMessage; the system message reads naturally in both contexts.
 	slog.Warn("subagent max iterations reached — forcing final delivery",
 		"agent", a.name, "max", maxIterations)
-	emitEvent(ctx, ChatEvent{Type: "subagent_progress", Data: map[string]any{
-		"iteration": maxIterations,
-		"max":       maxIterations,
-		"phase":     "final-delivery",
-	}})
+	if opts.emitProgress {
+		emitEvent(ctx, ChatEvent{Type: "subagent_progress", Data: map[string]any{
+			"iteration": maxIterations,
+			"max":       maxIterations,
+			"phase":     "final-delivery",
+		}})
+	}
 	finalMessages := append(messages, capReachedNudge(maxIterations))
 	finalResp, err := a.bgProvider().Chat(ctx, finalMessages, nil, a.model, a.maxTokens, a.temperature)
 	if err != nil {

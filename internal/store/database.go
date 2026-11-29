@@ -3154,6 +3154,38 @@ func (d *DBStore) migrationSQL() []string {
 			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 		)`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_goals_session ON agent_goals (agent_id, session_key)`,
+		// researches / research_nodes back the per-agent research-canvas
+		// module: one knowledge-map exploration per row, grown from a root
+		// question into a tree of researched nodes (parent_id NULL = root).
+		// Standalone surface, deliberately not keyed to sessions — the
+		// canvas page reads the whole node list and builds the tree
+		// client-side from parent_id. status: running (turn in flight),
+		// done, failed (error carries the reason). options_json /
+		// sources_json are filled by FinishResearchNode after the turn.
+		`CREATE TABLE IF NOT EXISTS researches (
+			id TEXT PRIMARY KEY,
+			agent_id TEXT NOT NULL,
+			title TEXT NOT NULL DEFAULT '',
+			question TEXT NOT NULL DEFAULT '',
+			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_researches_listing ON researches (agent_id, updated_at DESC)`,
+		`CREATE TABLE IF NOT EXISTS research_nodes (
+			id TEXT PRIMARY KEY,
+			research_id TEXT NOT NULL,
+			agent_id TEXT NOT NULL,
+			parent_id TEXT,
+			question TEXT NOT NULL,
+			answer_md TEXT NOT NULL DEFAULT '',
+			options_json TEXT NOT NULL DEFAULT '',
+			sources_json TEXT NOT NULL DEFAULT '',
+			status TEXT NOT NULL DEFAULT 'running',
+			error TEXT NOT NULL DEFAULT '',
+			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_research_nodes_tree ON research_nodes (agent_id, research_id)`,
 		// token_usage_daily is the per-(day, user, agent, session,
 		// provider, model) counter behind the admin Usage dashboard.
 		// Every successful LLM Chat / ChatStream lands one row via
@@ -4072,6 +4104,8 @@ func (d *DBStore) DeleteAgent(ctx context.Context, agentID string) error {
 		"projects",
 		"project_runtimes",
 		"agent_goals",
+		"researches",
+		"research_nodes",
 	} {
 		if _, err := tx.ExecContext(ctx,
 			fmt.Sprintf(`DELETE FROM %s WHERE agent_id = %s`, t, d.ph(1)), agentID); err != nil {

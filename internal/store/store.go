@@ -189,6 +189,19 @@ type Store interface {
 	// SessionChatOnly reads a session's chat-only flag. False for rows
 	// created before the column existed (DEFAULT 0).
 	SessionChatOnly(ctx context.Context, agentID, sessionKey string) (bool, error)
+	// Research canvas CRUD (specs/research-canvas). A research is a
+	// per-agent knowledge-map exploration; nodes form a tree via
+	// parent_id ("" = root). Node turns run async — rows are created
+	// with status=running and completed by FinishResearchNode.
+	CreateResearch(ctx context.Context, r *Research) error
+	ListResearches(ctx context.Context, agentID string) ([]*Research, error)
+	GetResearch(ctx context.Context, agentID, researchID string) (*Research, error)
+	DeleteResearch(ctx context.Context, agentID, researchID string) error
+	CreateResearchNode(ctx context.Context, n *ResearchNode) error
+	GetResearchNode(ctx context.Context, agentID, researchID, nodeID string) (*ResearchNode, error)
+	ListResearchNodes(ctx context.Context, agentID, researchID string) ([]*ResearchNode, error)
+	FinishResearchNode(ctx context.Context, agentID, researchID, nodeID,
+		status, answerMD, optionsJSON, sourcesJSON, errText string) error
 	// ResolveActiveSessionKey returns the most recently updated session_key
 	// for the (channel, accountID, chatID) triple, or ErrNotFound. Used by
 	// IM routing to pick the conversation thread an inbound message
