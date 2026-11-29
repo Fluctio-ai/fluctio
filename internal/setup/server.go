@@ -927,7 +927,7 @@ func (h spaHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// flickers the page and tears down any in-flight stream.
 			// Add new dynamic routes to dynamicParents below as they
 			// get introduced.
-			dynamicParents := map[string]bool{"chat": true, "project": true}
+			dynamicParents := map[string]bool{"chat": true, "project": true, "research": true}
 			sub := strings.Split(parts[2], "/")
 			substituted := false
 			for i := 0; i < len(sub)-1; i++ {
