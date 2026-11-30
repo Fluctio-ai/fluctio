@@ -31,3 +31,17 @@ func TestFetchReadLimitUsesLargerWindowForWeChat(t *testing.T) {
 		t.Fatalf("FetchReadLimit for regular URL = %d, want 30000", got)
 	}
 }
+
+// DeepSeek fetch returns {title, content}; the title prefixes the body so
+// the model can cite the page, and a missing title degrades to bare content.
+func TestRenderDeepSeekFetch(t *testing.T) {
+	if got := renderDeepSeekFetch("Page Title", "body"); got != "Page Title\n\nbody" {
+		t.Fatalf("title+content = %q", got)
+	}
+	if got := renderDeepSeekFetch("", "body only"); got != "body only" {
+		t.Fatalf("content-only = %q", got)
+	}
+	if got := renderDeepSeekFetch("  Title  ", "  body  "); got != "Title\n\nbody" {
+		t.Fatalf("whitespace not trimmed: %q", got)
+	}
+}

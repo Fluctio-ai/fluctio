@@ -31,6 +31,8 @@ func RegisterAll(r *toolproviders.Registry) {
 	r.Register(&Brave{})
 	r.Register(&Exa{})
 	r.Register(&Firecrawl{})
+	r.Register(&DeepSeek{})
+	r.Register(&Yuanbao{})
 	r.Register(&SearxNG{})
 	r.Register(&None{})
 }

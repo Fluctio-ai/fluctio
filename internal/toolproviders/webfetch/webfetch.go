@@ -35,6 +35,7 @@ func RegisterAll(r *toolproviders.Registry) {
 	r.Register(&Direct{})
 	r.Register(&Jina{})
 	r.Register(&Firecrawl{})
+	r.Register(&DeepSeek{})
 }
 
 type args struct {

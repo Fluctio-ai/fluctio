@@ -2,6 +2,7 @@ package websearch
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -93,6 +94,72 @@ func TestExaRejectsInsecureEndpoint(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "https") {
 		t.Fatalf("expected https error, got %v", err)
+	}
+}
+
+// DeepSeek results carry a model-readable summary (600-800 chars) next to
+// the short frontend snippet; the summary must win when both are present.
+func TestParseDeepSeekResultsPrefersSummary(t *testing.T) {
+	data := []byte(`{"results":[
+		{"title":"with summary","url":"https://a.example","snippet":"short","summary":"long model summary"},
+		{"title":"snippet only","url":"https://b.example","snippet":"fallback line"}
+	]}`)
+	items, err := parseDeepSeekResults(data)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("items = %d, want 2", len(items))
+	}
+	if items[0].Snippet != "long model summary" {
+		t.Fatalf("summary snippet = %q", items[0].Snippet)
+	}
+	if items[1].Snippet != "fallback line" {
+		t.Fatalf("snippet fallback = %q", items[1].Snippet)
+	}
+}
+
+// need_content stays off (the default): full page bodies would balloon the
+// reply window, and summary is already the model-readable abstract.
+func TestDeepSeekSearchBody(t *testing.T) {
+	body := deepSeekSearchBody("q", 5)
+	if body["query"] != "q" || body["count"] != 5 {
+		t.Fatalf("body = %v", body)
+	}
+	if _, ok := body["need_content"]; ok {
+		t.Fatalf("need_content should stay off (default)")
+	}
+}
+
+// Yuanbao pages arrive double-encoded (each result is a JSON string inside
+// the JSON envelope). A malformed page row is skipped, not fatal.
+func TestParseYuanbaoPages(t *testing.T) {
+	pages := []string{
+		`{"passage":"正文内容","title":"标题","url":"https://a.example","site":"网易"}`,
+		`not json`,
+	}
+	envelope, err := json.Marshal(map[string]any{"Response": map[string]any{"Pages": pages}})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	items, err := parseYuanbaoPages(envelope)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("items = %d, want 1 (malformed page skipped)", len(items))
+	}
+	if items[0].Title != "标题" || items[0].URL != "https://a.example" || items[0].Snippet != "正文内容" {
+		t.Fatalf("page fields = %+v", items[0])
+	}
+}
+
+// The API-KEY compat endpoint documents only Query; sending extra params
+// risks InvalidParameter, so the body must stay minimal.
+func TestYuanbaoBodyQueryOnly(t *testing.T) {
+	body := yuanbaoBody("三星堆的由来")
+	if len(body) != 1 || body["Query"] != "三星堆的由来" {
+		t.Fatalf("yuanbao body = %v, want {Query: ...} only", body)
 	}
 }
 

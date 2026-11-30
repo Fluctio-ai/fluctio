@@ -42,6 +42,8 @@ var builtinCatalog = []categoryCatalog{
 			{Name: "brave", Label: "Brave Search", NeedsKey: true, NeedsURL: true, Models: []string{"web"}},
 			{Name: "searxng", Label: "SearxNG (self-hosted)", NeedsURL: true, Models: []string{"default"}},
 			{Name: "firecrawl", Label: "Firecrawl", NeedsKey: true, NeedsURL: true, Models: []string{"default"}},
+			{Name: "deepseek", Label: "DeepSeek Search", NeedsKey: true, NeedsURL: true, Models: []string{"default"}},
+			{Name: "yuanbao", Label: "Yuanbao Search (Tencent)", NeedsKey: true, NeedsURL: true, Models: []string{"default"}},
 			// "none" is a sentinel: when picked, web_search is not exposed
 			// to the model at all. There's no external backend — the model
 			// uses its own native search if it has one.
@@ -60,6 +62,7 @@ var builtinCatalog = []categoryCatalog{
 			{Name: "direct", Label: "Direct (built-in)", Models: []string{"default"}},
 			{Name: "jina", Label: "Jina Reader", NeedsKey: true, NeedsURL: true, Models: []string{"default"}},
 			{Name: "firecrawl", Label: "Firecrawl", NeedsKey: true, NeedsURL: true, Models: []string{"default"}},
+			{Name: "deepseek", Label: "DeepSeek Fetch", NeedsKey: true, NeedsURL: true, Models: []string{"default"}},
 		},
 	},
 	{
