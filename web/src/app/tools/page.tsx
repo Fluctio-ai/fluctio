@@ -346,7 +346,7 @@ function ProviderFields({
           {probeResult && (
             probeResult.ok ? (
               <span className="text-xs text-success flex items-center gap-1">
-                <Check className="h-3 w-3" /> {probeResult.message || "✓"}
+                <Check className="h-3 w-3" /> {probeResult.message}
               </span>
             ) : (
               <span className="text-xs text-destructive truncate max-w-[18rem]" title={probeResult.error}>
