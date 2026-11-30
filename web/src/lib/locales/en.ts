@@ -180,6 +180,7 @@ const en: Record<string, string> = {
   "research.retry": "Retry",
   "research.spawn": "Start research",
   "research.detail": "Details",
+  "research.selectHint": "Pick a research on the left, or create one",
   "nav.wiki": "Wiki",
   "nav.knowledgeBase": "Knowledge Base",
   "nav.memory": "Vectorization",

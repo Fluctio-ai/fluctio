@@ -180,6 +180,7 @@ const zhCN: Record<string, string> = {
   "research.retry": "重跑",
   "research.spawn": "开始研究",
   "research.detail": "查看详情",
+  "research.selectHint": "从左侧选择研究，或新建一个",
   "nav.wiki": "知识维基",
   "nav.knowledgeBase": "知识库",
   "nav.memory": "向量化处理",

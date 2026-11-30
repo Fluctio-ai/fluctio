@@ -203,6 +203,7 @@ export function ResearchCanvas({
   nodes,
   selectedId,
   onSelect,
+  onDeselect,
   onSpawnPill,
   onStop,
   onRetry,
@@ -211,6 +212,7 @@ export function ResearchCanvas({
   nodes: ResearchNodeRow[];
   selectedId: string | null;
   onSelect: (n: ResearchNodeRow) => void;
+  onDeselect: () => void;
   onSpawnPill: (parentId: string, question: string) => void;
   onStop: (nodeId: string) => void;
   onRetry: (nodeId: string) => void;
@@ -226,7 +228,7 @@ export function ResearchCanvas({
   // edges stretch, children stay put.
   const [nodeOffsets, setNodeOffsets] = React.useState<Map<string, { dx: number; dy: number }>>(new Map());
   const [draggingId, setDraggingId] = React.useState<string | null>(null);
-  const dragRef = React.useRef<{ px: number; py: number; ox: number; oy: number } | null>(null);
+  const dragRef = React.useRef<{ px: number; py: number; ox: number; oy: number; moved: boolean } | null>(null);
   const itemDragRef = React.useRef<{
     id: string;
     px: number;
@@ -269,12 +271,12 @@ export function ResearchCanvas({
 
   const onPointerDown = (e: React.PointerEvent) => {
     (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
-    dragRef.current = { px: e.clientX, py: e.clientY, ox: offset.x, oy: offset.y };
+    dragRef.current = { px: e.clientX, py: e.clientY, ox: offset.x, oy: offset.y, moved: false };
   };
   // Item drag (cards and pills alike): within the 4px threshold it stays
-  // a click (card → drawer select), past it ONLY the grabbed item follows
-  // the pointer — knowledge-graph semantics, edges just stretch. Pills
-  // never spawn from their body; only the arrow button does.
+  // a click (card → toggle select, blank → deselect), past it ONLY the
+  // grabbed item follows the pointer — knowledge-graph semantics, edges
+  // just stretch. Pills never spawn from their body; only the arrow does.
   const startItemDrag = (e: React.PointerEvent, id: string) => {
     e.stopPropagation(); // keep the canvas pan off the item
     (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
@@ -304,6 +306,11 @@ export function ResearchCanvas({
     }
     const d = dragRef.current;
     if (!d) return;
+    if (!d.moved) {
+      const dx = e.clientX - d.px;
+      const dy = e.clientY - d.py;
+      if (Math.abs(dx) >= 4 || Math.abs(dy) >= 4) d.moved = true;
+    }
     setOffset({ x: d.ox + (e.clientX - d.px), y: d.oy + (e.clientY - d.py) });
   };
   const onPointerUp = () => {
@@ -312,13 +319,21 @@ export function ResearchCanvas({
       itemDragRef.current = null;
       setDraggingId(null);
       // Pill bodies never spawn on click — only the arrow does (a drag
-      // mis-click must not fire an expensive LLM turn). Cards select.
+      // mis-click must not fire an expensive LLM turn). A card click
+      // toggles selection: clicking the selected card again (or blank
+      // space) closes the drawer.
       if (!cd.moved && !cd.id.startsWith("pill:")) {
+        if (selectedId === cd.id) {
+          onDeselect();
+          return;
+        }
         const n = nodes.find((x) => x.id === cd.id);
         if (n) onSelect(n);
       }
       return;
     }
+    // Blank-space click (a pan gesture that never moved): deselect.
+    if (dragRef.current && !dragRef.current.moved) onDeselect();
     dragRef.current = null;
   };
   // Cursor-anchored zoom on a native non-passive wheel listener: React's
@@ -607,7 +622,9 @@ export function ResearchNodeDrawer({
     setFollowUp("");
   };
   return (
-    <div className="absolute inset-y-0 right-0 z-20 w-full sm:w-[420px] border-l bg-card shadow-lg flex flex-col">
+    // ≥sm: an in-flow panel column under the unified top bar (the
+    // knowledge-graph detail-panel look); below sm: a full-width overlay.
+    <div className="absolute inset-y-0 right-0 z-20 w-full sm:static sm:z-auto sm:w-[420px] sm:shrink-0 border-l bg-card flex flex-col shadow-lg sm:shadow-none">
       <div className="flex items-start justify-between gap-2 border-b p-3">
         <div className="flex items-start gap-2 min-w-0">
           <span className={cn("h-2 w-2 rounded-full shrink-0 mt-1.5", statusDotClass(node.status))} />

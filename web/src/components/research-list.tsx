@@ -29,10 +29,17 @@ export function ResearchListPane({
   agentId,
   activeId,
   onDeleted,
+  onOpen,
+  onCreated,
 }: {
   agentId: string;
   activeId: string | null;
   onDeleted: (id: string) => void;
+  // In-place open (master-detail list page): when provided, card clicks /
+  // create success hand the rid to the host instead of router.push — the
+  // [rid] route's left pane omits them and keeps the route navigation.
+  onOpen?: (id: string) => void;
+  onCreated?: (id: string) => void;
 }) {
   const t = useT();
   const { locale } = useLocale();
@@ -86,7 +93,8 @@ export function ResearchListPane({
       const rid = res.research?.id;
       if (res.ok && rid) {
         setQuestion("");
-        router.push(`/agents/${agentId}/research/${rid}`);
+        if (onCreated) onCreated(rid);
+        else router.push(`/agents/${agentId}/research/${rid}`);
       }
     } finally {
       setCreating(false);
@@ -146,7 +154,7 @@ export function ResearchListPane({
           {researches.map((r) => (
             <div
               key={r.id}
-              onClick={() => router.push(`/agents/${agentId}/research/${r.id}`)}
+              onClick={() => (onOpen ? onOpen(r.id) : router.push(`/agents/${agentId}/research/${r.id}`))}
               className={cn(
                 "rounded-md border bg-card p-3 cursor-pointer hover:border-surge-cyan/50 transition-colors",
                 activeId === r.id && "bg-accent",

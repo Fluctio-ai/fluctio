@@ -400,6 +400,7 @@ func (s *Server) Run(ctx context.Context) error {
 	mux.HandleFunc("DELETE /api/agents/{agentID}/research/{rid}", auth(s.handleResearchDelete))
 	mux.HandleFunc("POST /api/agents/{agentID}/research/{rid}/nodes", auth(s.handleResearchNodeCreate))
 	mux.HandleFunc("POST /api/agents/{agentID}/research/{rid}/nodes/{nodeID}/stop", auth(s.handleResearchNodeStop))
+	mux.HandleFunc("POST /api/agents/{agentID}/research/{rid}/nodes/{nodeID}/retry", auth(s.handleResearchNodeRetry))
 	mux.HandleFunc("POST /api/chat/stream", auth(s.handleChatStream))
 	mux.HandleFunc("POST /api/chat/team/stream", auth(s.handleTeamChatStream))
 	mux.HandleFunc("POST /api/chat/steer", auth(s.handleChatSteer))
