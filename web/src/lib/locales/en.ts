@@ -182,6 +182,7 @@ const en: Record<string, string> = {
   "research.detail": "Details",
   "research.selectHint": "Pick a research on the left, or create one",
   "research.compose": "Compose & save",
+  "research.composeCheck": "Check this node (for compose & save)",
   "research.composeTitle": "Compose research into the knowledge base",
   "research.composeDesc": "{n} node(s) checked. The model will organize them along the question threads and write the result via its KB tools (a new note by default).",
   "research.composeInstructionPh": "Extra requirements (optional): append to an existing note / distill into a todo / conclusions only…",

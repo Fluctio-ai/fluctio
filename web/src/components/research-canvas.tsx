@@ -210,10 +210,11 @@ function statusDotClass(status: string): string {
   }
 }
 
-// Source tier dot: 1=official/independent (emerald), 2=secondary (amber),
-// else neutral. Shared by the card meta row and the drawer source badges.
+// Source tier dot: 1=official/independent (success), 2=secondary (warning),
+// else neutral. Semantic tokens keep the meaning mapped to the system's
+// signal palette and AA-legible in both themes.
 function tierDotClass(tier: number): string {
-  return tier === 1 ? "bg-emerald-500" : tier === 2 ? "bg-amber-500" : "bg-muted-foreground/40";
+  return tier === 1 ? "bg-success" : tier === 2 ? "bg-warning" : "bg-muted-foreground/40";
 }
 
 export function ResearchCanvas({
@@ -473,7 +474,7 @@ export function ResearchCanvas({
                   disabled={spawning}
                   onPointerDown={(e) => e.stopPropagation()}
                   onClick={() => onSpawnPill(p.parentId, p.question)}
-                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:bg-surge-cyan/10 hover:text-surge-cyan disabled:cursor-default disabled:opacity-50 cursor-pointer"
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground/60 transition-colors outline-none hover:bg-surge-cyan/10 hover:text-surge-cyan focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-default disabled:opacity-50 cursor-pointer"
                 >
                   <ChevronsRightIcon className="h-4 w-4" />
                 </button>
@@ -517,10 +518,11 @@ export function ResearchCanvas({
                 />
                 <button
                   type="button"
+                  aria-label={t("chat.sendMessage")}
                   className={cn(
                     // Cyan when there's input — the idle gray plane reads as
                     // inert, which it is (disabled until text lands).
-                    "flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-surge-cyan/10 hover:text-surge-cyan disabled:opacity-50 cursor-pointer",
+                    "flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors outline-none hover:bg-surge-cyan/10 hover:text-surge-cyan focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50 cursor-pointer",
                     draft ? "text-surge-cyan" : "text-muted-foreground/60",
                   )}
                   disabled={!draft}
@@ -617,14 +619,14 @@ export function ResearchCanvas({
                         type="button"
                         role="checkbox"
                         aria-checked={checkedIds.has(n.id)}
-                        aria-label={t("research.compose")}
+                        aria-label={t("research.composeCheck")}
                         onPointerDown={(e) => e.stopPropagation()}
                         onClick={(e) => {
                           e.stopPropagation();
                           onToggleCheck(n.id);
                         }}
                         className={cn(
-                          "mr-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors cursor-pointer",
+                          "mr-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors outline-none cursor-pointer focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50",
                           checkedIds.has(n.id)
                             ? "border-surge-cyan bg-surge-cyan text-primary-foreground shadow-xs"
                             : "border-muted-foreground/50 bg-background/60 hover:border-surge-cyan hover:bg-surge-cyan/10",
@@ -841,7 +843,7 @@ export function ResearchNodeDrawer({
               placeholder={t("research.followUpPlaceholder")}
               className="h-8 text-sm"
             />
-            <Button type="submit" size="icon" className="h-8 w-8 shrink-0" disabled={spawning || !followUp.trim()}>
+            <Button type="submit" size="icon" className="h-8 w-8 shrink-0" aria-label={t("chat.sendMessage")} disabled={spawning || !followUp.trim()}>
               <Send className="h-3.5 w-3.5" />
             </Button>
           </form>

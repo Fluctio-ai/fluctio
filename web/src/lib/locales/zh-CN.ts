@@ -182,6 +182,7 @@ const zhCN: Record<string, string> = {
   "research.detail": "查看详情",
   "research.selectHint": "从左侧选择研究，或新建一个",
   "research.compose": "整理入库",
+  "research.composeCheck": "勾选此节点（用于整理入库）",
   "research.composeTitle": "整理研究内容入库",
   "research.composeDesc": "已勾选 {n} 个节点。模型会按提问脉络整理成一篇内容，并调用知识库工具写入（默认存为新笔记）。",
   "research.composeInstructionPh": "附加要求（可选）：例如追加到某个已有笔记 / 提炼成待办 / 只保留结论…",
