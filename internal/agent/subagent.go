@@ -171,14 +171,17 @@ func (a *Agent) runSubagentLoop(ctx context.Context, task string, maxIterations 
 		// 参数也带着占位符写盘;双向都收进包装一处,不再手抄。
 		resp, err := a.bgProvider().Chat(ctx, llmMsgs, callTools, a.model, a.maxTokens, a.temperature)
 		if err != nil {
-			// If the ctx itself expired, the parent caller has more
-			// useful framing than "context deadline exceeded" mid-
-			// stream — surface the timeout explicitly so the parent
-			// agent can decide to retry with a tighter task scope.
-			if errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			// Distinguish the three ctx exits: deadline (budget framing for
+			// the parent), explicit cancel (research-node stop — callers
+			// match this with errors.Is(err, context.Canceled)), and plain
+			// request failure (wrapped for classification).
+			if errors.Is(err, context.DeadlineExceeded) {
 				return "", fmt.Errorf(
 					"subagent ran out of its %s wall-time budget at iteration %d — task was too large; the parent should retry with a tighter scope or lower max_iterations",
 					subagentDefaultTimeout, i+1)
+			}
+			if ctx.Err() != nil {
+				return "", fmt.Errorf("subagent turn cancelled: %w", ctx.Err())
 			}
 			return "", fmt.Errorf("subagent chat failed at iteration %d: %w", i+1, err)
 		}

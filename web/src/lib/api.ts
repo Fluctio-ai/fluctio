@@ -4165,3 +4165,27 @@ export async function createResearchNode(
   );
   return res.json();
 }
+
+export async function stopResearchNode(
+  agentId: string,
+  researchId: string,
+  nodeId: string,
+): Promise<{ ok: boolean; error?: string }> {
+  const res = await apiFetch(
+    `/api/agents/${agentId}/research/${encodeURIComponent(researchId)}/nodes/${encodeURIComponent(nodeId)}/stop`,
+    { method: "POST" },
+  );
+  return res.json();
+}
+
+export async function retryResearchNode(
+  agentId: string,
+  researchId: string,
+  nodeId: string,
+): Promise<{ ok: boolean; error?: string }> {
+  const res = await apiFetch(
+    `/api/agents/${agentId}/research/${encodeURIComponent(researchId)}/nodes/${encodeURIComponent(nodeId)}/retry`,
+    { method: "POST" },
+  );
+  return res.json();
+}

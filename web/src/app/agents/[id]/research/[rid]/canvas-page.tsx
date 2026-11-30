@@ -6,19 +6,22 @@
 // node is still "running"; spawning a follow-up creates a child node
 // (async server-side) and the poll flips it to its answer in place.
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ArrowLeft } from "lucide-react";
 import {
   createResearchNode,
+  retryResearchNode,
+  stopResearchNode,
   getResearchTree,
   type ResearchNodeRow,
   type ResearchSummary,
 } from "@/lib/api";
 import { useAgentIdFromURL } from "@/hooks/use-agent-id";
 import { useT } from "@/lib/i18n";
+import { ResearchListPane } from "@/components/research-list";
 import { ResearchCanvas, ResearchNodeDrawer } from "@/components/research-canvas";
 
 export default function ResearchCanvasPage() {
@@ -101,14 +104,41 @@ export default function ResearchCanvasPage() {
       .finally(() => setSpawning(false));
   };
 
+  // Stop an in-flight turn: the backend cancels the context and the poll
+  // flips the row to failed ("已手动停止") on its own.
+  const onStopNode = (nodeId: string) => {
+    if (!agentId || !rid) return;
+    stopResearchNode(agentId, rid, nodeId).then(() => load());
+  };
+
+  // Re-run a failed node in place: the row resets to running and the same
+  // turn (fresh ancestor chain) fires again.
+  const onRetryNode = (nodeId: string) => {
+    if (!agentId || !rid) return;
+    retryResearchNode(agentId, rid, nodeId).then(() => load());
+  };
+
   return (
+    // Master-detail (workflows dialect): research list on the left, canvas
+    // on the right. Below md the list hides and the canvas fills the width
+    // — the top bar's ArrowLeft covers back-navigation there.
     <div className="flex h-full">
+      <div
+        style={{ "--pane-lw": "280px" } as CSSProperties}
+        className="border-r bg-muted/30 flex-col w-full md:w-[var(--pane-lw)] md:shrink-0 overflow-y-auto p-2 space-y-1 hidden md:flex"
+      >
+        <ResearchListPane
+          agentId={agentId}
+          activeId={rid || null}
+          onDeleted={() => router.push(`/agents/${agentId}/research/`)}
+        />
+      </div>
       <div className="relative flex-1 min-w-0 flex flex-col">
         <div className="flex items-center gap-2 border-b px-2 py-2 shrink-0">
           <Button
             variant="ghost"
             size="icon"
-            className="h-7 w-7 shrink-0"
+            className="h-7 w-7 shrink-0 md:hidden"
             onClick={() => router.push(`/agents/${agentId}/research/`)}
           >
             <ArrowLeft className="h-4 w-4" />
@@ -134,6 +164,8 @@ export default function ResearchCanvasPage() {
               selectedId={selected?.id ?? null}
               onSelect={setSelected}
               onSpawnPill={onSpawnPill}
+              onStop={onStopNode}
+              onRetry={onRetryNode}
               spawning={spawning}
             />
           )}
@@ -145,6 +177,8 @@ export default function ResearchCanvasPage() {
           node={selected}
           onClose={() => setSelected(null)}
           onSpawn={onSpawn}
+          onStop={onStopNode}
+          onRetry={onRetryNode}
           spawning={spawning}
         />
       </div>

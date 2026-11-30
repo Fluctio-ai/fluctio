@@ -196,3 +196,14 @@ func (d *DBStore) FinishResearchNode(ctx context.Context, agentID, researchID, n
 		researchID, agentID)
 	return err
 }
+
+// ResetResearchNode flips a failed node back to running and clears its
+// outcome fields — the retry path then re-runs the turn in place.
+func (d *DBStore) ResetResearchNode(ctx context.Context, agentID, researchID, nodeID string) error {
+	_, err := d.db.ExecContext(ctx,
+		`UPDATE research_nodes SET status = 'running', answer_md = '', options_json = '',
+			sources_json = '', error = '', updated_at = CURRENT_TIMESTAMP
+			WHERE agent_id = `+d.ph(1)+` AND research_id = `+d.ph(2)+` AND id = `+d.ph(3),
+		agentID, researchID, nodeID)
+	return err
+}

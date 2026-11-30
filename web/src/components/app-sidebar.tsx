@@ -53,7 +53,7 @@ import { useT } from "@/lib/i18n";
 // the sidebar showing the platform nav for /agents/<id>/project/...
 function extractAgentId(pathname: string): string | null {
   const match = pathname.match(
-    /^\/agents\/([^/]+)\/(chat|workflows|customize|skills|models|sessions|channels|chats|scheduler|project|wiki|knowledge|memory|regex-hooks)/,
+    /^\/agents\/([^/]+)\/(chat|workflows|customize|skills|models|sessions|channels|chats|scheduler|project|wiki|knowledge|memory|regex-hooks|research)/,
   );
   return match ? match[1] : null;
 }

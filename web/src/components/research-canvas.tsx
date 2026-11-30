@@ -45,6 +45,10 @@ type LayoutItem =
   | { kind: "card"; node: ResearchNodeRow; x: number; y: number; h: number }
   | { kind: "pill"; parentId: string; question: string; x: number; y: number };
 
+// pillKey is the offsets-map id for a follow-up pill (stable across
+// renders; parentId alone is unique per pill column).
+const pillKey = (parentId: string, question: string) => `pill:${parentId}:${question}`;
+
 // estHeight estimates a card's laid-out height from its content — the pure
 // layout pass needs a number before render. Rough char-based line estimate
 // (≈34 chars/line at 14px in a 380-16*2px column), clamped 140–600. The
@@ -170,6 +174,13 @@ function parseOptions(node: ResearchNodeRow): string[] {
   }
 }
 
+// formatResearchCitations rewrites the model's bare [n](url) citation links
+// to spaced [n] badges: adjacent bare numbers read as one number ("123"),
+// and brackets make each badge scannable.
+function formatResearchCitations(md: string): string {
+  return md.replace(/\[(\d+)\]\((https?:\/\/[^)\s]+)\)/g, "[[$1]]($2) ");
+}
+
 // statusDot colors: running=pulsing accent, done=neutral, failed=destructive.
 function statusDotClass(status: string): string {
   switch (status) {
@@ -193,12 +204,16 @@ export function ResearchCanvas({
   selectedId,
   onSelect,
   onSpawnPill,
+  onStop,
+  onRetry,
   spawning,
 }: {
   nodes: ResearchNodeRow[];
   selectedId: string | null;
   onSelect: (n: ResearchNodeRow) => void;
   onSpawnPill: (parentId: string, question: string) => void;
+  onStop: (nodeId: string) => void;
+  onRetry: (nodeId: string) => void;
   spawning: boolean;
 }) {
   const t = useT();
@@ -206,43 +221,20 @@ export function ResearchCanvas({
   const items = React.useMemo(() => layoutTree(nodes), [nodes]);
   const [offset, setOffset] = React.useState({ x: 24, y: 56 });
   const [scale, setScale] = React.useState(1);
-  // User-dragged position offsets on top of the layout, per node id — a
-  // subtree drag writes every descendant at once so the tree never breaks.
+  // User-dragged position offsets on top of the layout, per node id —
+  // dragging moves ONLY the grabbed node (knowledge-graph semantics);
+  // edges stretch, children stay put.
   const [nodeOffsets, setNodeOffsets] = React.useState<Map<string, { dx: number; dy: number }>>(new Map());
   const [draggingId, setDraggingId] = React.useState<string | null>(null);
   const dragRef = React.useRef<{ px: number; py: number; ox: number; oy: number } | null>(null);
-  const cardDragRef = React.useRef<{
-    node: ResearchNodeRow;
+  const itemDragRef = React.useRef<{
+    id: string;
     px: number;
     py: number;
     base: Map<string, { dx: number; dy: number }>;
-    ids: string[];
     moved: boolean;
   } | null>(null);
   const containerRef = React.useRef<HTMLDivElement>(null);
-
-  // Children index for subtree drags (computed from parent_id on the spot).
-  const childrenIdx = React.useMemo(() => {
-    const m = new Map<string, string[]>();
-    for (const n of nodes) {
-      if (!n.parent_id) continue;
-      const list = m.get(n.parent_id);
-      if (list) list.push(n.id);
-      else m.set(n.parent_id, [n.id]);
-    }
-    return m;
-  }, [nodes]);
-
-  const subtreeIds = (id: string): string[] => {
-    const out: string[] = [];
-    const stack = [id];
-    while (stack.length) {
-      const cur = stack.pop()!;
-      out.push(cur);
-      for (const c of childrenIdx.get(cur) ?? []) stack.push(c);
-    }
-    return out;
-  };
 
   const bounds = React.useMemo(() => {
     let w = 0;
@@ -279,35 +271,34 @@ export function ResearchCanvas({
     (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
     dragRef.current = { px: e.clientX, py: e.clientY, ox: offset.x, oy: offset.y };
   };
-  // Card-handle drag: within the 4px threshold it stays a click (opens the
-  // drawer on release), past it the whole subtree follows the pointer.
-  const startCardDrag = (e: React.PointerEvent, n: ResearchNodeRow) => {
-    e.stopPropagation(); // keep the canvas pan off the question-row handle
+  // Item drag (cards and pills alike): within the 4px threshold it stays
+  // a click (card → drawer select), past it ONLY the grabbed item follows
+  // the pointer — knowledge-graph semantics, edges just stretch. Pills
+  // never spawn from their body; only the arrow button does.
+  const startItemDrag = (e: React.PointerEvent, id: string) => {
+    e.stopPropagation(); // keep the canvas pan off the item
     (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
-    cardDragRef.current = {
-      node: n,
+    itemDragRef.current = {
+      id,
       px: e.clientX,
       py: e.clientY,
       base: nodeOffsets,
-      ids: subtreeIds(n.id),
       moved: false,
     };
   };
   const onPointerMove = (e: React.PointerEvent) => {
-    const cd = cardDragRef.current;
+    const cd = itemDragRef.current;
     if (cd) {
       const dx = e.clientX - cd.px;
       const dy = e.clientY - cd.py;
       if (!cd.moved) {
         if (Math.abs(dx) < 4 && Math.abs(dy) < 4) return;
         cd.moved = true;
-        setDraggingId(cd.node.id);
+        setDraggingId(cd.id);
       }
       const next = new Map(cd.base);
-      for (const id of cd.ids) {
-        const prev = next.get(id) ?? { dx: 0, dy: 0 };
-        next.set(id, { dx: prev.dx + dx, dy: prev.dy + dy });
-      }
+      const prev = next.get(cd.id) ?? { dx: 0, dy: 0 };
+      next.set(cd.id, { dx: prev.dx + dx, dy: prev.dy + dy });
       setNodeOffsets(next);
       return;
     }
@@ -316,11 +307,16 @@ export function ResearchCanvas({
     setOffset({ x: d.ox + (e.clientX - d.px), y: d.oy + (e.clientY - d.py) });
   };
   const onPointerUp = () => {
-    const cd = cardDragRef.current;
+    const cd = itemDragRef.current;
     if (cd) {
-      cardDragRef.current = null;
+      itemDragRef.current = null;
       setDraggingId(null);
-      if (!cd.moved) onSelect(cd.node);
+      // Pill bodies never spawn on click — only the arrow does (a drag
+      // mis-click must not fire an expensive LLM turn). Cards select.
+      if (!cd.moved && !cd.id.startsWith("pill:")) {
+        const n = nodes.find((x) => x.id === cd.id);
+        if (n) onSelect(n);
+      }
       return;
     }
     dragRef.current = null;
@@ -366,7 +362,14 @@ export function ResearchCanvas({
           height: bounds.h,
         }}
       >
-        <svg className="absolute inset-0 pointer-events-none" width={bounds.w} height={bounds.h}>
+        {/* overflow-visible: the SVG must not clip at its own box when a
+            dragged node leaves the layout bounds — the only clip is the
+            outer viewport, exactly like an infinite canvas. */}
+        <svg
+          className="pointer-events-none absolute inset-0 overflow-visible"
+          width={bounds.w}
+          height={bounds.h}
+        >
           {items.map((p, i) => {
             const parentId = p.kind === "card" ? p.node.parent_id : p.parentId;
             const parent = parentId ? cardPosById.get(parentId) : undefined;
@@ -374,7 +377,10 @@ export function ResearchCanvas({
             // Edges follow dragged nodes: each endpoint applies its node's
             // user offset (pills don't drag, so their end stays put).
             const parentOff = parentId ? nodeOffsets.get(parentId) : undefined;
-            const childOff = p.kind === "card" ? nodeOffsets.get(p.node.id) : undefined;
+            const childOff =
+              p.kind === "card"
+                ? nodeOffsets.get(p.node.id)
+                : nodeOffsets.get(pillKey(p.parentId, p.question));
             const x1 = parent.x + CARD_W + (parentOff?.dx ?? 0);
             const y1 = parent.y + EDGE_DY + (parentOff?.dy ?? 0);
             const x2 = p.x + (childOff?.dx ?? 0);
@@ -395,21 +401,41 @@ export function ResearchCanvas({
         </svg>
         {items.map((p, i) => {
           if (p.kind === "pill") {
+            const key = pillKey(p.parentId, p.question);
+            const off = nodeOffsets.get(key);
             return (
-              <button
+              // Body: drag/select only — spawning lives in the arrow button,
+              // so a drag mis-click never fires an expensive LLM turn.
+              <div
                 key={`pill-${p.parentId}-${i}`}
-                type="button"
-                disabled={spawning}
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={() => onSpawnPill(p.parentId, p.question)}
-                className="absolute flex items-center gap-2 rounded-lg border bg-card/70 px-3 text-left shadow-xs transition-colors cursor-pointer hover:border-surge-cyan/60 disabled:cursor-default disabled:opacity-60"
-                style={{ left: p.x, top: p.y, width: CARD_W, height: PILL_H }}
+                role="button"
+                tabIndex={0}
+                onPointerDown={(e) => startItemDrag(e, key)}
+                className={cn(
+                  "absolute flex items-center gap-2 rounded-lg border bg-card/70 px-3 text-left shadow-xs transition-colors cursor-grab active:cursor-grabbing hover:border-surge-cyan/60",
+                  draggingId === key && "z-10 shadow-md",
+                )}
+                style={{
+                  left: p.x + (off?.dx ?? 0),
+                  top: p.y + (off?.dy ?? 0),
+                  width: CARD_W,
+                  height: PILL_H,
+                }}
               >
                 <span className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground">
                   {p.question}
                 </span>
-                <ChevronsRightIcon className="h-3.5 w-3.5 shrink-0 text-muted-foreground/60" />
-              </button>
+                <button
+                  type="button"
+                  aria-label={t("research.spawn")}
+                  disabled={spawning}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={() => onSpawnPill(p.parentId, p.question)}
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:bg-surge-cyan/10 hover:text-surge-cyan disabled:cursor-default disabled:opacity-50 cursor-pointer"
+                >
+                  <ChevronsRightIcon className="h-4 w-4" />
+                </button>
+              </div>
             );
           }
           const n = p.node;
@@ -427,11 +453,11 @@ export function ResearchCanvas({
                 width: CARD_W,
               }}
             >
-              {/* Question row: drag handle for the whole subtree — click
-                  (no 4px excursion) still opens the drawer. */}
+              {/* Question row: drag handle — click (no 4px excursion)
+                  selects the node. */}
               <div
                 className="flex h-7 items-center gap-2 cursor-grab active:cursor-grabbing"
-                onPointerDown={(e) => startCardDrag(e, n)}
+                onPointerDown={(e) => startItemDrag(e, n.id)}
               >
                 <span className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground">
                   {n.question}
@@ -445,24 +471,44 @@ export function ResearchCanvas({
                 className={cn(
                   "flex flex-col rounded-lg border bg-card p-4 shadow-xs transition-[box-shadow,border-color] hover:shadow-sm",
                   draggingId === n.id && "shadow-md",
-                  selectedId === n.id && "border-surge-cyan ring-1 ring-surge-cyan/40",
+                  // Strong selection affordance: the drawer shows THIS node.
+                  selectedId === n.id && "border-surge-cyan ring-2 ring-surge-cyan/50 shadow-md",
                   n.status === "failed" && "border-destructive/40",
                 )}
                 style={{ height: p.h }}
                 onPointerDown={(e) => e.stopPropagation()}
+                onClick={() => onSelect(n)}
               >
                 {n.status === "running" && (
                   <div className="flex items-center gap-2 text-sm text-muted-foreground">
                     <Loader2 className="h-4 w-4 animate-spin" /> {t("research.nodeRunning")}
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="ml-auto h-6 shrink-0 px-2 text-2xs"
+                      onClick={() => onStop(n.id)}
+                    >
+                      {t("research.stop")}
+                    </Button>
                   </div>
                 )}
                 {n.status === "failed" && (
-                  <div className="text-sm text-destructive line-clamp-4 break-words">{n.error}</div>
+                  <div className="flex items-start gap-2 text-sm text-destructive">
+                    <span className="line-clamp-4 break-words min-w-0">{n.error}</span>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="ml-auto h-6 shrink-0 px-2 text-2xs"
+                      onClick={() => onRetry(n.id)}
+                    >
+                      {t("research.retry")}
+                    </Button>
+                  </div>
                 )}
                 {n.status === "done" && (
                   <>
                     <div data-card-scroll className="min-h-0 flex-1 overflow-y-auto text-sm">
-                      <ChatMarkdown text={n.answer_md} />
+                      <ChatMarkdown text={formatResearchCitations(n.answer_md)} />
                     </div>
                     <div className="mt-3 flex shrink-0 items-center gap-1.5">
                       {/* 0 sources (degraded/no-citation answer) shows just the
@@ -535,11 +581,15 @@ export function ResearchNodeDrawer({
   node,
   onClose,
   onSpawn,
+  onStop,
+  onRetry,
   spawning,
 }: {
   node: ResearchNodeRow | null;
   onClose: () => void;
   onSpawn: (question: string) => void;
+  onStop: (nodeId: string) => void;
+  onRetry: (nodeId: string) => void;
   spawning: boolean;
 }) {
   const t = useT();
@@ -571,10 +621,23 @@ export function ResearchNodeDrawer({
         {node.status === "running" && (
           <div className="flex items-center gap-2 text-sm text-muted-foreground">
             <Loader2 className="h-4 w-4 animate-spin" /> {t("research.nodeRunning")}
+            <Button
+              variant="outline"
+              size="sm"
+              className="ml-auto h-6 shrink-0 px-2 text-2xs"
+              onClick={() => onStop(node.id)}
+            >
+              {t("research.stop")}
+            </Button>
           </div>
         )}
         {node.status === "failed" && (
-          <div className="text-sm text-destructive whitespace-pre-wrap break-words">{node.error}</div>
+          <div className="space-y-2">
+            <div className="text-sm text-destructive whitespace-pre-wrap break-words">{node.error}</div>
+            <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => onRetry(node.id)}>
+              {t("research.retry")}
+            </Button>
+          </div>
         )}
         {node.status === "done" && (
           <>
@@ -600,7 +663,7 @@ export function ResearchNodeDrawer({
               </div>
             )}
             <div className="text-sm">
-              <ChatMarkdown text={node.answer_md} />
+              <ChatMarkdown text={formatResearchCitations(node.answer_md)} />
             </div>
           </>
         )}

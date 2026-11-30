@@ -202,6 +202,8 @@ type Store interface {
 	ListResearchNodes(ctx context.Context, agentID, researchID string) ([]*ResearchNode, error)
 	FinishResearchNode(ctx context.Context, agentID, researchID, nodeID,
 		status, answerMD, optionsJSON, sourcesJSON, errText string) error
+	// ResetResearchNode flips a failed node back to running (retry path).
+	ResetResearchNode(ctx context.Context, agentID, researchID, nodeID string) error
 	// ResolveActiveSessionKey returns the most recently updated session_key
 	// for the (channel, accountID, chatID) triple, or ErrNotFound. Used by
 	// IM routing to pick the conversation thread an inbound message

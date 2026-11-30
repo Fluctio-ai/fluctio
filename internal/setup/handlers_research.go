@@ -16,6 +16,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fluctio-ai/fluctio/internal/agent"
@@ -28,6 +29,18 @@ const researchTitleMaxRunes = 60
 // researchTurnTimeout bounds one node turn — same wall-time budget as a
 // subagent run (search + fetch iterations included).
 const researchTurnTimeout = 15 * time.Minute
+
+// researchStoppedMessage is the error text stored on a node whose turn was
+// cancelled via the stop endpoint (context.Canceled from the turn ctx).
+const researchStoppedMessage = "已手动停止"
+
+// runningTurns tracks in-flight research node turns so the stop endpoint
+// can cancel the underlying context — the goroutine then finishes the row
+// as failed with researchStoppedMessage.
+var runningTurns = struct {
+	mu sync.Mutex
+	m  map[string]context.CancelFunc
+}{m: make(map[string]context.CancelFunc)}
 
 // generateResearchID mints research/node ids in the platform's
 // `<prefix>_<hex20>` shape (see generateProjectID).
@@ -181,6 +194,64 @@ func (s *Server) handleResearchNodeCreate(w http.ResponseWriter, r *http.Request
 	jsonResponse(w, http.StatusOK, map[string]any{"ok": true, "nodeId": nodeID})
 }
 
+// handleResearchNodeStop — POST /api/agents/{agentID}/research/{rid}/nodes/{nodeID}/stop
+// Cancels an in-flight node turn; the row flips to failed ("已手动停止")
+// via the turn goroutine's finish path. 409 when the node isn't running.
+func (s *Server) handleResearchNodeStop(w http.ResponseWriter, r *http.Request) {
+	agentID, rid, ok := s.resolveResearch(r)
+	if !ok {
+		jsonResponse(w, http.StatusNotFound, map[string]any{"ok": false, "error": "research not found"})
+		return
+	}
+	nodeID := r.PathValue("nodeID")
+	if _, err := s.dataStore.GetResearchNode(r.Context(), agentID, rid, nodeID); err != nil {
+		jsonResponse(w, http.StatusNotFound, map[string]any{"ok": false, "error": "node not found"})
+		return
+	}
+	runningTurns.mu.Lock()
+	cancel, ok := runningTurns.m[nodeID]
+	runningTurns.mu.Unlock()
+	if !ok {
+		jsonResponse(w, http.StatusConflict, map[string]any{"ok": false, "error": "node is not running"})
+		return
+	}
+	cancel()
+	jsonResponse(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleResearchNodeRetry — POST /api/agents/{agentID}/research/{rid}/nodes/{nodeID}/retry
+// Re-runs a failed node in place: resets the row to running and re-spawns
+// the turn with a freshly loaded ancestor chain.
+func (s *Server) handleResearchNodeRetry(w http.ResponseWriter, r *http.Request) {
+	agentID, rid, ok := s.resolveResearch(r)
+	if !ok {
+		jsonResponse(w, http.StatusNotFound, map[string]any{"ok": false, "error": "research not found"})
+		return
+	}
+	ag := s.resolveAgent(r, agentID)
+	nodeID := r.PathValue("nodeID")
+	node, err := s.dataStore.GetResearchNode(r.Context(), agentID, rid, nodeID)
+	if err != nil {
+		jsonResponse(w, http.StatusNotFound, map[string]any{"ok": false, "error": "node not found"})
+		return
+	}
+	if node.Status != store.ResearchNodeFailed {
+		jsonResponse(w, http.StatusConflict, map[string]any{"ok": false, "error": "only failed nodes can be retried"})
+		return
+	}
+	ancestors, err := s.researchAncestorChain(r.Context(), agentID, rid, node)
+	if err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	if err := s.dataStore.ResetResearchNode(r.Context(), agentID, rid, nodeID); err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	s.spawnResearchNodeTurn(ag, agentID, rid, nodeID, ancestors, node.Question)
+	jsonResponse(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 // researchAncestorChain walks from the parent node up to the root and
 // returns the premises root-first; conclusions are truncated downstream by
 // buildResearchTask.
@@ -244,13 +315,25 @@ func (s *Server) spawnResearchNodeTurn(ag AgentHandle, agentID, researchID, node
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), researchTurnTimeout)
-		defer cancel()
+		runningTurns.mu.Lock()
+		runningTurns.m[nodeID] = cancel
+		runningTurns.mu.Unlock()
+		defer func() {
+			cancel()
+			runningTurns.mu.Lock()
+			delete(runningTurns.m, nodeID)
+			runningTurns.mu.Unlock()
+		}()
 		res, err := ag.RunResearchNodeTurn(ctx, ancestors, question)
 		finishCtx := context.Background()
 		if err != nil {
+			errText := err.Error()
+			if errors.Is(err, context.Canceled) {
+				errText = researchStoppedMessage
+			}
 			slog.Warn("research node turn failed", "agent", agentID, "node", nodeID, "err", err)
 			_ = s.dataStore.FinishResearchNode(finishCtx, agentID, researchID, nodeID,
-				store.ResearchNodeFailed, "", "", "", err.Error())
+				store.ResearchNodeFailed, "", "", "", errText)
 			return
 		}
 		// nil slices marshal as the literal "null" — normalize so the
