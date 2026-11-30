@@ -107,6 +107,10 @@ type AgentHandle interface {
 	// retrieval-grounded loop (web_search/web_fetch only) under the
 	// research grounding contract. See specs/research-canvas/SPEC.md.
 	RunResearchNodeTurn(ctx context.Context, ancestors []agent.ResearchAncestor, question string) (*agent.ResearchNodeResult, error)
+	// RunResearchComposeTurn organizes selected canvas nodes into one
+	// document along their question threads and lets the model write it
+	// into the KB via its note/flash/todo tools; returns the report text.
+	RunResearchComposeTurn(ctx context.Context, rootQuestion string, nodes []agent.ResearchComposeNode, instruction string) (string, error)
 }
 
 // AgentProvider is implemented by gateway.UserSpace's agent manager — used
@@ -401,6 +405,7 @@ func (s *Server) Run(ctx context.Context) error {
 	mux.HandleFunc("POST /api/agents/{agentID}/research/{rid}/nodes", auth(s.handleResearchNodeCreate))
 	mux.HandleFunc("POST /api/agents/{agentID}/research/{rid}/nodes/{nodeID}/stop", auth(s.handleResearchNodeStop))
 	mux.HandleFunc("POST /api/agents/{agentID}/research/{rid}/nodes/{nodeID}/retry", auth(s.handleResearchNodeRetry))
+	mux.HandleFunc("POST /api/agents/{agentID}/research/{rid}/compose", auth(s.handleResearchCompose))
 	mux.HandleFunc("POST /api/chat/stream", auth(s.handleChatStream))
 	mux.HandleFunc("POST /api/chat/team/stream", auth(s.handleTeamChatStream))
 	mux.HandleFunc("POST /api/chat/steer", auth(s.handleChatSteer))

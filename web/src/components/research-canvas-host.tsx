@@ -4,17 +4,28 @@
 // right column extracted so the standalone list page can open a canvas in
 // place (master-detail, no route change) — both render this host, so the
 // behaviour is identical. Owns the top bar, the 2s tree poll while any
-// node is still "running", the spawn/stop/retry flows, and the detail
-// drawer as an absolute overlay on the main area. rid comes in as a prop;
-// leaving the canvas (mobile ArrowLeft — the host itself has no delete
-// UI) delegates to onDeleted(rid): the route page maps that to router.push
-// on the list, the list page clears its selection.
+// node is still "running", the spawn/stop/retry flows, the compose
+// (organize-and-save) dialog over checked nodes, and the detail drawer as
+// an absolute overlay on the main area. rid comes in as a prop; leaving
+// the canvas (mobile ArrowLeft — the host itself has no delete UI)
+// delegates to onDeleted(rid): the route page maps that to router.push on
+// the list, the list page clears its selection.
 
 import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { ArrowLeft, ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Textarea } from "@/components/ui/textarea";
+import { ArrowLeft, ChevronLeftIcon, ChevronRightIcon, Loader2, NotebookPen } from "lucide-react";
+import {
+  composeResearch,
   createResearchNode,
   retryResearchNode,
   stopResearchNode,
@@ -23,6 +34,7 @@ import {
   type ResearchSummary,
 } from "@/lib/api";
 import { useT } from "@/lib/i18n";
+import { ChatMarkdown } from "@/components/chat-markdown";
 import { ResearchCanvas, ResearchNodeDrawer } from "@/components/research-canvas";
 
 export function ResearchCanvasHost({
@@ -35,9 +47,8 @@ export function ResearchCanvasHost({
   agentId: string;
   rid: string;
   onDeleted: (id: string) => void;
-  // Route page only: it owns a collapsible left list pane and passes the
-  // toggle down so the control lives in the top bar. The list page embeds
-  // the host without a pane and omits these — no button rendered.
+  // Both page shells own a collapsible left list pane and pass the toggle
+  // down so the control lives in the host top bar.
   leftCollapsed?: boolean;
   onToggleLeft?: () => void;
 }) {
@@ -48,6 +59,14 @@ export function ResearchCanvasHost({
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState<ResearchNodeRow | null>(null);
   const [spawning, setSpawning] = useState(false);
+  // Compose selection + dialog state. checkedIds survives node polls (the
+  // 2s refresh must not clear the operator's picks) and resets with the
+  // rid below.
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
+  const [composeOpen, setComposeOpen] = useState(false);
+  const [composeInstruction, setComposeInstruction] = useState("");
+  const [composeState, setComposeState] = useState<"idle" | "running" | "done" | "error">("idle");
+  const [composeSummary, setComposeSummary] = useState("");
 
   const load = useCallback(async () => {
     if (!agentId || !rid) {
@@ -79,6 +98,11 @@ export function ResearchCanvasHost({
     setResearch(null);
     setNodes([]);
     setSelected(null);
+    setCheckedIds(new Set());
+    setComposeOpen(false);
+    setComposeState("idle");
+    setComposeSummary("");
+    setComposeInstruction("");
     load();
   }, [load]);
 
@@ -126,6 +150,48 @@ export function ResearchCanvasHost({
     retryResearchNode(agentId, rid, nodeId).then(() => load());
   };
 
+  const toggleCheck = (id: string) => {
+    setCheckedIds((cur) => {
+      const next = new Set(cur);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  // Compose: organize the checked nodes into one document along their
+  // question threads; the model writes it into the KB via its own tools.
+  // Synchronous and potentially minutes-long — the button stays in its
+  // running state until the report lands.
+  const runCompose = async () => {
+    if (!agentId || !rid || composeState === "running") return;
+    setComposeState("running");
+    setComposeSummary("");
+    try {
+      const r = await composeResearch(agentId, rid, [...checkedIds], composeInstruction);
+      if (r.ok) {
+        setComposeSummary(r.summary || "");
+        setComposeState("done");
+      } else {
+        setComposeSummary(r.error || "HTTP error");
+        setComposeState("error");
+      }
+    } catch {
+      setComposeSummary(t("research.composeFailed"));
+      setComposeState("error");
+    }
+  };
+
+  const closeCompose = () => {
+    setComposeOpen(false);
+    if (composeState === "done") {
+      // Saved — clear the picks so a second open starts fresh.
+      setCheckedIds(new Set());
+      setComposeState("idle");
+      setComposeInstruction("");
+    }
+  };
+
   return (
     // h-full also fills the list page's plain (non-flex) wrapper; in the
     // route page's flex row flex-1 alone already stretches.
@@ -160,6 +226,22 @@ export function ResearchCanvasHost({
         </Button>
         <span className="text-xs text-muted-foreground shrink-0">{t("research.rootQuestion")}</span>
         <span className="text-sm font-medium line-clamp-1 min-w-0">{research?.title ?? ""}</span>
+        {/* Compose: organize checked nodes into the KB (visible only when
+            at least one done node is checked). */}
+        <Button
+          variant="outline"
+          size="sm"
+          className="ml-auto h-7 shrink-0 px-2 text-xs gap-1.5"
+          disabled={checkedIds.size === 0}
+          onClick={() => {
+            setComposeState("idle");
+            setComposeSummary("");
+            setComposeOpen(true);
+          }}
+        >
+          <NotebookPen className="h-3.5 w-3.5" />
+          {t("research.compose")}
+        </Button>
       </div>
       {/* Below the unified top bar the canvas and the detail panel sit
           side by side (knowledge-graph style): the drawer is an in-flow
@@ -187,6 +269,8 @@ export function ResearchCanvasHost({
               onStop={onStopNode}
               onRetry={onRetryNode}
               spawning={spawning}
+              checkedIds={checkedIds}
+              onToggleCheck={toggleCheck}
             />
           )}
         </div>
@@ -199,6 +283,63 @@ export function ResearchCanvasHost({
           spawning={spawning}
         />
       </div>
+
+      {/* Compose dialog: optional instruction, then the synchronous
+          organize-and-save turn; the model's report replaces the form. */}
+      <Dialog open={composeOpen} onOpenChange={(v) => { if (!v) closeCompose(); }}>
+        <DialogContent className="sm:max-w-lg">
+          {composeState === "done" ? (
+            <>
+              <DialogHeader>
+                <DialogTitle>{t("research.composeDone")}</DialogTitle>
+                <DialogDescription>
+                  {t("research.composeDoneDesc", { n: checkedIds.size })}
+                </DialogDescription>
+              </DialogHeader>
+              <div className="max-h-72 overflow-y-auto rounded-md border bg-muted/20 p-3 text-sm research-md">
+                <ChatMarkdown text={composeSummary} />
+              </div>
+              <DialogFooter>
+                <Button variant="outline" size="sm" onClick={closeCompose}>
+                  {t("common.close")}
+                </Button>
+              </DialogFooter>
+            </>
+          ) : (
+            <>
+              <DialogHeader>
+                <DialogTitle>{t("research.composeTitle")}</DialogTitle>
+                <DialogDescription>{t("research.composeDesc", { n: checkedIds.size })}</DialogDescription>
+              </DialogHeader>
+              <Textarea
+                value={composeInstruction}
+                onChange={(e) => setComposeInstruction(e.target.value)}
+                placeholder={t("research.composeInstructionPh")}
+                className="min-h-20 text-sm"
+                disabled={composeState === "running"}
+              />
+              {composeState === "error" && (
+                <p className="text-xs text-destructive break-words">{composeSummary}</p>
+              )}
+              <DialogFooter>
+                <Button variant="outline" size="sm" onClick={closeCompose} disabled={composeState === "running"}>
+                  {t("common.cancel")}
+                </Button>
+                <Button size="sm" onClick={runCompose} disabled={composeState === "running"}>
+                  {composeState === "running" ? (
+                    <>
+                      <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                      {t("research.composeRunning")}
+                    </>
+                  ) : (
+                    t("research.composeRun")
+                  )}
+                </Button>
+              </DialogFooter>
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

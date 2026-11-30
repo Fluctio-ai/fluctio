@@ -544,6 +544,3 @@ html.theme-transition *::after {
   .chat-md [data-streamdown="table-wrapper"]:hover > div:first-child {
     @apply opacity-100;
   }
-/* Research canvas answers: adjacent citation links keep a visible gap so
-   "[1][2][3]" never reads as one number ("123"). */
-.research-md a + a { margin-left: 0.25rem; }

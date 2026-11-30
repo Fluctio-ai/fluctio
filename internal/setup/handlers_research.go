@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -364,6 +365,111 @@ func (s *Server) resolveResearch(r *http.Request) (agentID, rid string, ok bool)
 		return "", "", false
 	}
 	return agentID, rid, true
+}
+
+// researchComposeTimeout bounds one compose turn (LLM organize + KB tool
+// writes) on the request path — heavier than the insights 180s budget:
+// the turn may save a note and re-read it.
+const researchComposeTimeout = 10 * time.Minute
+
+// handleResearchCompose — POST /api/agents/{agentID}/research/{rid}/compose
+// Body {"nodeIds": [...], "instruction": "..."}: organizes the selected
+// done nodes along their question threads into one document and lets the
+// model write it into the KB via its note/flash/todo tools. Synchronous
+// (insights dialect); the reply carries the model's report text.
+func (s *Server) handleResearchCompose(w http.ResponseWriter, r *http.Request) {
+	agentID := r.PathValue("agentID")
+	rid := r.PathValue("rid")
+	// Single fetch each: resolveResearch would discard the research row the
+	// turn needs (res.Question) and the handler would re-resolve the agent.
+	ag := s.resolveAgent(r, agentID)
+	res, err := s.dataStore.GetResearch(r.Context(), agentID, rid)
+	if ag == nil || err != nil {
+		jsonResponse(w, http.StatusNotFound, map[string]any{"ok": false, "error": "research not found"})
+		return
+	}
+	var body struct {
+		NodeIDs     []string `json:"nodeIds"`
+		Instruction string   `json:"instruction"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad input JSON: " + err.Error()})
+		return
+	}
+	selected := make(map[string]bool, len(body.NodeIDs))
+	for _, id := range body.NodeIDs {
+		if id != "" {
+			selected[id] = true
+		}
+	}
+	if len(selected) == 0 {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "select at least one node"})
+		return
+	}
+	all, err := s.dataStore.ListResearchNodes(r.Context(), agentID, rid)
+	if err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	// DFS the tree root-first so the compose material arrives in
+	// question-thread order; every selected node must be answered. Two
+	// passes: the node list order is unspecified, so a parent can trail
+	// its children.
+	byID := make(map[string]*store.ResearchNode, len(all))
+	for _, n := range all {
+		byID[n.ID] = n
+	}
+	children := make(map[string][]*store.ResearchNode)
+	var roots []*store.ResearchNode
+	for _, n := range all {
+		if n.ParentID == "" || byID[n.ParentID] == nil {
+			roots = append(roots, n)
+		} else {
+			children[n.ParentID] = append(children[n.ParentID], n)
+		}
+	}
+	var picked []agent.ResearchComposeNode
+	pending := 0
+	var walk func(n *store.ResearchNode, path []string)
+	walk = func(n *store.ResearchNode, path []string) {
+		p := make([]string, len(path), len(path)+1)
+		copy(p, path)
+		p = append(p, n.Question)
+		if selected[n.ID] {
+			if n.Status != store.ResearchNodeDone {
+				pending++
+			} else {
+				picked = append(picked, agent.ResearchComposeNode{
+					Question:     n.Question,
+					QuestionPath: p,
+					AnswerMD:     n.AnswerMD,
+				})
+			}
+		}
+		for _, c := range children[n.ID] {
+			walk(c, p)
+		}
+	}
+	for _, root := range roots {
+		walk(root, nil)
+	}
+	if pending > 0 {
+		jsonResponse(w, http.StatusConflict, map[string]any{"ok": false, "error": fmt.Sprintf("%d selected nodes are not answered yet", pending)})
+		return
+	}
+	if len(picked) == 0 {
+		jsonResponse(w, http.StatusNotFound, map[string]any{"ok": false, "error": "no matching done nodes"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), researchComposeTimeout)
+	defer cancel()
+	summary, err := ag.RunResearchComposeTurn(ctx, res.Question, picked, body.Instruction)
+	if err != nil {
+		slog.Warn("research compose turn failed", "agent", agentID, "research", rid, "err", err)
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	jsonResponse(w, http.StatusOK, map[string]any{"ok": true, "summary": summary, "composed": len(picked)})
 }
 
 // decodeResearchQuestion reads {"question": "..."} bodies.

@@ -130,6 +130,93 @@ func (a *Agent) RunResearchNodeTurn(ctx context.Context, ancestors []ResearchAnc
 	}, nil
 }
 
+// --- compose: organize selected canvas nodes into the KB ---
+
+// researchComposeTools whitelists the compose turn's tools: the KB write
+// paths (note/flash/todo saves) plus note discovery. No deletes, no web
+// retrieval — the material is already in the task.
+var researchComposeTools = map[string]bool{
+	"knowledgebase_list_notes": true,
+	"knowledgebase_read_note":  true,
+	"knowledgebase_save_note":  true,
+	"knowledgebase_save_flash": true,
+	"knowledgebase_save_todo":  true,
+}
+
+// ResearchComposeNode is one selected canvas node handed to the compose
+// turn: its question, the question chain from the root (the 脉络), and its
+// grounded answer.
+type ResearchComposeNode struct {
+	Question     string   `json:"question"`
+	QuestionPath []string `json:"question_path"`
+	AnswerMD     string   `json:"answer_md"`
+}
+
+func researchComposeSystemSuffix() string {
+	return `
+
+# Research compose mode
+
+You are organizing selected nodes from a research knowledge map into one
+coherent document. This is not chat — act with the tools, then reply with a
+short report.
+
+Contract:
+- The material is already retrieval-grounded. Do NOT add facts from memory.
+  Carry the inline [n](url) citations from the answers verbatim onto the
+  sentences they support; bare [n] markers without a URL stay as-is.
+- Organize along the question thread (提问脉络): each node carries the
+  chain of questions that led to it — the document's structure follows that
+  thread, merging overlapping points. It is an article, not a node-by-node
+  dump.
+- Then WRITE the result into the knowledge base with the tools: default is
+  knowledgebase_save_note (one new note; title = the root question unless
+  the instruction says otherwise). Use a flash (knowledgebase_save_flash)
+  only when the composed takeaway is very short, or a todo
+  (knowledgebase_save_todo) only when the instruction asks for one. When
+  the instruction names an existing note, read it first
+  (knowledgebase_read_note) and append/merge exactly as instructed.
+- Finish with a SHORT report: what you saved (title + where: note id /
+  flash / todo) and the document outline (5 lines max). No preamble.
+`
+}
+
+// researchComposeAnswerMaxRunes caps one node's answer in the task — the
+// compose turn reads several answers at once; a single runaway node must
+// not crowd out the rest.
+const researchComposeAnswerMaxRunes = 6000
+
+// buildResearchComposeTask renders the compose turn's user message: the
+// selected nodes in question-thread order with their chains and answers,
+// plus the caller's instruction.
+func buildResearchComposeTask(rootQuestion string, nodes []ResearchComposeNode, instruction string) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "# Root question\n\n%s\n\n# Selected nodes (in question-thread order)\n", rootQuestion)
+	for i, n := range nodes {
+		fmt.Fprintf(&sb, "\n## Node %d: %s\n", i+1, n.Question)
+		if len(n.QuestionPath) > 1 {
+			fmt.Fprintf(&sb, "Question path: %s\n", strings.Join(n.QuestionPath, " → "))
+		}
+		ans := TruncateRunes(n.AnswerMD, researchComposeAnswerMaxRunes)
+		fmt.Fprintf(&sb, "\n%s\n", ans)
+	}
+	if strings.TrimSpace(instruction) != "" {
+		fmt.Fprintf(&sb, "\n# Instruction from the user\n\n%s\n", strings.TrimSpace(instruction))
+	}
+	return sb.String()
+}
+
+// RunResearchComposeTurn organizes the selected nodes into one document
+// along the question thread and lets the model write it into the KB via
+// the note/flash/todo tools. Returns the model's final report text.
+func (a *Agent) RunResearchComposeTurn(ctx context.Context, rootQuestion string, nodes []ResearchComposeNode, instruction string) (string, error) {
+	task := buildResearchComposeTask(rootQuestion, nodes, instruction)
+	return a.runSubagentLoop(ctx, task, 0, subagentLoopOpts{
+		systemSuffix: researchComposeSystemSuffix,
+		allowedTools: researchComposeTools,
+	})
+}
+
 // mdLinkCiteRe extracts cited URLs from markdown links in an answer.
 var mdLinkCiteRe = regexp.MustCompile(`\[[^\]]*\]\((https?://[^)\s]+)\)`)
 

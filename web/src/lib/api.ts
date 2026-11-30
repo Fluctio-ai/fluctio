@@ -4166,6 +4166,27 @@ export async function createResearchNode(
   return res.json();
 }
 
+// composeResearch runs the organize-and-save turn over the selected done
+// canvas nodes: the model composes along the question threads and writes
+// the result into the KB via its own note/flash/todo tools. Synchronous —
+// can run for minutes; the reply carries the model's report text.
+export async function composeResearch(
+  agentId: string,
+  researchId: string,
+  nodeIds: string[],
+  instruction: string,
+): Promise<{ ok: boolean; summary?: string; error?: string }> {
+  const res = await apiFetch(
+    `/api/agents/${agentId}/research/${encodeURIComponent(researchId)}/compose`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ nodeIds, instruction }),
+    },
+  );
+  return res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+}
+
 export async function stopResearchNode(
   agentId: string,
   researchId: string,
