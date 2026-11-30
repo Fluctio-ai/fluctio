@@ -6,14 +6,18 @@
 // options render as pills in the child column (click spawns a child in
 // place). Deliberately a light custom SVG+div tree (a research tree is tens
 // of nodes): no vis-network/Pixi dependency, pointer-drag pan + cursor-
-// anchored wheel zoom over a functional dot-grid backdrop. The detail
-// drawer rides on ChatMarkdown so answers render exactly like chat bubbles.
+// anchored wheel zoom over a plain muted backdrop. The wheel scrolls a
+// scrollable answer area natively before zooming the canvas. Cards drag by
+// their question-row handle — the whole subtree moves (edges follow) via a
+// per-node offset map on top of the layout. The detail drawer rides on
+// ChatMarkdown so answers render exactly like chat bubbles.
 
 import * as React from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
   ChevronsRightIcon,
+  GripVertical,
   Loader2,
   Minus,
   Plus,
@@ -149,7 +153,8 @@ interface SourceInfo {
 function parseSources(node: ResearchNodeRow): SourceInfo[] {
   if (!node.sources_json) return [];
   try {
-    return JSON.parse(node.sources_json) as SourceInfo[];
+    const v = JSON.parse(node.sources_json);
+    return Array.isArray(v) ? (v as SourceInfo[]) : [];
   } catch {
     return [];
   }
@@ -201,8 +206,43 @@ export function ResearchCanvas({
   const items = React.useMemo(() => layoutTree(nodes), [nodes]);
   const [offset, setOffset] = React.useState({ x: 24, y: 56 });
   const [scale, setScale] = React.useState(1);
+  // User-dragged position offsets on top of the layout, per node id — a
+  // subtree drag writes every descendant at once so the tree never breaks.
+  const [nodeOffsets, setNodeOffsets] = React.useState<Map<string, { dx: number; dy: number }>>(new Map());
+  const [draggingId, setDraggingId] = React.useState<string | null>(null);
   const dragRef = React.useRef<{ px: number; py: number; ox: number; oy: number } | null>(null);
+  const cardDragRef = React.useRef<{
+    node: ResearchNodeRow;
+    px: number;
+    py: number;
+    base: Map<string, { dx: number; dy: number }>;
+    ids: string[];
+    moved: boolean;
+  } | null>(null);
   const containerRef = React.useRef<HTMLDivElement>(null);
+
+  // Children index for subtree drags (computed from parent_id on the spot).
+  const childrenIdx = React.useMemo(() => {
+    const m = new Map<string, string[]>();
+    for (const n of nodes) {
+      if (!n.parent_id) continue;
+      const list = m.get(n.parent_id);
+      if (list) list.push(n.id);
+      else m.set(n.parent_id, [n.id]);
+    }
+    return m;
+  }, [nodes]);
+
+  const subtreeIds = (id: string): string[] => {
+    const out: string[] = [];
+    const stack = [id];
+    while (stack.length) {
+      const cur = stack.pop()!;
+      out.push(cur);
+      for (const c of childrenIdx.get(cur) ?? []) stack.push(c);
+    }
+    return out;
+  };
 
   const bounds = React.useMemo(() => {
     let w = 0;
@@ -239,46 +279,84 @@ export function ResearchCanvas({
     (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
     dragRef.current = { px: e.clientX, py: e.clientY, ox: offset.x, oy: offset.y };
   };
+  // Card-handle drag: within the 4px threshold it stays a click (opens the
+  // drawer on release), past it the whole subtree follows the pointer.
+  const startCardDrag = (e: React.PointerEvent, n: ResearchNodeRow) => {
+    e.stopPropagation(); // keep the canvas pan off the question-row handle
+    (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
+    cardDragRef.current = {
+      node: n,
+      px: e.clientX,
+      py: e.clientY,
+      base: nodeOffsets,
+      ids: subtreeIds(n.id),
+      moved: false,
+    };
+  };
   const onPointerMove = (e: React.PointerEvent) => {
+    const cd = cardDragRef.current;
+    if (cd) {
+      const dx = e.clientX - cd.px;
+      const dy = e.clientY - cd.py;
+      if (!cd.moved) {
+        if (Math.abs(dx) < 4 && Math.abs(dy) < 4) return;
+        cd.moved = true;
+        setDraggingId(cd.node.id);
+      }
+      const next = new Map(cd.base);
+      for (const id of cd.ids) {
+        const prev = next.get(id) ?? { dx: 0, dy: 0 };
+        next.set(id, { dx: prev.dx + dx, dy: prev.dy + dy });
+      }
+      setNodeOffsets(next);
+      return;
+    }
     const d = dragRef.current;
     if (!d) return;
     setOffset({ x: d.ox + (e.clientX - d.px), y: d.oy + (e.clientY - d.py) });
   };
   const onPointerUp = () => {
+    const cd = cardDragRef.current;
+    if (cd) {
+      cardDragRef.current = null;
+      setDraggingId(null);
+      if (!cd.moved) onSelect(cd.node);
+      return;
+    }
     dragRef.current = null;
   };
-  // Cursor-anchored zoom: offset' = cursor - (cursor - offset) * (s'/s).
-  const onWheel = (e: React.WheelEvent) => {
-    e.preventDefault();
-    const rect = containerRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const s2 = Math.min(1.6, Math.max(0.4, scale * (e.deltaY < 0 ? 1.12 : 1 / 1.12)));
-    const cx = e.clientX - rect.left;
-    const cy = e.clientY - rect.top;
-    setOffset({
-      x: cx - ((cx - offset.x) * s2) / scale,
-      y: cy - ((cy - offset.y) * s2) / scale,
-    });
-    setScale(s2);
-  };
+  // Cursor-anchored zoom on a native non-passive wheel listener: React's
+  // onWheel is passive so preventDefault is unreliable there. When the
+  // cursor sits on a scrollable answer area (data-card-scroll), the wheel
+  // scrolls it natively instead of zooming. Rebinds on pan/zoom changes.
+  React.useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      const scroller = (e.target as HTMLElement).closest("[data-card-scroll]");
+      if (scroller && scroller.scrollHeight > scroller.clientHeight) return;
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const s2 = Math.min(1.6, Math.max(0.4, scale * (e.deltaY < 0 ? 1.12 : 1 / 1.12)));
+      const cx = e.clientX - rect.left;
+      const cy = e.clientY - rect.top;
+      setOffset({
+        x: cx - ((cx - offset.x) * s2) / scale,
+        y: cy - ((cy - offset.y) * s2) / scale,
+      });
+      setScale(s2);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [scale, offset]);
 
   return (
     <div
       ref={containerRef}
-      className="relative h-full w-full overflow-hidden select-none touch-none cursor-grab active:cursor-grabbing"
-      style={{
-        // Functional dot grid (spatial reference while panning, not
-        // decoration): 22px content-space spacing glued to the transform —
-        // spacing scales with zoom, position tracks the pan offset.
-        backgroundImage:
-          "radial-gradient(circle, color-mix(in oklab, var(--muted-foreground) 15%, transparent) 1px, transparent 1px)",
-        backgroundSize: `${22 * scale}px ${22 * scale}px`,
-        backgroundPosition: `${offset.x}px ${offset.y}px`,
-      }}
+      className="relative h-full w-full overflow-hidden select-none touch-none cursor-grab active:cursor-grabbing bg-muted/30"
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
-      onWheel={onWheel}
     >
       <div
         className="absolute origin-top-left"
@@ -293,10 +371,14 @@ export function ResearchCanvas({
             const parentId = p.kind === "card" ? p.node.parent_id : p.parentId;
             const parent = parentId ? cardPosById.get(parentId) : undefined;
             if (!parent) return null;
-            const x1 = parent.x + CARD_W;
-            const y1 = parent.y + EDGE_DY;
-            const x2 = p.x;
-            const y2 = p.kind === "pill" ? p.y + PILL_H / 2 : p.y + EDGE_DY;
+            // Edges follow dragged nodes: each endpoint applies its node's
+            // user offset (pills don't drag, so their end stays put).
+            const parentOff = parentId ? nodeOffsets.get(parentId) : undefined;
+            const childOff = p.kind === "card" ? nodeOffsets.get(p.node.id) : undefined;
+            const x1 = parent.x + CARD_W + (parentOff?.dx ?? 0);
+            const y1 = parent.y + EDGE_DY + (parentOff?.dy ?? 0);
+            const x2 = p.x + (childOff?.dx ?? 0);
+            const y2 = (p.kind === "pill" ? p.y + PILL_H / 2 : p.y + EDGE_DY) + (childOff?.dy ?? 0);
             const off = Math.max(28, (x2 - x1) / 2);
             const dimmed = activeIds != null && p.kind === "card" && !activeIds.has(p.node.id);
             return (
@@ -338,21 +420,31 @@ export function ResearchCanvas({
           return (
             <div
               key={n.id}
-              className={cn("absolute", dimmed && "opacity-60")}
-              style={{ left: p.x, top: p.y - Q_ROW_H, width: CARD_W }}
+              className={cn("absolute", dimmed && "opacity-60", draggingId === n.id && "z-10")}
+              style={{
+                left: p.x + (nodeOffsets.get(n.id)?.dx ?? 0),
+                top: p.y - Q_ROW_H + (nodeOffsets.get(n.id)?.dy ?? 0),
+                width: CARD_W,
+              }}
             >
-              {/* Question row above the card — the card top is the layout datum */}
-              <div className="flex h-7 items-center gap-2">
+              {/* Question row: drag handle for the whole subtree — click
+                  (no 4px excursion) still opens the drawer. */}
+              <div
+                className="flex h-7 items-center gap-2 cursor-grab active:cursor-grabbing"
+                onPointerDown={(e) => startCardDrag(e, n)}
+              >
                 <span className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground">
                   {n.question}
                 </span>
                 <span className="shrink-0 text-2xs text-muted-foreground/60">
                   {formatListTime(n.updated_at, locale)}
                 </span>
+                <GripVertical className="size-3 shrink-0 text-muted-foreground/50" />
               </div>
               <div
                 className={cn(
                   "flex flex-col rounded-lg border bg-card p-4 shadow-xs transition-[box-shadow,border-color] hover:shadow-sm",
+                  draggingId === n.id && "shadow-md",
                   selectedId === n.id && "border-surge-cyan ring-1 ring-surge-cyan/40",
                   n.status === "failed" && "border-destructive/40",
                 )}
@@ -369,14 +461,20 @@ export function ResearchCanvas({
                 )}
                 {n.status === "done" && (
                   <>
-                    <div className="min-h-0 flex-1 overflow-y-auto text-sm">
+                    <div data-card-scroll className="min-h-0 flex-1 overflow-y-auto text-sm">
                       <ChatMarkdown text={n.answer_md} />
                     </div>
                     <div className="mt-3 flex shrink-0 items-center gap-1.5">
-                      <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", tierDotClass(bestTier))} />
-                      <span className="min-w-0 truncate text-2xs text-muted-foreground">
-                        {t("research.sourcesCount", { n: sources.length })} · {domains} 域
-                      </span>
+                      {/* 0 sources (degraded/no-citation answer) shows just the
+                          detail button — a "0 cited sources" counter reads as noise. */}
+                      {sources.length > 0 && (
+                        <>
+                          <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", tierDotClass(bestTier))} />
+                          <span className="min-w-0 truncate text-2xs text-muted-foreground">
+                            {t("research.sourcesCount", { n: sources.length })} · {domains} 域
+                          </span>
+                        </>
+                      )}
                       <Button
                         variant="ghost"
                         size="sm"
@@ -420,6 +518,7 @@ export function ResearchCanvas({
           onClick={() => {
             setScale(1);
             setOffset({ x: 24, y: 56 });
+            setNodeOffsets(new Map());
           }}
         >
           <RotateCcwIcon className="h-3.5 w-3.5" />

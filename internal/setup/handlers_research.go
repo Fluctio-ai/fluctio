@@ -253,6 +253,14 @@ func (s *Server) spawnResearchNodeTurn(ag AgentHandle, agentID, researchID, node
 				store.ResearchNodeFailed, "", "", "", err.Error())
 			return
 		}
+		// nil slices marshal as the literal "null" — normalize so the
+		// stored JSON is always an array (the canvas parses these).
+		if res.Options == nil {
+			res.Options = []string{}
+		}
+		if res.Sources == nil {
+			res.Sources = []agent.ResearchSource{}
+		}
 		optsJSON, _ := json.Marshal(res.Options)
 		srcJSON, _ := json.Marshal(res.Sources)
 		if err := s.dataStore.FinishResearchNode(finishCtx, agentID, researchID, nodeID,
