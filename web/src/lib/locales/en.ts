@@ -167,7 +167,7 @@ const en: Record<string, string> = {
   "workflow.edgeExpr": "Expression",
   // Research canvas page
   "research.newPlaceholder": "Enter a question to research…",
-  "research.create": "Start",
+  "research.create": "Research",
   "research.empty": "No research yet",
   "research.nodesCount": "{n} nodes",
   "research.notFound": "Research not found or deleted",

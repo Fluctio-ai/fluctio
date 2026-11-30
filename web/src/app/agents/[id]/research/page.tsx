@@ -28,11 +28,11 @@ export default function ResearchListPage() {
   );
 
   return (
-    <div className="flex h-full">
+    <div className="flex h-[calc(100dvh-3rem)] overflow-hidden">
       <div
         style={{ "--pane-lw": "280px" } as CSSProperties}
         className={cn(
-          "border-r bg-muted/30 flex-col w-full md:w-[var(--pane-lw)] md:shrink-0 overflow-y-auto p-2 space-y-1",
+          "border-r bg-muted/30 flex-col w-full md:w-[var(--pane-lw)] md:shrink-0 overflow-y-auto p-2",
           selected ? "hidden md:flex" : "flex",
         )}
       >

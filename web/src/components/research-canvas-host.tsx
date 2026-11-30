@@ -13,7 +13,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
 import {
   createResearchNode,
   retryResearchNode,
@@ -29,10 +29,17 @@ export function ResearchCanvasHost({
   agentId,
   rid,
   onDeleted,
+  leftCollapsed,
+  onToggleLeft,
 }: {
   agentId: string;
   rid: string;
   onDeleted: (id: string) => void;
+  // Route page only: it owns a collapsible left list pane and passes the
+  // toggle down so the control lives in the top bar. The list page embeds
+  // the host without a pane and omits these — no button rendered.
+  leftCollapsed?: boolean;
+  onToggleLeft?: () => void;
 }) {
   const t = useT();
 
@@ -124,6 +131,22 @@ export function ResearchCanvasHost({
     // route page's flex row flex-1 alone already stretches.
     <div className="relative h-full flex-1 min-w-0 flex flex-col">
       <div className="flex items-center gap-2 border-b px-2 py-2 shrink-0">
+        {/* Left-pane collapse toggle (md+ only — below md the pane is
+            hidden anyway): first in the row, chevron flips with state. */}
+        {onToggleLeft && (
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7 shrink-0 hidden md:inline-flex"
+            onClick={onToggleLeft}
+          >
+            {leftCollapsed ? (
+              <ChevronRightIcon className="h-4 w-4" />
+            ) : (
+              <ChevronLeftIcon className="h-4 w-4" />
+            )}
+          </Button>
+        )}
         {/* Below md the list pane is hidden — this backs out of the canvas
             (route page: navigate to the list; list page: clear selection,
             which brings the full-width list back). */}
@@ -141,7 +164,7 @@ export function ResearchCanvasHost({
       {/* Below the unified top bar the canvas and the detail panel sit
           side by side (knowledge-graph style): the drawer is an in-flow
           column on ≥sm, an overlay on smaller screens. */}
-      <div className="flex flex-1 min-h-0">
+      <div className="flex flex-1 min-h-0 overflow-hidden">
         <div className="relative flex-1 min-h-0 min-w-0">
           {loading ? (
             <div className="h-full flex items-center justify-center">

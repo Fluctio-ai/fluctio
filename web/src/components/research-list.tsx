@@ -1,8 +1,8 @@
 "use client";
 
 // Research list pane (specs/research-canvas/SPEC.md): the new-research
-// composer plus this agent's researches as cards (title / root question /
-// node count / updated time / delete), with the two-tap delete confirm.
+// composer plus this agent's researches as KbRow rows (title / root
+// question / updated time / delete), with the two-tap delete confirm.
 // Shared by the standalone list page and the canvas page's left pane
 // (workflows master-detail dialect): activeId highlights the open research;
 // onDeleted fires when the deleted card is that active research so the host
@@ -11,19 +11,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Loader2, Plus, Trash2 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { KbRow } from "@/components/kb-row";
 import {
   createResearch,
   deleteResearch,
   listResearches,
   type ResearchSummary,
 } from "@/lib/api";
-import { useLocale, useT } from "@/lib/i18n";
-import { formatListTime } from "@/lib/time";
+import { useT } from "@/lib/i18n";
 
 export function ResearchListPane({
   agentId,
@@ -42,7 +41,6 @@ export function ResearchListPane({
   onCreated?: (id: string) => void;
 }) {
   const t = useT();
-  const { locale } = useLocale();
   const router = useRouter();
   const [researches, setResearches] = useState<ResearchSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -123,7 +121,7 @@ export function ResearchListPane({
   return (
     <>
       <form
-        className="flex gap-2"
+        className="flex gap-2 pb-2 mb-1"
         onSubmit={(e) => {
           e.preventDefault();
           onCreate();
@@ -150,27 +148,16 @@ export function ResearchListPane({
       ) : researches.length === 0 ? (
         <p className="text-sm text-muted-foreground">{t("research.empty")}</p>
       ) : (
-        <div className="space-y-2">
+        <div>
           {researches.map((r) => (
-            <div
+            <KbRow
               key={r.id}
+              title={r.title}
+              description={r.question}
+              timeAt={r.updated_at}
+              selected={r.id === activeId}
               onClick={() => (onOpen ? onOpen(r.id) : router.push(`/agents/${agentId}/research/${r.id}`))}
-              className={cn(
-                "rounded-md border bg-card p-3 cursor-pointer hover:border-surge-cyan/50 transition-colors",
-                activeId === r.id && "bg-accent",
-              )}
-            >
-              <div className="flex items-start gap-2">
-                <div className="flex-1 min-w-0">
-                  <div className="text-sm font-medium line-clamp-1">{r.title}</div>
-                  <div className="mt-0.5 text-xs text-muted-foreground line-clamp-1">{r.question}</div>
-                </div>
-                <Badge variant="secondary" className="shrink-0">
-                  {t("research.nodesCount", { n: r.node_count })}
-                </Badge>
-              </div>
-              <div className="mt-2 flex items-center justify-between">
-                <span className="text-xs text-muted-foreground">{formatListTime(r.updated_at, locale)}</span>
+              actions={
                 <Button
                   variant="ghost"
                   size="icon"
@@ -185,8 +172,8 @@ export function ResearchListPane({
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </Button>
-              </div>
-            </div>
+              }
+            />
           ))}
         </div>
       )}

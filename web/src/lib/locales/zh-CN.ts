@@ -167,7 +167,7 @@ const zhCN: Record<string, string> = {
   "workflow.edgeExpr": "表达式",
   // 研究画布页面
   "research.newPlaceholder": "输入要研究的问题…",
-  "research.create": "开始研究",
+  "research.create": "研究",
   "research.empty": "还没有研究记录",
   "research.nodesCount": "{n} 节点",
   "research.notFound": "研究不存在或已被删除",

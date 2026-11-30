@@ -43,7 +43,8 @@ const PILL_H = 44;  // unexpanded follow-up pill
 
 type LayoutItem =
   | { kind: "card"; node: ResearchNodeRow; x: number; y: number; h: number }
-  | { kind: "pill"; parentId: string; question: string; x: number; y: number };
+  | { kind: "pill"; parentId: string; question: string; x: number; y: number }
+  | { kind: "input"; parentId: string; x: number; y: number };
 
 // pillKey is the offsets-map id for a follow-up pill (stable across
 // renders; parentId alone is unique per pill column).
@@ -133,7 +134,9 @@ export function layoutTree(nodes: ResearchNodeRow[]): LayoutItem[] {
     const kids = childrenOf.get(n.id) ?? [];
     for (const c of kids) placeCard(c, myTop);
     // Pills: unexpanded follow-ups (options with no matching child yet),
-    // stacked in the next column after this parent's real children.
+    // stacked in the next column after this parent's real children — then
+    // a permanent custom-question input slot (zhiduoshao's ask-slot: the
+    // placeholder never shifts layout when it appears/disappears).
     if (n.status === "done") {
       const childQuestions = new Set(kids.map((c) => c.question));
       for (const o of parseOptions(n)) {
@@ -142,6 +145,9 @@ export function layoutTree(nodes: ResearchNodeRow[]): LayoutItem[] {
         colCursor[d + 1] = y + PILL_H + ROW_GAP;
         out.push({ kind: "pill", parentId: n.id, question: o, x: colX(d + 1), y });
       }
+      const iy = Math.max(colCursor[d + 1] ?? 0, myTop);
+      colCursor[d + 1] = iy + PILL_H + ROW_GAP;
+      out.push({ kind: "input", parentId: n.id, x: colX(d + 1), y: iy });
     }
   }
   return out;
@@ -174,11 +180,24 @@ function parseOptions(node: ResearchNodeRow): string[] {
   }
 }
 
-// formatResearchCitations rewrites the model's bare [n](url) citation links
-// to spaced [n] badges: adjacent bare numbers read as one number ("123"),
-// and brackets make each badge scannable.
-function formatResearchCitations(md: string): string {
-  return md.replace(/\[(\d+)\]\((https?:\/\/[^)\s]+)\)/g, "[[$1]]($2) ");
+// formatResearchCitations makes every citation marker a real, clickable,
+// spaced [n] badge:
+// 1) bare [n] (models often emit them without URLs) get linked to the
+//    n-th gated source — sources_json is first-seen-domain order, so the
+//    numbering lines up;
+// 2) already-linked [n](url) get their label bracketed plus a trailing
+//    space — adjacent bare numbers read as one number ("123").
+// formatResearchCitations upgrades the model's bare [n] markers (no URL)
+// into real links pointing at the n-th gated source, so every citation is
+// clickable. Keep labels PLAIN "[n]": any bracket decoration inside a link
+// label (ASCII, escaped, or full-width) breaks the rendered link (Streamdown
+// strips the href / harden blocks it). Adjacent-badge spacing is handled in
+// CSS (.research-md a + a).
+function formatResearchCitations(md: string, sources: SourceInfo[]): string {
+  return md.replace(/\[(\d+)\](?!\()/g, (m, n: string) => {
+    const s = sources[Number(n) - 1];
+    return s ? `[${n}](${s.url})` : m;
+  });
 }
 
 // statusDot colors: running=pulsing accent, done=neutral, failed=destructive.
@@ -227,6 +246,8 @@ export function ResearchCanvas({
   // dragging moves ONLY the grabbed node (knowledge-graph semantics);
   // edges stretch, children stay put.
   const [nodeOffsets, setNodeOffsets] = React.useState<Map<string, { dx: number; dy: number }>>(new Map());
+  // Per-parent draft text for the custom follow-up input slots.
+  const [drafts, setDrafts] = React.useState<Record<string, string>>({});
   const [draggingId, setDraggingId] = React.useState<string | null>(null);
   const dragRef = React.useRef<{ px: number; py: number; ox: number; oy: number; moved: boolean } | null>(null);
   const itemDragRef = React.useRef<{
@@ -243,7 +264,7 @@ export function ResearchCanvas({
     let h = 0;
     for (const p of items) {
       w = Math.max(w, p.x + CARD_W);
-      h = Math.max(h, p.kind === "pill" ? p.y + PILL_H : p.y + p.h);
+      h = Math.max(h, p.kind === "card" ? p.y + p.h : p.y + PILL_H);
     }
     return { w, h };
   }, [items]);
@@ -395,7 +416,9 @@ export function ResearchCanvas({
             const childOff =
               p.kind === "card"
                 ? nodeOffsets.get(p.node.id)
-                : nodeOffsets.get(pillKey(p.parentId, p.question));
+                : p.kind === "pill"
+                  ? nodeOffsets.get(pillKey(p.parentId, p.question))
+                  : nodeOffsets.get(`input:${p.parentId}`);
             const x1 = parent.x + CARD_W + (parentOff?.dx ?? 0);
             const y1 = parent.y + EDGE_DY + (parentOff?.dy ?? 0);
             const x2 = p.x + (childOff?.dx ?? 0);
@@ -449,6 +472,53 @@ export function ResearchCanvas({
                   className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:bg-surge-cyan/10 hover:text-surge-cyan disabled:cursor-default disabled:opacity-50 cursor-pointer"
                 >
                   <ChevronsRightIcon className="h-4 w-4" />
+                </button>
+              </div>
+            );
+          }
+          if (p.kind === "input") {
+            // Permanent custom-question slot under a done card's pills,
+            // dressed like a pill (rounded-lg border bg-card/70): Enter or
+            // the send button spawns a child node with the typed text.
+            const off = nodeOffsets.get(`input:${p.parentId}`);
+            const draft = drafts[p.parentId] ?? "";
+            return (
+              <div
+                key={`input-${p.parentId}-${i}`}
+                className="absolute flex items-center gap-2 rounded-lg border bg-card/70 px-3"
+                style={{
+                  left: p.x + (off?.dx ?? 0),
+                  top: p.y + (off?.dy ?? 0),
+                  width: CARD_W,
+                  height: PILL_H,
+                }}
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                <Input
+                  value={draft}
+                  onChange={(e) => setDrafts((cur) => ({ ...cur, [p.parentId]: e.target.value }))}
+                  placeholder={t("research.followUpPlaceholder")}
+                  className="h-8 border-0 bg-transparent px-0 text-[13px] shadow-none focus-visible:ring-0"
+                  onKeyDown={(e) => {
+                    if (e.key !== "Enter") return;
+                    const v = draft.trim();
+                    if (!v || spawning) return;
+                    onSpawnPill(p.parentId, v);
+                    setDrafts((cur) => ({ ...cur, [p.parentId]: "" }));
+                  }}
+                />
+                <button
+                  type="button"
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground/60 transition-colors hover:text-surge-cyan disabled:opacity-50"
+                  disabled={!draft}
+                  onClick={() => {
+                    const v = draft.trim();
+                    if (!v || spawning) return;
+                    onSpawnPill(p.parentId, v);
+                    setDrafts((cur) => ({ ...cur, [p.parentId]: "" }));
+                  }}
+                >
+                  <Send className="h-3.5 w-3.5" />
                 </button>
               </div>
             );
@@ -522,8 +592,8 @@ export function ResearchCanvas({
                 )}
                 {n.status === "done" && (
                   <>
-                    <div data-card-scroll className="min-h-0 flex-1 overflow-y-auto text-sm">
-                      <ChatMarkdown text={formatResearchCitations(n.answer_md)} />
+                    <div data-card-scroll className="research-md min-h-0 flex-1 overflow-y-auto text-sm">
+                      <ChatMarkdown text={formatResearchCitations(n.answer_md, sources)} />
                     </div>
                     <div className="mt-3 flex shrink-0 items-center gap-1.5">
                       {/* 0 sources (degraded/no-citation answer) shows just the
@@ -609,12 +679,32 @@ export function ResearchNodeDrawer({
 }) {
   const t = useT();
   const [followUp, setFollowUp] = React.useState("");
+  // Source badges lit by clicking citation badges in the answer text —
+  // toggling per domain, reset when the drawer switches nodes.
+  const [litDomains, setLitDomains] = React.useState<Set<string>>(new Set());
   React.useEffect(() => {
     setFollowUp("");
+    setLitDomains(new Set());
   }, [node?.id]);
   if (!node) return null;
   const sources = parseSources(node);
   const options = node.status === "done" ? parseOptions(node) : [];
+  // Citation badges: click lights the matching source badge above (number
+  // → sources order). The link's own open-in-new-tab still fires — both
+  // happen; clicking the badge again un-lights.
+  const onAnswerClick = (e: React.MouseEvent) => {
+    const a = (e.target as HTMLElement).closest("a");
+    const m = (a?.textContent ?? "").trim().match(/^(\d+)$/);
+    if (!m) return;
+    const s = sources[Number(m[1]) - 1];
+    if (!s) return;
+    setLitDomains((cur) => {
+      const next = new Set(cur);
+      if (next.has(s.domain)) next.delete(s.domain);
+      else next.add(s.domain);
+      return next;
+    });
+  };
   const submit = (q: string) => {
     const v = q.trim();
     if (!v || spawning) return;
@@ -624,7 +714,7 @@ export function ResearchNodeDrawer({
   return (
     // ≥sm: an in-flow panel column under the unified top bar (the
     // knowledge-graph detail-panel look); below sm: a full-width overlay.
-    <div className="absolute inset-y-0 right-0 z-20 w-full sm:static sm:z-auto sm:w-[420px] sm:shrink-0 border-l bg-card flex flex-col shadow-lg sm:shadow-none">
+    <div className="absolute inset-y-0 right-0 z-20 w-full sm:static sm:z-auto sm:w-[420px] sm:shrink-0 border-l bg-card flex flex-col overflow-hidden min-h-0 shadow-lg sm:shadow-none">
       <div className="flex items-start justify-between gap-2 border-b p-3">
         <div className="flex items-start gap-2 min-w-0">
           <span className={cn("h-2 w-2 rounded-full shrink-0 mt-1.5", statusDotClass(node.status))} />
@@ -634,7 +724,7 @@ export function ResearchNodeDrawer({
           <X className="h-4 w-4" />
         </Button>
       </div>
-      <div className="flex-1 overflow-y-auto p-3 space-y-4">
+      <div className="flex-1 overflow-y-auto overscroll-contain p-3 space-y-4">
         {node.status === "running" && (
           <div className="flex items-center gap-2 text-sm text-muted-foreground">
             <Loader2 className="h-4 w-4 animate-spin" /> {t("research.nodeRunning")}
@@ -670,7 +760,10 @@ export function ResearchNodeDrawer({
                       href={s.url}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] hover:border-surge-cyan/50"
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] transition-colors hover:border-surge-cyan/50",
+                        litDomains.has(s.domain) && "border-surge-cyan bg-surge-cyan/10 text-surge-cyan",
+                      )}
                     >
                       <span className={cn("h-1.5 w-1.5 rounded-full", tierDotClass(s.tier))} />
                       {s.domain}
@@ -679,8 +772,8 @@ export function ResearchNodeDrawer({
                 </div>
               </div>
             )}
-            <div className="text-sm">
-              <ChatMarkdown text={formatResearchCitations(node.answer_md)} />
+            <div className="text-sm research-md" onClick={onAnswerClick}>
+              <ChatMarkdown text={formatResearchCitations(node.answer_md, sources)} />
             </div>
           </>
         )}
