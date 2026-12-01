@@ -264,7 +264,10 @@ export function ChatMarkdown({
       // without this check. Root-relative and scheme-less URLs pass (they
       // resolve against the app origin); data: images were allowed above.
       if (key === "href" || key === "src") {
-        const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(url)?.[1]?.toLowerCase();
+        // Capture INCLUDES the trailing colon — ALLOWED_URL_PROTOCOLS holds
+        // "https:"-style entries, and a colon-less capture would reject
+        // every absolute URL (remote images, external links).
+        const scheme = /^([a-z][a-z0-9+.-]*:)/i.exec(url)?.[1]?.toLowerCase();
         if (scheme && !ALLOWED_URL_PROTOCOLS.has(scheme)) return null;
       }
       // NOTE: bare relative URLs (e.g. "cover.png") CANNOT be handled here.
