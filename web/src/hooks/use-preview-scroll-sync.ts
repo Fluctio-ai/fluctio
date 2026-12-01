@@ -7,6 +7,10 @@
 // Anchors are the data-line attrs stamped after render (stampRunAnchors).
 // Preview→editor sync is deliberately absent: it needs re-entrancy locks
 // and isn't the workflow ("write here, read there").
+//
+// It also exposes insertAtCursor(text): the hook already owns the
+// EditorView, so callers that need to write into the editor (notes'
+// "insert image") can dispatch through it without importing CodeMirror.
 
 import * as React from "react";
 import type { EditorView } from "@codemirror/view";
@@ -105,5 +109,21 @@ export function usePreviewScrollSync() {
     editorViewRef.current = v;
   }, []);
 
-  return { previewRef, onCursorLine, onViewLine, onEditorReady };
+  // Insert text at the editor's current caret. Returns false when the
+  // lazy-loaded editor isn't mounted yet so the caller can fall back to
+  // appending to its own value. Dispatching (rather than mutating the
+  // controlled value) keeps the editor's scroll position and undo history.
+  const insertAtCursor = React.useCallback((text: string): boolean => {
+    const view = editorViewRef.current;
+    if (!view) return false;
+    const pos = view.state.selection.main.head;
+    view.dispatch({
+      changes: { from: pos, insert: text },
+      selection: { anchor: pos + text.length },
+    });
+    view.focus();
+    return true;
+  }, []);
+
+  return { previewRef, onCursorLine, onViewLine, onEditorReady, insertAtCursor };
 }

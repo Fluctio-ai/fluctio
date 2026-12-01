@@ -314,17 +314,13 @@ export function NotesView({ notify }: { notify: (msg: string) => void }) {
     setUploading(false);
   }, [agentId, selectedId, notify, t]);
 
-  const insertImageRef = React.useCallback((a: KBNoteAttachment) => {
-    setDraft((d) => ({ ...d, content_md: `${d.content_md}\n\n![${a.file_name}](${fileUrl(agentId ?? "", a.file_path)})\n` }));
-  }, [agentId]);
-
   const parts = React.useMemo(() => splitBody(draft.content_md), [draft.content_md]);
   const slots = React.useMemo(() => boardSlots(draft.content_md), [draft.content_md]);
 
   // insertBoard appends a fresh whiteboard fence at the end of the body.
-  // Appending (not cursor-position — the preview pane owns rendering, the
-  // textarea has no shared cursor state) keeps the first version simple;
-  // the user can drag the fence anywhere afterwards — it stays one block.
+  // Deliberately append-only: a board is a block-level fence, and inserting
+  // it mid-paragraph would split the surrounding text across the board.
+  // The user can drag the fence anywhere afterwards — it stays one block.
   const insertBoard = React.useCallback(() => {
     setDraft((d) => ({ ...d, content_md: `${d.content_md}\n\n\`\`\`whiteboard\n${EMPTY_BOARD}\n\`\`\`\n` }));
   }, []);
@@ -430,7 +426,15 @@ export function NotesView({ notify }: { notify: (msg: string) => void }) {
   // ── editor → preview scroll sync (one-way) — the shared machinery lives
   // in hooks/use-preview-scroll-sync.ts; anchors are the data-line attrs
   // stamped per md run below (+ BoardCard's fence line).
-  const { previewRef, onCursorLine, onViewLine, onEditorReady } = usePreviewScrollSync();
+  const { previewRef, onCursorLine, onViewLine, onEditorReady, insertAtCursor } = usePreviewScrollSync();
+
+  const insertImageRef = React.useCallback((a: KBNoteAttachment) => {
+    const md = `![${a.file_name}](${fileUrl(agentId ?? "", a.file_path)})`;
+    // At the caret when the editor is mounted; the previous append-at-end
+    // behavior remains the fallback before the lazy chunk loads.
+    if (insertAtCursor(md)) return;
+    setDraft((d) => ({ ...d, content_md: `${d.content_md}\n\n${md}\n` }));
+  }, [agentId, insertAtCursor]);
 
   // Stamp the anchors after the preview DOM commits. Runs per content
   // change, and idempotent — re-stamping also clears stale data-line attrs
@@ -693,7 +697,22 @@ export function NotesView({ notify }: { notify: (msg: string) => void }) {
                 <div ref={previewRef} className="hidden min-w-0 flex-1 overflow-y-auto p-4 md:block md:h-full">
                   {previewBody}
                 </div>
-                <div className="h-full min-h-0 w-full shrink-0 border-t md:w-1/2 md:border-t-0 md:border-r">
+                <div
+                  className="h-full min-h-0 w-full shrink-0 border-t md:w-1/2 md:border-t-0 md:border-r"
+                  // Ctrl+V with clipboard files (screenshots, files copied
+                  // from Explorer) uploads them to the attachment strip,
+                  // same as the attach button and drag-drop. Plain-text
+                  // paste has no files and falls through to the editor.
+                  // Capture phase + stopPropagation keeps CodeMirror from
+                  // also pasting a text/uri-list rendering of the file.
+                  onPasteCapture={(e) => {
+                    const files = Array.from(e.clipboardData?.files ?? []);
+                    if (files.length === 0 || !selectedId) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    upload(files);
+                  }}
+                >
                   <MarkdownEditor
                     value={draft.content_md}
                     onChange={(v) => setDraft((d) => ({ ...d, content_md: v }))}
