@@ -1460,7 +1460,7 @@ const en: Record<string, string> = {
   "chat.greeting": "What can I help with?",
   "chat.attachFiles": "Attach files",
   "chat.chatOnly": "Chat only",
-  "chat.chatOnlyHint": "No tools are sent to the model in this session — pure conversation for thinking and brainstorming; memory recall degrades to keyword-triggered. Toggle back anytime; the next turn restores full capabilities.",
+  "chat.chatOnlyHint": "Only the read-only memory and knowledge-base search tools stay connected in this session; all other tools are withheld for pure conversation. Memory recall degrades to keyword-triggered. Toggle back anytime; the next turn restores full capabilities.",
   "chat.files.delete": "Delete",
   "chat.files.deleteConfirmFile": "Delete \"{name}\"? This cannot be undone.",
   "chat.files.deleteConfirmDir": "Delete folder \"{name}\" and its {count} files? This cannot be undone.",

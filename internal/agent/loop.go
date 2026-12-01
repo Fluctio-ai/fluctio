@@ -1484,6 +1484,11 @@ func (a *Agent) sessionHasActiveGoal(ctx context.Context, msg bus.InboundMessage
 // with the OriginCron tag on the user message for traceability.
 const cronTriggerGuidance = "Scheduled-task trigger: the user message below is a task directive you previously set for yourself via create_cron_job. Execute it now and deliver the corresponding notification or result to the user directly. Do not acknowledge, confirm, or echo the directive, and do not treat it as a newly-requested task."
 
+// chatOnlyNoFakeTools is the anti-hallucination sentence both chat-only
+// reminders carry. One const so the no-tools and recall-tools variants
+// cannot drift.
+const chatOnlyNoFakeTools = "Do not claim to have called — or be about to call — any tool, and never simulate tool output."
+
 // chatOnlyReminder is appended (as the final system message, not
 // persisted) on chat-only turns. Without it the model — whose system
 // prompt still describes its tools and whose history may show real
@@ -1491,7 +1496,7 @@ const cronTriggerGuidance = "Scheduled-task trigger: the user message below is a
 // plain text. Positioned last so recency keeps it salient; appended
 // fresh each turn, it never disturbs the cached [system][history]
 // prefix.
-const chatOnlyReminder = "[Chat-only mode] Tools are not connected for this turn. Answer directly in text, reasoning over the conversation so far (past tool results in the history remain valid context). Do not claim to have called — or be about to call — any tool, and never simulate tool output. If the user asks for something that needs a tool, say the chat is in conversation-only mode right now."
+const chatOnlyReminder = "[Chat-only mode] Tools are not connected for this turn. Answer directly in text, reasoning over the conversation so far (past tool results in the history remain valid context). " + chatOnlyNoFakeTools + " If the user asks for something that needs a tool, say the chat is in conversation-only mode right now."
 
 // paramTruthy reads a client-boolean flag from bus params, accepting the
 // shapes JSON decoding can produce (bool, "true"/"1", non-zero numbers).
@@ -1528,20 +1533,53 @@ func popChatOnly(params map[string]any) bool {
 	return v
 }
 
-// chatOnlyTools resolves a turn's tool defs: nil when the session runs
-// in pure-conversation mode (session chat_only flag, or the first-turn
-// params fallback), in which case the caller appends chatOnlyReminder.
-// Pure-conversation mode sends NO tools at all — the model reasons over
-// the conversation alone. History replays verbatim; both major providers
-// (z.ai anthropic-messages, DeepSeek responses) accept tool-trace
-// history without a tools param (live probe 2026-09-17), so no history
+// chatOnlyRecallTools are the read-only retrieval tools that stay
+// connected in pure-conversation mode. Everything else — action tools,
+// plugins, MCP — is withheld so a brainstorming turn can't act, while
+// explicit memory/KB lookups still work when the user asks for them.
+var chatOnlyRecallTools = map[string]bool{
+	"memory_search":            true,
+	"memory_fetch":             true,
+	"knowledgebase_search":     true,
+	"knowledgebase_search_raw": true,
+}
+
+// chatOnlyTools resolves a turn's tool defs. Normal turns get the full
+// prompt-mode-filtered set. Pure-conversation mode (session chat_only
+// flag, or the first-turn params fallback) keeps only the read-only
+// recall tools above, in which case the caller appends a matching tail
+// reminder. Prompt-mode filtering still applies first: a chatbot or
+// customize agent that never exposed these built-ins still gets none.
+// History replays verbatim; both major providers (z.ai
+// anthropic-messages, DeepSeek responses) accept tool-trace history
+// without a tools param (live probe 2026-09-17), so no history
 // projection is needed.
 func (a *Agent) chatOnlyTools(sess *session.Session, paramOn bool) (toolDefs []provider.Tool, chatOnly bool) {
+	base := a.registry.DefinitionsForMode(builtinAllowForMode(a.promptMode))
 	chatOnly = sess.ChatOnly() || paramOn
 	if !chatOnly {
-		toolDefs = a.registry.DefinitionsForMode(builtinAllowForMode(a.promptMode))
+		return base, false
 	}
-	return toolDefs, chatOnly
+	for _, def := range base {
+		if chatOnlyRecallTools[def.Function.Name] {
+			toolDefs = append(toolDefs, def)
+		}
+	}
+	return toolDefs, true
+}
+
+// chatOnlyReminderFor picks the tail reminder matching the actual tool
+// surface: recall tools present → a variant naming exactly those tools,
+// none → the original no-tools text.
+func chatOnlyReminderFor(toolDefs []provider.Tool) string {
+	if len(toolDefs) == 0 {
+		return chatOnlyReminder
+	}
+	names := make([]string, len(toolDefs))
+	for i, def := range toolDefs {
+		names[i] = def.Function.Name
+	}
+	return "[Chat-only mode] Only these read-only recall tools are connected this turn: " + strings.Join(names, ", ") + ". Use them when the user asks to look something up in memory or the knowledge base. No other tools are available. " + chatOnlyNoFakeTools + " Answer everything else directly in text, reasoning over the conversation so far (past tool results in the history remain valid context)."
 }
 
 // sessionStartTime returns the timestamp of the session's first persisted
@@ -3680,11 +3718,12 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	}
 	messages = append(messages, withConversationGapContext(sessionMsgs)...)
 
-	// Pure-conversation mode: no tools at all + the anti-hallucination
-	// reminder. See chatOnlyTools / chatOnlyReminder for the policy.
+	// Pure-conversation mode: read-only recall tools at most, plus the
+	// tail anti-hallucination reminder. See chatOnlyTools /
+	// chatOnlyReminderFor for the policy.
 	toolDefs, chatOnly := a.chatOnlyTools(sess, chatOnlyParam)
 	if chatOnly {
-		messages = append(messages, provider.Message{Role: "system", Content: chatOnlyReminder})
+		messages = append(messages, provider.Message{Role: "system", Content: chatOnlyReminderFor(toolDefs)})
 	}
 
 	// Loop detection: track consecutive identical tool calls
@@ -4765,11 +4804,12 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 	}
 	messages = append(messages, withConversationGapContext(sessionMsgs)...)
 
-	// Pure-conversation mode: no tools at all + the anti-hallucination
-	// reminder. See chatOnlyTools / chatOnlyReminder for the policy.
+	// Pure-conversation mode: read-only recall tools at most, plus the
+	// tail anti-hallucination reminder. See chatOnlyTools /
+	// chatOnlyReminderFor for the policy.
 	toolDefs, chatOnly := a.chatOnlyTools(sess, chatOnlyParam)
 	if chatOnly {
-		messages = append(messages, provider.Message{Role: "system", Content: chatOnlyReminder})
+		messages = append(messages, provider.Message{Role: "system", Content: chatOnlyReminderFor(toolDefs)})
 	}
 
 	type toolCallSig struct {

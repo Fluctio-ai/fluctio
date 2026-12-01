@@ -87,10 +87,11 @@ type HookContext struct {
 	IsPlanMode bool
 
 	// ChatOnly reports whether this turn runs in pure-conversation
-	// mode (session chat_only flag): no tools sent to the LLM. The KB
-	// auto-recall hook reads it to degrade its lanes from "always" to
-	// keyword-triggered, so quiet brainstorming turns don't get memory
-	// injections while an explicit keyword still recalls.
+	// mode (session chat_only flag): only the read-only recall tools
+	// are sent to the LLM. The KB auto-recall hook reads it to degrade
+	// its lanes from "always" to keyword-triggered, so quiet
+	// brainstorming turns don't get memory injections while an
+	// explicit keyword still recalls.
 	ChatOnly bool
 
 	// KB auto-query hook outputs (consumed by the agent loop).

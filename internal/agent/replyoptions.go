@@ -20,7 +20,8 @@ package agent
 //     numbered-reply fallback appended to the text.
 //
 // The protocol deliberately lives in the reply text (not a tool) so
-// chat-only sessions — which send no tools to the LLM — can use it too.
+// chat-only sessions — which expose only the read-only recall tools —
+// can use it too.
 
 import (
 	"regexp"

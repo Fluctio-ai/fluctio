@@ -1460,7 +1460,7 @@ const zhCN: Record<string, string> = {
   "chat.greeting": "有什么可以帮助你的？",
   "chat.attachFiles": "添加附件",
   "chat.chatOnly": "仅聊天",
-  "chat.chatOnlyHint": "开启后本会话不向模型发送任何工具，纯对话思考、不受工具干扰；记忆召回降级为关键词触发。随时可切回，切回后下一轮即恢复完整能力。",
+  "chat.chatOnlyHint": "开启后本会话只保留记忆与知识库的只读检索工具，其余工具不发送，纯对话思考、不受工具干扰；记忆召回降级为关键词触发。随时可切回，切回后下一轮即恢复完整能力。",
   "chat.files.delete": "删除",
   "chat.files.deleteConfirmFile": "确定删除「{name}」？删除后无法恢复。",
   "chat.files.deleteConfirmDir": "确定删除文件夹「{name}」及其 {count} 个文件？删除后无法恢复。",
