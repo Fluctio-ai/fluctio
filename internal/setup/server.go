@@ -85,8 +85,11 @@ type AgentHandle interface {
 	CompactionPreview() agent.CompactionPreview
 	// RunResearchNodeTurn executes one research-canvas node turn: a
 	// retrieval-grounded loop (web_search/web_fetch only) under the
-	// research grounding contract. See specs/research-canvas/SPEC.md.
-	RunResearchNodeTurn(ctx context.Context, ancestors []agent.ResearchAncestor, question string) (*agent.ResearchNodeResult, error)
+	// research grounding contract. onSummary fires as soon as the leading
+	// summary block closes (while the answer is still streaming) so the
+	// canvas can show it before the detail lands. See
+	// specs/research-canvas/SPEC.md.
+	RunResearchNodeTurn(ctx context.Context, ancestors []agent.ResearchAncestor, question string, onSummary func(string)) (*agent.ResearchNodeResult, error)
 	// RunResearchComposeTurn organizes selected canvas nodes into one
 	// document along their question threads and lets the model write it
 	// into the KB via its note/flash/todo tools; returns the report text.

@@ -52,3 +52,24 @@ func TestBuildResearchTask(t *testing.T) {
 		t.Fatalf("premise conclusion not truncated: %d runes", strings.Count(task, "长"))
 	}
 }
+
+func TestSplitResearchSummary(t *testing.T) {
+	out := "```summary\n内存周期见顶，2027 年前仍处高位。\n```\n\n## 结论\n内容[1](https://example.com)\n"
+	summary, body := splitResearchSummary(out)
+	if summary != "内存周期见顶，2027 年前仍处高位。" {
+		t.Fatalf("summary mismatch: %q", summary)
+	}
+	if strings.Contains(body, "```summary") || !strings.Contains(body, "## 结论") {
+		t.Fatalf("body should keep only the answer: %q", body)
+	}
+
+	// No block: summary empty, body untouched.
+	if s, b := splitResearchSummary("plain answer"); s != "" || b != "plain answer" {
+		t.Fatalf("no-block split: %q / %q", s, b)
+	}
+
+	// Unterminated block (streaming): no summary yet, body untouched.
+	if s, b := splitResearchSummary("```summary\n内存周期"); s != "" || !strings.Contains(b, "内存周期") {
+		t.Fatalf("partial block should stay untouched: %q / %q", s, b)
+	}
+}

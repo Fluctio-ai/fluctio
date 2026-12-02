@@ -1,7 +1,6 @@
 package store
 
 import (
-	"sync"
 	"bytes"
 	"context"
 	cryptorand "crypto/rand"
@@ -13,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	_ "github.com/lib/pq"      // PostgreSQL driver
@@ -230,6 +230,9 @@ func (d *DBStore) Migrate(ctx context.Context) error {
 	if err := d.migrateWikiPagesCardedAt(ctx); err != nil {
 		return fmt.Errorf("migrate wiki_pages.carded_at: %w", err)
 	}
+	if err := d.migrateResearchNodeSummary(ctx); err != nil {
+		return fmt.Errorf("migrate research_nodes.summary: %w", err)
+	}
 	if err := d.migrateArticleInsights(ctx); err != nil {
 		return fmt.Errorf("migrate kb article insights table: %w", err)
 	}
@@ -400,6 +403,20 @@ func (d *DBStore) migrateWikiPagesCardedAt(ctx context.Context) error {
 		return err
 	}
 	_, err = d.db.ExecContext(ctx, `ALTER TABLE wiki_pages ADD COLUMN carded_at TIMESTAMP`)
+	return err
+}
+
+// migrateResearchNodeSummary adds research_nodes.summary — the model-written
+// short summary shown on collapsed canvas/outline cards. Fresh DBs get the
+// column from migrationSQL; existing rows backfill to '' and the frontend
+// falls back to its derived preview.
+func (d *DBStore) migrateResearchNodeSummary(ctx context.Context) error {
+	has, err := d.tableHasColumn(ctx, "research_nodes", "summary")
+	if err != nil || has {
+		return err
+	}
+	_, err = d.db.ExecContext(ctx,
+		`ALTER TABLE research_nodes ADD COLUMN summary TEXT NOT NULL DEFAULT ''`)
 	return err
 }
 
@@ -3175,6 +3192,7 @@ func (d *DBStore) migrationSQL() []string {
 			parent_id TEXT,
 			question TEXT NOT NULL,
 			answer_md TEXT NOT NULL DEFAULT '',
+			summary TEXT NOT NULL DEFAULT '',
 			options_json TEXT NOT NULL DEFAULT '',
 			sources_json TEXT NOT NULL DEFAULT '',
 			status TEXT NOT NULL DEFAULT 'running',

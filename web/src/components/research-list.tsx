@@ -161,6 +161,7 @@ export function ResearchListPane({
                 <Button
                   variant="ghost"
                   size="icon"
+                  aria-label={t("common.delete")}
                   className={cn(
                     "h-7 w-7 text-muted-foreground hover:text-destructive",
                     confirmDelete === r.id && "text-destructive",

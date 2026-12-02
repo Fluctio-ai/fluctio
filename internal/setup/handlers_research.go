@@ -312,7 +312,7 @@ func (s *Server) spawnResearchNodeTurn(ag AgentHandle, agentID, researchID, node
 			// resolveAgent already failed — mark the row failed so the
 			// canvas doesn't poll a forever-running node.
 			_ = s.dataStore.FinishResearchNode(context.Background(), agentID, researchID, nodeID,
-				store.ResearchNodeFailed, "", "", "", "agent not found")
+				store.ResearchNodeFailed, "", "", "", "", "agent not found")
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), researchTurnTimeout)
@@ -325,7 +325,20 @@ func (s *Server) spawnResearchNodeTurn(ag AgentHandle, agentID, researchID, node
 			delete(runningTurns.m, nodeID)
 			runningTurns.mu.Unlock()
 		}()
-		res, err := ag.RunResearchNodeTurn(ctx, ancestors, question)
+		// The summary block streams in before the rest of the answer; write
+		// it as soon as it closes so the polling canvas can show it while
+		// the node is still running. Only the changed value hits the DB.
+		lastSummary := ""
+		onSummary := func(summary string) {
+			if summary == "" || summary == lastSummary {
+				return
+			}
+			lastSummary = summary
+			if err := s.dataStore.SetResearchNodeSummary(context.Background(), agentID, researchID, nodeID, summary); err != nil {
+				slog.Warn("research node summary write failed", "agent", agentID, "node", nodeID, "err", err)
+			}
+		}
+		res, err := ag.RunResearchNodeTurn(ctx, ancestors, question, onSummary)
 		finishCtx := context.Background()
 		if err != nil {
 			errText := err.Error()
@@ -334,7 +347,7 @@ func (s *Server) spawnResearchNodeTurn(ag AgentHandle, agentID, researchID, node
 			}
 			slog.Warn("research node turn failed", "agent", agentID, "node", nodeID, "err", err)
 			_ = s.dataStore.FinishResearchNode(finishCtx, agentID, researchID, nodeID,
-				store.ResearchNodeFailed, "", "", "", errText)
+				store.ResearchNodeFailed, "", "", "", "", errText)
 			return
 		}
 		// nil slices marshal as the literal "null" — normalize so the
@@ -347,8 +360,16 @@ func (s *Server) spawnResearchNodeTurn(ag AgentHandle, agentID, researchID, node
 		}
 		optsJSON, _ := json.Marshal(res.Options)
 		srcJSON, _ := json.Marshal(res.Sources)
+		// The final text normally carries the summary block, but a model
+		// that drafted it in an earlier tool-calling iteration can leave
+		// the final split empty — keep the one already shown to the user
+		// instead of clobbering it with "".
+		summary := res.Summary
+		if summary == "" {
+			summary = lastSummary
+		}
 		if err := s.dataStore.FinishResearchNode(finishCtx, agentID, researchID, nodeID,
-			store.ResearchNodeDone, res.AnswerMD, string(optsJSON), string(srcJSON), ""); err != nil {
+			store.ResearchNodeDone, res.AnswerMD, summary, string(optsJSON), string(srcJSON), ""); err != nil {
 			slog.Warn("research node finish write failed", "agent", agentID, "node", nodeID, "err", err)
 		}
 	}()

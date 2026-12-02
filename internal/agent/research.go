@@ -15,6 +15,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+
+	"github.com/fluctio-ai/fluctio/internal/privacy"
 )
 
 // researchNodeTools is the node turn's tool whitelist. Research answers
@@ -45,10 +47,11 @@ type ResearchSource struct {
 }
 
 // ResearchNodeResult is the finished turn: cleaned answer markdown, the
-// follow-up questions extracted from the ```options block, and the gated
-// source list.
+// model-written short summary, the follow-up questions extracted from the
+// ```options block, and the gated source list.
 type ResearchNodeResult struct {
 	AnswerMD string           `json:"answer_md"`
+	Summary  string           `json:"summary"`
 	Options  []string         `json:"options"`
 	Sources  []ResearchSource `json:"sources"`
 }
@@ -78,6 +81,16 @@ Grounding contract (a violation propagates errors down the whole tree):
 - Note timeliness when it matters (as of what date the information holds).
 
 Answer structure:
+0. FIRST — before any other text — emit a short summary block. It is
+   shown collapsed on the canvas while the rest of the answer is still
+   being generated, so it must stand alone: 1-2 plain sentences, at most
+   120 characters, no markdown, no citation markers. This is the bottom
+   line a reader needs before opening the detail.
+
+` + "```summary" + `
+<summary sentence(s)>
+` + "```" + `
+
 1. The conclusion in 1-3 cited sentences.
 2. Key points as 3-5 cited bullets.
 3. End with a fenced block of 2-3 follow-up questions, each a DIFFERENT
@@ -110,21 +123,68 @@ func buildResearchTask(ancestors []ResearchAncestor, question string) string {
 	return sb.String()
 }
 
+// researchSummaryMaxRunes caps the stored summary — the prompt asks for
+// ≤120 characters; this is a runaway guard.
+const researchSummaryMaxRunes = 300
+
+// researchSummaryBlockRe matches the leading ```summary block. The summary
+// is emitted first so the streaming hook can persist and show it before
+// the rest of the answer finishes.
+var researchSummaryBlockRe = regexp.MustCompile("(?s)```summary\\s*\\n?(.*?)\\n?```")
+
+// splitResearchSummary extracts the model-written summary block and returns
+// the remaining answer body (the block is removed wherever it appeared).
+// The regex only matches a CLOSED block, so the streaming hook can call it
+// on partial text and gets "" until the closing fence has arrived.
+func splitResearchSummary(out string) (summary, body string) {
+	loc := researchSummaryBlockRe.FindStringSubmatchIndex(out)
+	if loc == nil {
+		return "", out
+	}
+	summary = TruncateRunes(strings.TrimSpace(out[loc[2]:loc[3]]), researchSummaryMaxRunes)
+	body = strings.TrimSpace(out[:loc[0]] + out[loc[1]:])
+	return summary, body
+}
+
 // RunResearchNodeTurn executes one research node: retrieval-grounded loop
 // under the grounding contract, then reply-options extraction and the
 // source gate. Iterations fall back to the agent's default cap.
-func (a *Agent) RunResearchNodeTurn(ctx context.Context, ancestors []ResearchAncestor, question string) (*ResearchNodeResult, error) {
+//
+// onSummary (optional) is called as soon as the model's leading ```summary
+// block closes, while the answer is still streaming — the handler persists
+// it so the canvas can show the summary before the detail lands.
+func (a *Agent) RunResearchNodeTurn(ctx context.Context, ancestors []ResearchAncestor, question string, onSummary func(string)) (*ResearchNodeResult, error) {
 	task := buildResearchTask(ancestors, question)
-	out, err := a.runSubagentLoop(ctx, task, 0, subagentLoopOpts{
+	opts := subagentLoopOpts{
 		systemSuffix: researchSystemSuffix,
 		allowedTools: researchNodeTools,
-	})
+	}
+	if onSummary != nil {
+		// Same parser as the final split; the latch keeps the stream from
+		// re-delivering an unchanged summary on every chunk.
+		last := ""
+		opts.onText = func(text string) {
+			summary, _ := splitResearchSummary(text)
+			if summary == "" {
+				return
+			}
+			summary = privacy.Restore(summary)
+			if summary == last {
+				return
+			}
+			last = summary
+			onSummary(summary)
+		}
+	}
+	out, err := a.runSubagentLoop(ctx, task, 0, opts)
 	if err != nil {
 		return nil, err
 	}
-	answer, options := ExtractReplyOptions(out)
+	summary, body := splitResearchSummary(out)
+	answer, options := ExtractReplyOptions(body)
 	return &ResearchNodeResult{
 		AnswerMD: answer,
+		Summary:  summary,
 		Options:  options,
 		Sources:  AnnotateResearchSources(answer),
 	}, nil

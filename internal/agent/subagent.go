@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
+	"github.com/fluctio-ai/fluctio/internal/privacy"
 	"github.com/fluctio-ai/fluctio/internal/provider"
 )
 
@@ -49,6 +51,11 @@ type subagentLoopOpts struct {
 	// emitProgress forwards heartbeat events to the parent chat stream.
 	// Research node turns run outside any chat stream, so they skip it.
 	emitProgress bool
+	// onText, when set, streams each Chat call and receives that call's
+	// accumulated content. Research node turns use it to persist the
+	// leading summary block while the rest of the answer is still
+	// generating; nil keeps the non-streaming Chat path (delegate_task).
+	onText func(string)
 }
 
 // runSubagentLoop is a self-contained ReAct loop used by delegate_task.
@@ -121,6 +128,15 @@ func (a *Agent) runSubagentLoop(ctx context.Context, task string, maxIterations 
 		toolDefs = append(toolDefs, t)
 	}
 
+	// One call shape for both loop sites: research opts into streaming via
+	// onText (for its early summary); delegate_task stays on blocking Chat.
+	chat := func(msgs []provider.Message, tools []provider.Tool) (*provider.Response, error) {
+		if opts.onText != nil {
+			return a.chatStreamToResponse(ctx, msgs, tools, opts.onText)
+		}
+		return a.bgProvider().Chat(ctx, msgs, tools, a.model, a.maxTokens, a.temperature)
+	}
+
 	type sig struct {
 		name string
 		hash [32]byte
@@ -169,7 +185,7 @@ func (a *Agent) runSubagentLoop(ctx context.Context, task string, maxIterations 
 		// bgProvider 是 round-trip 包装(出站 scrub + 返回 restore):子代理
 		// 不经主循环的装配点,此前裸调 provider 让原始 PII 直接出网,工具
 		// 参数也带着占位符写盘;双向都收进包装一处,不再手抄。
-		resp, err := a.bgProvider().Chat(ctx, llmMsgs, callTools, a.model, a.maxTokens, a.temperature)
+		resp, err := chat(llmMsgs, callTools)
 		if err != nil {
 			// Distinguish the three ctx exits: deadline (budget framing for
 			// the parent), explicit cancel (research-node stop — callers
@@ -298,7 +314,7 @@ func (a *Agent) runSubagentLoop(ctx context.Context, task string, maxIterations 
 		}})
 	}
 	finalMessages := append(messages, capReachedNudge(maxIterations))
-	finalResp, err := a.bgProvider().Chat(ctx, finalMessages, nil, a.model, a.maxTokens, a.temperature)
+	finalResp, err := chat(finalMessages, nil)
 	if err != nil {
 		return "", fmt.Errorf("subagent forced final delivery failed: %w", err)
 	}
@@ -306,6 +322,46 @@ func (a *Agent) runSubagentLoop(ctx context.Context, task string, maxIterations 
 		return fmt.Sprintf("[subagent reached %d-iteration limit without producing a final answer]", maxIterations), nil
 	}
 	return finalResp.Content, nil
+}
+
+// chatStreamToResponse runs one streaming Chat call under the background
+// privacy wrapper and assembles the full response. onText receives the
+// accumulated RAW content after a chunk that contains a fence marker (the
+// early summary lives in a fenced block) — other chunks skip the callback,
+// avoiding a whole-answer scan per token. The final content is restored
+// once below.
+func (a *Agent) chatStreamToResponse(ctx context.Context, messages []provider.Message, tools []provider.Tool, onText func(string)) (*provider.Response, error) {
+	sr, err := a.bgProvider().ChatStream(ctx, messages, tools, a.model, a.maxTokens, a.temperature)
+	if err != nil {
+		return nil, err
+	}
+	var content strings.Builder
+	out := &provider.Response{}
+	for {
+		chunk, ok := sr.Next()
+		if !ok {
+			break
+		}
+		if chunk.Content != "" {
+			content.WriteString(chunk.Content)
+			if strings.Contains(chunk.Content, "`") {
+				onText(content.String())
+			}
+		}
+		if chunk.Done {
+			out.ToolCalls = chunk.ToolCalls
+			out.Thinking = chunk.Thinking
+			out.Usage = chunk.Usage
+			if len(chunk.RawAssistant) > 0 {
+				out.RawAssistant = chunk.RawAssistant
+			}
+		}
+	}
+	if err := sr.Err(); err != nil {
+		return nil, err
+	}
+	out.Content = privacy.Restore(content.String())
+	return out, nil
 }
 
 // filterSubagentCalls runs the auth gate over subagent tool calls. The

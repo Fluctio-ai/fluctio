@@ -37,6 +37,7 @@ import type { ResearchNodeRow } from "@/lib/api";
 // children top-align with the parent card's top edge (the question row
 // lives outside the card, so card top is the alignment datum).
 const CARD_W = 380;
+const CARD_W_MIN = 220; // narrow-viewport clamp (phone canvas view)
 const COL_GAP = 72;
 const ROW_GAP = 16;
 const Q_ROW_H = 28; // question row height above each card
@@ -54,15 +55,16 @@ const pillKey = (parentId: string, question: string) => `pill:${parentId}:${ques
 
 // estHeight estimates a card's laid-out height from its content — the pure
 // layout pass needs a number before render. Rough char-based line estimate
-// (≈34 chars/line at 14px in a 380-16*2px column), clamped 140–600. The
-// rendered card is fixed to this height, so the answer area scrolls inside
-// instead of ever overlapping the next row.
-function estHeight(node: ResearchNodeRow): number {
+// (≈34 chars/line at 14px in a 380-16*2px column, fewer on narrow cards),
+// clamped 140–600. The rendered card is fixed to this height, so the answer
+// area scrolls inside instead of ever overlapping the next row.
+function estHeight(node: ResearchNodeRow, cardW: number): number {
   if (node.status === "running") return 56;
+  const charsPerLine = Math.max(16, Math.floor((cardW - 32) / 10));
   if (node.status === "failed") {
-    return 32 + Math.min(4, Math.max(1, Math.ceil(node.error.length / 34))) * 20;
+    return 32 + Math.min(4, Math.max(1, Math.ceil(node.error.length / charsPerLine))) * 20;
   }
-  const lines = Math.max(2, Math.ceil(node.answer_md.length / 34));
+  const lines = Math.max(2, Math.ceil(node.answer_md.length / charsPerLine));
   return Math.min(600, Math.max(140, 32 + lines * 21 + 36));
 }
 
@@ -72,7 +74,16 @@ function estHeight(node: ResearchNodeRow): number {
 // matching child yet becomes a pill in the next column, after that parent's
 // real children. Orphans/cycles fall back to a trailing column (same as the
 // old BFS fallback). Deterministic, pure, good enough at tens of nodes.
-export function layoutTree(nodes: ResearchNodeRow[]): LayoutItem[] {
+// buildResearchIndex groups nodes by parent_id — the shared graph
+// normalization for the canvas layout and the outline. Orphans (missing
+// parent) become roots; order is preserved.
+export interface ResearchIndex {
+  roots: ResearchNodeRow[];
+  byId: Map<string, ResearchNodeRow>;
+  childrenOf: Map<string, ResearchNodeRow[]>;
+}
+
+export function buildResearchIndex(nodes: ResearchNodeRow[]): ResearchIndex {
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const childrenOf = new Map<string, ResearchNodeRow[]>();
   const roots: ResearchNodeRow[] = [];
@@ -85,6 +96,11 @@ export function layoutTree(nodes: ResearchNodeRow[]): LayoutItem[] {
       roots.push(n);
     }
   }
+  return { roots, byId, childrenOf };
+}
+
+export function layoutTree(nodes: ResearchNodeRow[], cardW: number = CARD_W): LayoutItem[] {
+  const { roots, childrenOf } = buildResearchIndex(nodes);
   // Depth via BFS from the roots.
   const depth = new Map<string, number>();
   const bfsOrder: ResearchNodeRow[] = [];
@@ -115,13 +131,13 @@ export function layoutTree(nodes: ResearchNodeRow[]): LayoutItem[] {
   const topOf = new Map<string, number>();
   const placed = new Set<string>();
   const out: LayoutItem[] = [];
-  const colX = (d: number) => d * (CARD_W + COL_GAP);
+  const colX = (d: number) => d * (cardW + COL_GAP);
 
   const placeCard = (n: ResearchNodeRow, parentTop: number) => {
     if (placed.has(n.id)) return;
     placed.add(n.id);
     const d = depth.get(n.id) ?? fallbackD;
-    const h = estHeight(n);
+    const h = estHeight(n, cardW);
     // Top-align with the parent card; the column cursor only pushes down.
     const y = Math.max(colCursor[d] ?? 0, parentTop);
     // The question row renders ABOVE the card rect (y-Q_ROW_H..y) — the
@@ -161,14 +177,14 @@ export function layoutTree(nodes: ResearchNodeRow[]): LayoutItem[] {
   return out;
 }
 
-interface SourceInfo {
+export interface SourceInfo {
   url: string;
   domain: string;
   tier: number;
   independent: boolean;
 }
 
-function parseSources(node: ResearchNodeRow): SourceInfo[] {
+export function parseSources(node: ResearchNodeRow): SourceInfo[] {
   if (!node.sources_json) return [];
   try {
     const v = JSON.parse(node.sources_json);
@@ -178,7 +194,7 @@ function parseSources(node: ResearchNodeRow): SourceInfo[] {
   }
 }
 
-function parseOptions(node: ResearchNodeRow): string[] {
+export function parseOptions(node: ResearchNodeRow): string[] {
   if (!node.options_json) return [];
   try {
     const v = JSON.parse(node.options_json);
@@ -188,18 +204,33 @@ function parseOptions(node: ResearchNodeRow): string[] {
   }
 }
 
+// sourceStats is the shared derivation behind the card source counter and
+// its tier dot (canvas card + outline row).
+export function sourceStats(node: ResearchNodeRow): {
+  sources: SourceInfo[];
+  domains: number;
+  bestTier: number;
+} {
+  const sources = parseSources(node);
+  return {
+    sources,
+    domains: new Set(sources.map((s) => s.domain)).size,
+    bestTier: sources.length > 0 ? Math.min(...sources.map((s) => s.tier)) : 0,
+  };
+}
+
 // formatResearchCitations collapses citations to PLAIN "[n]" text: the
 // upgraded [n](url) links never survived the markdown pipeline as
 // clickable (Streamdown harden strips them), and the product decision is
 // eyeball-only matching against the numbered source badges at the top of
 // the drawer — no links, no click linkage. Linked variants fold back to
 // the bare marker; bare markers pass through untouched.
-function formatResearchCitations(md: string): string {
+export function formatResearchCitations(md: string): string {
   return md.replace(/\[(\d+)\]\([^)]*\)/g, "[$1]");
 }
 
 // statusDot colors: running=pulsing accent, done=neutral, failed=destructive.
-function statusDotClass(status: string): string {
+export function statusDotClass(status: string): string {
   switch (status) {
     case "running":
       return "bg-surge-cyan animate-pulse";
@@ -213,8 +244,134 @@ function statusDotClass(status: string): string {
 // Source tier dot: 1=official/independent (success), 2=secondary (warning),
 // else neutral. Semantic tokens keep the meaning mapped to the system's
 // signal palette and AA-legible in both themes.
-function tierDotClass(tier: number): string {
+export function tierDotClass(tier: number): string {
   return tier === 1 ? "bg-success" : tier === 2 ? "bg-warning" : "bg-muted-foreground/40";
+}
+
+// ResearchComposeCheck — the compose-selection checkbox shared by the canvas
+// card and the outline row. The visible box stays 16px; the after:-inset-2
+// pseudo gives it a 32px tap target without growing the row.
+export function ResearchComposeCheck({
+  checked,
+  onToggle,
+  label,
+}: {
+  checked: boolean;
+  onToggle: () => void;
+  label: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={checked}
+      aria-label={label}
+      onPointerDown={(e) => e.stopPropagation()}
+      onClick={(e) => {
+        e.stopPropagation();
+        onToggle();
+      }}
+      className={cn(
+        "relative mr-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors outline-none cursor-pointer after:absolute after:-inset-2 focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50",
+        checked
+          ? "border-surge-cyan bg-surge-cyan text-primary-foreground shadow-xs"
+          : "border-muted-foreground/50 bg-background/60 hover:border-surge-cyan hover:bg-surge-cyan/10",
+      )}
+    >
+      <Check className="size-3" />
+    </button>
+  );
+}
+
+// ResearchSources — the numbered source-gate badges shared by the drawer and
+// the outline's inline detail. Numbers line up with the [n] markers in the
+// answer (both follow sources order); eyeball matching only, no links.
+export function ResearchSources({ node }: { node: ResearchNodeRow }) {
+  const t = useT();
+  const sources = parseSources(node);
+  if (sources.length === 0) return null;
+  return (
+    <div className="space-y-1.5">
+      <div className="text-xs text-muted-foreground">{t("research.sourcesCount", { n: sources.length })}</div>
+      <div className="flex flex-wrap gap-1.5">
+        {sources.map((s, i) => (
+          <span
+            key={i}
+            className="inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px]"
+          >
+            <span className={cn("h-1.5 w-1.5 rounded-full", tierDotClass(s.tier))} />
+            <span className="font-medium tabular-nums">{i + 1}.</span>
+            {s.domain}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ResearchFollowUp — the model's suggested follow-up chips + the custom
+// question form, shared by the drawer footer and the outline's inline detail.
+export function ResearchFollowUp({
+  node,
+  onSpawn,
+  spawning,
+}: {
+  node: ResearchNodeRow;
+  onSpawn: (question: string) => void;
+  spawning: boolean;
+}) {
+  const t = useT();
+  const [followUp, setFollowUp] = React.useState("");
+  const options = parseOptions(node);
+  const submit = (q: string) => {
+    const v = q.trim();
+    if (!v || spawning) return;
+    onSpawn(v);
+    setFollowUp("");
+  };
+  return (
+    <div className="space-y-2">
+      {options.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {options.map((o, i) => (
+            <Button
+              key={i}
+              variant="outline"
+              size="sm"
+              className="h-7 text-xs pointer-coarse:h-9"
+              disabled={spawning}
+              onClick={() => submit(o)}
+            >
+              {o}
+            </Button>
+          ))}
+        </div>
+      )}
+      <form
+        className="flex gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit(followUp);
+        }}
+      >
+        <Input
+          value={followUp}
+          onChange={(e) => setFollowUp(e.target.value)}
+          placeholder={t("research.followUpPlaceholder")}
+          className="h-8 text-sm"
+        />
+        <Button
+          type="submit"
+          size="icon"
+          className="h-8 w-8 shrink-0"
+          aria-label={t("chat.sendMessage")}
+          disabled={spawning || !followUp.trim()}
+        >
+          <Send className="h-3.5 w-3.5" />
+        </Button>
+      </form>
+    </div>
+  );
 }
 
 export function ResearchCanvas({
@@ -244,7 +401,10 @@ export function ResearchCanvas({
 }) {
   const t = useT();
   const { locale } = useLocale();
-  const items = React.useMemo(() => layoutTree(nodes), [nodes]);
+  // The card column shrinks to fit narrow (phone) canvases; 380 stays the
+  // desktop width, and the layout re-runs when the container resizes.
+  const [cardW, setCardW] = React.useState(CARD_W);
+  const items = React.useMemo(() => layoutTree(nodes, cardW), [nodes, cardW]);
   const [offset, setOffset] = React.useState({ x: 24, y: 56 });
   const [scale, setScale] = React.useState(1);
   // User-dragged position offsets on top of the layout, per node id —
@@ -263,16 +423,48 @@ export function ResearchCanvas({
     moved: boolean;
   } | null>(null);
   const containerRef = React.useRef<HTMLDivElement>(null);
+  // Two-finger pinch: every down pointer is tracked in the capture phase so
+  // a second finger landing on a card still joins the gesture. pinchRef
+  // stores the pinch-start anchor in canvas space; suppressTapRef keeps the
+  // click that follows a pinch from selecting/deselecting anything.
+  const pointersRef = React.useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchRef = React.useRef<{
+    d0: number;
+    s0: number;
+    px: number;
+    py: number;
+    left: number;
+    top: number;
+  } | null>(null);
+  const suppressTapRef = React.useRef(false);
+  // Mirror pan/zoom state for the native pinch listeners so they can bind
+  // once instead of being rebound on every pointermove.
+  const scaleRef = React.useRef(scale);
+  const offsetRef = React.useRef(offset);
+  React.useEffect(() => {
+    scaleRef.current = scale;
+    offsetRef.current = offset;
+  }, [scale, offset]);
+
+  React.useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const measure = () => setCardW(Math.max(CARD_W_MIN, Math.min(CARD_W, el.clientWidth - 32)));
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const bounds = React.useMemo(() => {
     let w = 0;
     let h = 0;
     for (const p of items) {
-      w = Math.max(w, p.x + CARD_W);
+      w = Math.max(w, p.x + cardW);
       h = Math.max(h, p.kind === "card" ? p.y + p.h : p.y + PILL_H);
     }
     return { w, h };
-  }, [items]);
+  }, [items, cardW]);
 
   // Current-path highlighting: the selected node's ancestor chain stays at
   // full opacity (plus all pills, which are always invitations); everything
@@ -296,6 +488,9 @@ export function ResearchCanvas({
   }, [items]);
 
   const onPointerDown = (e: React.PointerEvent) => {
+    // A pinch already owns the gesture (and a second finger must not start
+    // a pan on top of it).
+    if (pinchRef.current) return;
     (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
     dragRef.current = { px: e.clientX, py: e.clientY, ox: offset.x, oy: offset.y, moved: false };
   };
@@ -315,6 +510,24 @@ export function ResearchCanvas({
     };
   };
   const onPointerMove = (e: React.PointerEvent) => {
+    const tracked = pointersRef.current.get(e.pointerId);
+    if (tracked) {
+      tracked.x = e.clientX;
+      tracked.y = e.clientY;
+    }
+    const pinch = pinchRef.current;
+    if (pinch) {
+      const pts = [...pointersRef.current.values()];
+      if (pts.length >= 2 && pinch.d0 > 0) {
+        const d = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        const cx = (pts[0].x + pts[1].x) / 2;
+        const cy = (pts[0].y + pts[1].y) / 2;
+        const s2 = Math.min(1.6, Math.max(0.4, (pinch.s0 * d) / pinch.d0));
+        setOffset({ x: cx - pinch.left - pinch.px * s2, y: cy - pinch.top - pinch.py * s2 });
+        setScale(s2);
+      }
+      return;
+    }
     const cd = itemDragRef.current;
     if (cd) {
       const dx = e.clientX - cd.px;
@@ -340,6 +553,12 @@ export function ResearchCanvas({
     setOffset({ x: d.ox + (e.clientX - d.px), y: d.oy + (e.clientY - d.py) });
   };
   const onPointerUp = () => {
+    // The tail of a pinch (both fingers lifting) must not read as a click.
+    if (suppressTapRef.current) {
+      dragRef.current = null;
+      itemDragRef.current = null;
+      return;
+    }
     const cd = itemDragRef.current;
     if (cd) {
       itemDragRef.current = null;
@@ -387,6 +606,53 @@ export function ResearchCanvas({
     return () => el.removeEventListener("wheel", onWheel);
   }, [scale, offset]);
 
+  // Pinch lifecycle in the capture phase: pointerdown on a card stops
+  // propagation (item drag/select), so only a capture listener can see a
+  // second finger land there. Bound once — the live scale/offset come from
+  // refs — and the in-flight pinch keeps its start values in pinchRef.
+  React.useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const onDown = (e: PointerEvent) => {
+      if (pointersRef.current.size === 0) suppressTapRef.current = false;
+      pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pointersRef.current.size !== 2) return;
+      const [a, b] = [...pointersRef.current.values()];
+      const d0 = Math.hypot(a.x - b.x, a.y - b.y);
+      const rect = el.getBoundingClientRect();
+      const s0 = scaleRef.current;
+      const o0 = offsetRef.current;
+      const cx = (a.x + b.x) / 2 - rect.left;
+      const cy = (a.y + b.y) / 2 - rect.top;
+      pinchRef.current = {
+        d0,
+        s0,
+        px: (cx - o0.x) / s0,
+        py: (cy - o0.y) / s0,
+        left: rect.left,
+        top: rect.top,
+      };
+      dragRef.current = null;
+      itemDragRef.current = null;
+      setDraggingId(null);
+    };
+    const onUp = (e: PointerEvent) => {
+      pointersRef.current.delete(e.pointerId);
+      if (pinchRef.current && pointersRef.current.size < 2) {
+        pinchRef.current = null;
+        suppressTapRef.current = true;
+      }
+    };
+    el.addEventListener("pointerdown", onDown, { capture: true });
+    el.addEventListener("pointerup", onUp, { capture: true });
+    el.addEventListener("pointercancel", onUp, { capture: true });
+    return () => {
+      el.removeEventListener("pointerdown", onDown, { capture: true });
+      el.removeEventListener("pointerup", onUp, { capture: true });
+      el.removeEventListener("pointercancel", onUp, { capture: true });
+    };
+  }, []);
+
   return (
     <div
       ref={containerRef}
@@ -424,7 +690,7 @@ export function ResearchCanvas({
                 : p.kind === "pill"
                   ? nodeOffsets.get(pillKey(p.parentId, p.question))
                   : nodeOffsets.get(`input:${p.parentId}`);
-            const x1 = parent.x + CARD_W + (parentOff?.dx ?? 0);
+            const x1 = parent.x + cardW + (parentOff?.dx ?? 0);
             const y1 = parent.y + EDGE_DY + (parentOff?.dy ?? 0);
             const x2 = p.x + (childOff?.dx ?? 0);
             const y2 = (p.kind === "pill" ? p.y + PILL_H / 2 : p.y + EDGE_DY) + (childOff?.dy ?? 0);
@@ -461,7 +727,7 @@ export function ResearchCanvas({
                 style={{
                   left: p.x + (off?.dx ?? 0),
                   top: p.y + (off?.dy ?? 0),
-                  width: CARD_W,
+                  width: cardW,
                   height: PILL_H,
                 }}
               >
@@ -474,7 +740,7 @@ export function ResearchCanvas({
                   disabled={spawning}
                   onPointerDown={(e) => e.stopPropagation()}
                   onClick={() => onSpawnPill(p.parentId, p.question)}
-                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground/60 transition-colors outline-none hover:bg-surge-cyan/10 hover:text-surge-cyan focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-default disabled:opacity-50 cursor-pointer"
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground/60 transition-colors outline-none hover:bg-surge-cyan/10 hover:text-surge-cyan focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:cursor-default disabled:opacity-50 cursor-pointer pointer-coarse:h-9 pointer-coarse:w-9"
                 >
                   <ChevronsRightIcon className="h-4 w-4" />
                 </button>
@@ -497,7 +763,7 @@ export function ResearchCanvas({
                 style={{
                   left: p.x + (off?.dx ?? 0),
                   top: p.y + (off?.dy ?? 0),
-                  width: CARD_W,
+                  width: cardW,
                   height: PILL_H,
                 }}
                 onPointerDown={(e) => startItemDrag(e, `input:${p.parentId}`)}
@@ -522,7 +788,7 @@ export function ResearchCanvas({
                   className={cn(
                     // Cyan when there's input — the idle gray plane reads as
                     // inert, which it is (disabled until text lands).
-                    "flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors outline-none hover:bg-surge-cyan/10 hover:text-surge-cyan focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50 cursor-pointer",
+                    "flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors outline-none hover:bg-surge-cyan/10 hover:text-surge-cyan focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50 cursor-pointer pointer-coarse:h-9 pointer-coarse:w-9",
                     draft ? "text-surge-cyan" : "text-muted-foreground/60",
                   )}
                   disabled={!draft}
@@ -540,9 +806,7 @@ export function ResearchCanvas({
             );
           }
           const n = p.node;
-          const sources = parseSources(n);
-          const domains = new Set(sources.map((s) => s.domain)).size;
-          const bestTier = sources.length > 0 ? Math.min(...sources.map((s) => s.tier)) : 0;
+          const { sources, domains, bestTier } = sourceStats(n);
           const dimmed = activeIds != null && !activeIds.has(n.id);
           return (
             <div
@@ -551,7 +815,7 @@ export function ResearchCanvas({
               style={{
                 left: p.x + (nodeOffsets.get(n.id)?.dx ?? 0),
                 top: p.y - Q_ROW_H + (nodeOffsets.get(n.id)?.dy ?? 0),
-                width: CARD_W,
+                width: cardW,
               }}
             >
               {/* Question row: drag handle — click (no 4px excursion)
@@ -613,34 +877,20 @@ export function ResearchCanvas({
                     </div>
                     <div className="mt-3 flex shrink-0 items-center gap-1.5">
                       {/* Compose checkbox: mark this node for the organize-
-                          and-save turn. stopPropagation keeps the card's
-                          select-on-click off the toggle. */}
-                      <button
-                        type="button"
-                        role="checkbox"
-                        aria-checked={checkedIds.has(n.id)}
-                        aria-label={t("research.composeCheck")}
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onToggleCheck(n.id);
-                        }}
-                        className={cn(
-                          "mr-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors outline-none cursor-pointer focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50",
-                          checkedIds.has(n.id)
-                            ? "border-surge-cyan bg-surge-cyan text-primary-foreground shadow-xs"
-                            : "border-muted-foreground/50 bg-background/60 hover:border-surge-cyan hover:bg-surge-cyan/10",
-                        )}
-                      >
-                        <Check className="size-3" />
-                      </button>
+                          and-save turn (shared with the outline rows). */}
+                      <ResearchComposeCheck
+                        checked={checkedIds.has(n.id)}
+                        label={t("research.composeCheck")}
+                        onToggle={() => onToggleCheck(n.id)}
+                      />
                       {/* 0 sources (degraded/no-citation answer) shows just the
                           detail button — a "0 cited sources" counter reads as noise. */}
                       {sources.length > 0 && (
                         <>
                           <span className={cn("h-1.5 w-1.5 shrink-0 rounded-full", tierDotClass(bestTier))} />
                           <span className="min-w-0 truncate text-2xs text-muted-foreground">
-                            {t("research.sourcesCount", { n: sources.length })} · {domains} 域
+                            {t("research.sourcesCount", { n: sources.length })} ·{" "}
+                            {t("research.domainsCount", { n: domains })}
                           </span>
                         </>
                       )}
@@ -660,11 +910,11 @@ export function ResearchCanvas({
           );
         })}
       </div>
-      <div className="absolute bottom-3 right-3 flex items-center gap-1">
+      <div className="absolute right-3 bottom-[max(0.75rem,env(safe-area-inset-bottom))] flex items-center gap-1">
         <Button
           variant="outline"
           size="icon"
-          className="h-7 w-7 bg-card"
+          className="h-7 w-7 bg-card pointer-coarse:h-9 pointer-coarse:w-9"
           onClick={() => setScale((s) => Math.max(0.4, s / 1.2))}
         >
           <Minus className="h-3.5 w-3.5" />
@@ -675,7 +925,7 @@ export function ResearchCanvas({
         <Button
           variant="outline"
           size="icon"
-          className="h-7 w-7 bg-card"
+          className="h-7 w-7 bg-card pointer-coarse:h-9 pointer-coarse:w-9"
           onClick={() => setScale((s) => Math.min(1.6, s * 1.2))}
         >
           <Plus className="h-3.5 w-3.5" />
@@ -683,7 +933,7 @@ export function ResearchCanvas({
         <Button
           variant="outline"
           size="icon"
-          className="h-7 w-7 bg-card"
+          className="h-7 w-7 bg-card pointer-coarse:h-9 pointer-coarse:w-9"
           onClick={() => {
             setScale(1);
             setOffset({ x: 24, y: 56 });
@@ -716,47 +966,43 @@ export function ResearchNodeDrawer({
   spawning: boolean;
 }) {
   const t = useT();
-  const [followUp, setFollowUp] = React.useState("");
   const drawerRef = React.useRef<HTMLDivElement>(null);
-  // Left-edge resize handle (sm+): usePaneResize writes --drawer-w on the
+  // Left-edge resize handle (xl+): usePaneResize writes --drawer-w on the
   // panel element during the drag (no per-move re-render of the answer
-  // doc); the var only feeds the sm: width rule, so the below-sm
+  // doc); the var only feeds the xl: width rule, so the below-xl
   // full-width overlay is untouched. anchor "right": dragging the left
   // edge outward grows the panel.
   const { startDrag: startDrawerResize } = usePaneResize(drawerRef, 420, 320, 720, {
     varName: "--drawer-w",
     anchor: "right",
   });
-  React.useEffect(() => {
-    setFollowUp("");
-  }, [node?.id]);
   if (!node) return null;
-  const sources = parseSources(node);
-  const options = node.status === "done" ? parseOptions(node) : [];
-  const submit = (q: string) => {
-    const v = q.trim();
-    if (!v || spawning) return;
-    onSpawn(v);
-    setFollowUp("");
-  };
   return (
-    // ≥sm: an in-flow panel column under the unified top bar (the
-    // knowledge-graph detail-panel look); below sm: a full-width overlay.
+    // ≥xl: an in-flow panel column under the unified top bar (the
+    // knowledge-graph detail-panel look); below xl: a full-width overlay
+    // over the canvas column — at 768–1279 a docked 420px panel would
+    // leave the canvas too narrow to use.
     <div
       ref={drawerRef}
-      className="absolute inset-y-0 right-0 z-20 w-full sm:relative sm:z-auto sm:w-[var(--drawer-w,420px)] sm:shrink-0 border-l bg-card flex flex-col overflow-hidden min-h-0 shadow-lg sm:shadow-none"
+      className="absolute inset-y-0 right-0 z-20 w-full xl:relative xl:z-auto xl:w-[var(--drawer-w,420px)] xl:shrink-0 border-l bg-card flex flex-col overflow-hidden min-h-0 shadow-lg xl:shadow-none"
     >
-      {/* Left-edge resize handle (sm+): drag widens/narrows the docked panel. */}
+      {/* Left-edge resize handle (xl+): drag widens/narrows the docked panel. */}
       <div
         onPointerDown={startDrawerResize}
-        className="absolute inset-y-0 left-0 z-10 hidden w-1 cursor-col-resize hover:bg-primary/40 sm:block"
+        className="absolute inset-y-0 left-0 z-10 hidden w-1 cursor-col-resize hover:bg-primary/40 xl:block"
       />
       <div className="flex items-start justify-between gap-2 border-b p-3">
         <div className="flex items-start gap-2 min-w-0">
           <span className={cn("h-2 w-2 rounded-full shrink-0 mt-1.5", statusDotClass(node.status))} />
           <h3 className="text-sm font-medium leading-snug break-words">{node.question}</h3>
         </div>
-        <Button variant="ghost" size="icon" className="h-7 w-7 shrink-0" onClick={onClose}>
+        <Button
+          variant="ghost"
+          size="icon"
+          className="h-7 w-7 shrink-0 pointer-coarse:h-9 pointer-coarse:w-9"
+          aria-label={t("common.close")}
+          onClick={onClose}
+        >
           <X className="h-4 w-4" />
         </Button>
       </div>
@@ -784,28 +1030,7 @@ export function ResearchNodeDrawer({
         )}
         {node.status === "done" && (
           <>
-            {sources.length > 0 && (
-              <div className="space-y-1.5">
-                <div className="text-xs text-muted-foreground">
-                  {t("research.sourcesCount", { n: sources.length })}
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {sources.map((s, i) => (
-                    // Numbered to line up with the [n] markers in the answer
-                    // (both follow sources order): static highlight only —
-                    // not a link, no click linkage; the user matches by eye.
-                    <span
-                      key={i}
-                      className="inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px]"
-                    >
-                      <span className={cn("h-1.5 w-1.5 rounded-full", tierDotClass(s.tier))} />
-                      <span className="font-medium tabular-nums">{i + 1}.</span>
-                      {s.domain}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
+            <ResearchSources node={node} />
             <div className="text-sm research-md">
               <ChatMarkdown text={formatResearchCitations(node.answer_md)} />
             </div>
@@ -813,40 +1038,8 @@ export function ResearchNodeDrawer({
         )}
       </div>
       {node.status === "done" && (
-        <div className="border-t p-3 space-y-2">
-          {options.length > 0 && (
-            <div className="flex flex-wrap gap-1.5">
-              {options.map((o, i) => (
-                <Button
-                  key={i}
-                  variant="outline"
-                  size="sm"
-                  className="h-7 text-xs"
-                  disabled={spawning}
-                  onClick={() => submit(o)}
-                >
-                  {o}
-                </Button>
-              ))}
-            </div>
-          )}
-          <form
-            className="flex gap-2"
-            onSubmit={(e) => {
-              e.preventDefault();
-              submit(followUp);
-            }}
-          >
-            <Input
-              value={followUp}
-              onChange={(e) => setFollowUp(e.target.value)}
-              placeholder={t("research.followUpPlaceholder")}
-              className="h-8 text-sm"
-            />
-            <Button type="submit" size="icon" className="h-8 w-8 shrink-0" aria-label={t("chat.sendMessage")} disabled={spawning || !followUp.trim()}>
-              <Send className="h-3.5 w-3.5" />
-            </Button>
-          </form>
+        <div className="border-t p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+          <ResearchFollowUp key={node.id} node={node} onSpawn={onSpawn} spawning={spawning} />
         </div>
       )}
     </div>

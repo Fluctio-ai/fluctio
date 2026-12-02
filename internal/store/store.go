@@ -201,7 +201,10 @@ type Store interface {
 	GetResearchNode(ctx context.Context, agentID, researchID, nodeID string) (*ResearchNode, error)
 	ListResearchNodes(ctx context.Context, agentID, researchID string) ([]*ResearchNode, error)
 	FinishResearchNode(ctx context.Context, agentID, researchID, nodeID,
-		status, answerMD, optionsJSON, sourcesJSON, errText string) error
+		status, answerMD, summary, optionsJSON, sourcesJSON, errText string) error
+	// SetResearchNodeSummary writes the model's short summary while the turn
+	// is still running so the canvas can show it before the full answer.
+	SetResearchNodeSummary(ctx context.Context, agentID, researchID, nodeID, summary string) error
 	// ResetResearchNode flips a failed node back to running (retry path).
 	ResetResearchNode(ctx context.Context, agentID, researchID, nodeID string) error
 	// ResolveActiveSessionKey returns the most recently updated session_key
@@ -665,9 +668,9 @@ type ProjectRecord struct {
 	Description string `json:"description,omitempty"`
 	// Pinned is the sidebar keep-at-top flag. Pure display metadata —
 	// the projects listing orders pinned first, then updated_at DESC.
-	Pinned     bool      `json:"pinned,omitempty"`
-	CreatedAt  time.Time `json:"createdAt"`
-	UpdatedAt  time.Time `json:"updatedAt"`
+	Pinned    bool      `json:"pinned,omitempty"`
+	CreatedAt time.Time `json:"createdAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
 }
 
 // ProjectRuntimeRecord is the live-app layer that sits ON TOP of a

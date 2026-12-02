@@ -3797,6 +3797,9 @@ export interface ResearchNodeRow {
   parent_id: string;
   question: string;
   answer_md: string;
+  /** Model-written short summary (shown collapsed before the detail). Older
+      rows / servers may omit it — the UI falls back to a derived preview. */
+  summary?: string;
   options_json: string;
   sources_json: string;
   status: ResearchNodeStatus;

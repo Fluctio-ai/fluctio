@@ -27,8 +27,11 @@ func TestResearchRoundTrip(t *testing.T) {
 	}
 
 	// finish the root, then spawn a child under it
+	if err := db.SetResearchNodeSummary(ctx, res.AgentID, res.ID, root.ID, "早期摘要"); err != nil {
+		t.Fatalf("set early summary: %v", err)
+	}
 	if err := db.FinishResearchNode(ctx, res.AgentID, res.ID, root.ID,
-		ResearchNodeDone, "答案[1](https://example.com/a)", `["追问一","追问二"]`, `[{"url":"https://example.com/a","domain":"example.com","tier":3,"independent":true}]`, ""); err != nil {
+		ResearchNodeDone, "答案[1](https://example.com/a)", "摘要", `["追问一","追问二"]`, `[{"url":"https://example.com/a","domain":"example.com","tier":3,"independent":true}]`, ""); err != nil {
 		t.Fatalf("finish root: %v", err)
 	}
 	child := &ResearchNode{ID: "rn_t2", ResearchID: res.ID, AgentID: res.AgentID, ParentID: root.ID, Question: "追问一", Status: ResearchNodeRunning}
@@ -52,7 +55,7 @@ func TestResearchRoundTrip(t *testing.T) {
 		t.Fatalf("want 2 nodes, got %d", len(nodes))
 	}
 	fin := nodes[0]
-	if fin.Status != ResearchNodeDone || fin.OptionsJSON == "" || fin.SourcesJSON == "" {
+	if fin.Status != ResearchNodeDone || fin.OptionsJSON == "" || fin.SourcesJSON == "" || fin.Summary != "摘要" {
 		t.Fatalf("root node not finished properly: %+v", fin)
 	}
 

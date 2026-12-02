@@ -39,6 +39,7 @@ type ResearchNode struct {
 	ParentID    string    `json:"parent_id"`
 	Question    string    `json:"question"`
 	AnswerMD    string    `json:"answer_md"`
+	Summary     string    `json:"summary"`
 	OptionsJSON string    `json:"options_json"`
 	SourcesJSON string    `json:"sources_json"`
 	Status      string    `json:"status"`
@@ -48,13 +49,13 @@ type ResearchNode struct {
 }
 
 const researchNodeCols = `id, research_id, agent_id, COALESCE(parent_id,''), question,
-	answer_md, COALESCE(options_json,''), COALESCE(sources_json,''), status, COALESCE(error,''),
+	answer_md, COALESCE(summary,''), COALESCE(options_json,''), COALESCE(sources_json,''), status, COALESCE(error,''),
 	created_at, updated_at`
 
 func scanResearchNode(scanner interface{ Scan(...any) error }) (*ResearchNode, error) {
 	var n ResearchNode
 	if err := scanner.Scan(&n.ID, &n.ResearchID, &n.AgentID, &n.ParentID, &n.Question,
-		&n.AnswerMD, &n.OptionsJSON, &n.SourcesJSON, &n.Status, &n.Error,
+		&n.AnswerMD, &n.Summary, &n.OptionsJSON, &n.SourcesJSON, &n.Status, &n.Error,
 		&n.CreatedAt, &n.UpdatedAt); err != nil {
 		return nil, err
 	}
@@ -177,17 +178,18 @@ func (d *DBStore) ListResearchNodes(ctx context.Context, agentID, researchID str
 	return out, rows.Err()
 }
 
-// FinishResearchNode writes the turn's outcome: answer markdown, follow-up
-// options JSON, annotated sources JSON, and terminal status (done/failed).
-// Also bumps the parent research's updated_at so the list page reorders.
+// FinishResearchNode writes the turn's outcome: answer markdown, its
+// model-generated summary, follow-up options JSON, annotated sources JSON,
+// and terminal status (done/failed). Also bumps the parent research's
+// updated_at so the list page reorders.
 func (d *DBStore) FinishResearchNode(ctx context.Context, agentID, researchID, nodeID,
-	status, answerMD, optionsJSON, sourcesJSON, errText string) error {
+	status, answerMD, summary, optionsJSON, sourcesJSON, errText string) error {
 	_, err := d.db.ExecContext(ctx,
 		`UPDATE research_nodes SET status = `+d.ph(1)+`, answer_md = `+d.ph(2)+`,
-			options_json = `+d.ph(3)+`, sources_json = `+d.ph(4)+`, error = `+d.ph(5)+`,
+			summary = `+d.ph(3)+`, options_json = `+d.ph(4)+`, sources_json = `+d.ph(5)+`, error = `+d.ph(6)+`,
 			updated_at = CURRENT_TIMESTAMP
-			WHERE agent_id = `+d.ph(6)+` AND research_id = `+d.ph(7)+` AND id = `+d.ph(8),
-		status, answerMD, optionsJSON, sourcesJSON, errText, agentID, researchID, nodeID)
+			WHERE agent_id = `+d.ph(7)+` AND research_id = `+d.ph(8)+` AND id = `+d.ph(9),
+		status, answerMD, summary, optionsJSON, sourcesJSON, errText, agentID, researchID, nodeID)
 	if err != nil {
 		return err
 	}
@@ -197,11 +199,23 @@ func (d *DBStore) FinishResearchNode(ctx context.Context, agentID, researchID, n
 	return err
 }
 
+// SetResearchNodeSummary writes the model-generated summary while the turn
+// is still running. The canvas polls the tree and shows the summary on the
+// running card before the full answer lands (FinishResearchNode writes it
+// again with the final answer).
+func (d *DBStore) SetResearchNodeSummary(ctx context.Context, agentID, researchID, nodeID, summary string) error {
+	_, err := d.db.ExecContext(ctx,
+		`UPDATE research_nodes SET summary = `+d.ph(1)+`
+			WHERE agent_id = `+d.ph(2)+` AND research_id = `+d.ph(3)+` AND id = `+d.ph(4),
+		summary, agentID, researchID, nodeID)
+	return err
+}
+
 // ResetResearchNode flips a failed node back to running and clears its
 // outcome fields — the retry path then re-runs the turn in place.
 func (d *DBStore) ResetResearchNode(ctx context.Context, agentID, researchID, nodeID string) error {
 	_, err := d.db.ExecContext(ctx,
-		`UPDATE research_nodes SET status = 'running', answer_md = '', options_json = '',
+		`UPDATE research_nodes SET status = 'running', answer_md = '', summary = '', options_json = '',
 			sources_json = '', error = '', updated_at = CURRENT_TIMESTAMP
 			WHERE agent_id = `+d.ph(1)+` AND research_id = `+d.ph(2)+` AND id = `+d.ph(3),
 		agentID, researchID, nodeID)

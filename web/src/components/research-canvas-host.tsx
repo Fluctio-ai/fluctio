@@ -23,7 +23,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
-import { ArrowLeft, ChevronLeftIcon, ChevronRightIcon, Loader2, NotebookPen } from "lucide-react";
+import { ArrowLeft, ChevronLeftIcon, ChevronRightIcon, ListTreeIcon, Loader2, NetworkIcon, NotebookPen } from "lucide-react";
 import {
   composeResearch,
   createResearchNode,
@@ -36,6 +36,7 @@ import {
 import { useT } from "@/lib/i18n";
 import { ChatMarkdown } from "@/components/chat-markdown";
 import { ResearchCanvas, ResearchNodeDrawer } from "@/components/research-canvas";
+import { ResearchOutline } from "@/components/research-outline";
 
 export function ResearchCanvasHost({
   agentId,
@@ -67,6 +68,32 @@ export function ResearchCanvasHost({
   const [composeInstruction, setComposeInstruction] = useState("");
   const [composeState, setComposeState] = useState<"idle" | "running" | "done" | "error">("idle");
   const [composeSummary, setComposeSummary] = useState("");
+  // The node a follow-up was just spawned under. A fresh object per spawn is
+  // the change signal; the outline enters that card's level so the new node
+  // is visible immediately (only when it is a card in the current level).
+  const [spawnParent, setSpawnParent] = useState<{ id: string } | null>(null);
+  // View mode: the outline is the usable shape on narrow screens (a
+  // horizontal card canvas puts whole generations off-screen); desktop
+  // (≥xl, where the canvas host still clears the sidebar + list pane) keeps
+  // the canvas. The media listener resets the mode when the viewport crosses
+  // the breakpoint, so a toggle choice never strands the user in a mode
+  // whose toggle just disappeared. The query uses Tailwind v4's xl unit
+  // (80rem) so it agrees with the `xl:` classes. null = not measured yet
+  // (the loading skeleton covers this first paint).
+  const [view, setView] = useState<"outline" | "canvas" | null>(null);
+  const setViewMode = useCallback((next: "outline" | "canvas") => {
+    setView(next);
+    // The outline shows details inline; a drawer opened in the canvas must
+    // not survive the switch back.
+    if (next === "outline") setSelected(null);
+  }, []);
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 80rem)");
+    const apply = () => setViewMode(mq.matches ? "canvas" : "outline");
+    apply();
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, [setViewMode]);
 
   const load = useCallback(async () => {
     if (!agentId || !rid) {
@@ -115,25 +142,23 @@ export function ResearchCanvasHost({
     return () => clearInterval(iv);
   }, [anyRunning, load]);
 
-  const onSpawn = async (question: string) => {
-    if (!agentId || !rid || !selected || spawning) return;
+  // Spawn a follow-up under a specific node. Used by the canvas pills, the
+  // drawer, and the outline's inline detail.
+  const spawnFrom = async (parentId: string, question: string) => {
+    if (!agentId || !rid || spawning) return;
     setSpawning(true);
     try {
-      await createResearchNode(agentId, rid, selected.id, question);
+      await createResearchNode(agentId, rid, parentId, question);
+      setSpawnParent({ id: parentId });
       await load();
     } finally {
       setSpawning(false);
     }
   };
 
-  // Pill click on the canvas: same spawn flow, but the parent comes from
-  // the pill (an option of that card not yet expanded into a real node).
-  const onSpawnPill = (parentId: string, question: string) => {
-    if (!agentId || !rid || spawning) return;
-    setSpawning(true);
-    createResearchNode(agentId, rid, parentId, question)
-      .then(() => load())
-      .finally(() => setSpawning(false));
+  // Drawer spawn: the parent is the drawer's selected node.
+  const onSpawn = (question: string) => {
+    if (selected) spawnFrom(selected.id, question);
   };
 
   // Stop an in-flight turn: the backend cancels the context and the poll
@@ -197,13 +222,13 @@ export function ResearchCanvasHost({
     // route page's flex row flex-1 alone already stretches.
     <div className="relative h-full flex-1 min-w-0 flex flex-col">
       <div className="flex items-center gap-2 border-b px-2 py-2 shrink-0">
-        {/* Left-pane collapse toggle (md+ only — below md the pane is
+        {/* Left-pane collapse toggle (xl+ only — below xl the pane is
             hidden anyway): first in the row, chevron flips with state. */}
         {onToggleLeft && (
           <Button
             variant="ghost"
             size="icon"
-            className="h-7 w-7 shrink-0 hidden md:inline-flex"
+            className="h-7 w-7 shrink-0 hidden xl:inline-flex"
             onClick={onToggleLeft}
           >
             {leftCollapsed ? (
@@ -213,25 +238,43 @@ export function ResearchCanvasHost({
             )}
           </Button>
         )}
-        {/* Below md the list pane is hidden — this backs out of the canvas
+        {/* Below xl the list pane is hidden — this backs out of the detail
             (route page: navigate to the list; list page: clear selection,
             which brings the full-width list back). */}
         <Button
           variant="ghost"
           size="icon"
-          className="h-7 w-7 shrink-0 md:hidden"
+          className="h-7 w-7 shrink-0 xl:hidden pointer-coarse:h-9 pointer-coarse:w-9"
+          aria-label={t("research.backToList")}
           onClick={() => onDeleted(rid)}
         >
           <ArrowLeft className="h-4 w-4" />
         </Button>
-        <span className="text-xs text-muted-foreground shrink-0">{t("research.rootQuestion")}</span>
-        <span className="text-sm font-medium line-clamp-1 min-w-0">{research?.title ?? ""}</span>
+        <span className="hidden shrink-0 text-xs text-muted-foreground sm:inline">
+          {t("research.rootQuestion")}
+        </span>
+        <span className="min-w-0 flex-1 truncate text-sm font-medium">{research?.title ?? ""}</span>
+        {/* Outline ⇄ canvas: only below xl, where the outline is the
+            default (above xl the canvas has enough room and the control
+            disappears). */}
+        {view && (
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7 shrink-0 xl:hidden pointer-coarse:h-9 pointer-coarse:w-9"
+            aria-label={view === "outline" ? t("research.viewCanvas") : t("research.viewOutline")}
+            onClick={() => setViewMode(view === "outline" ? "canvas" : "outline")}
+          >
+            {view === "outline" ? <NetworkIcon className="h-4 w-4" /> : <ListTreeIcon className="h-4 w-4" />}
+          </Button>
+        )}
         {/* Compose: organize checked nodes into the KB (visible only when
             at least one done node is checked). */}
         <Button
           variant="outline"
           size="sm"
-          className="ml-auto h-7 shrink-0 px-2 text-xs gap-1.5"
+          className="ml-auto h-7 shrink-0 px-2 text-xs gap-1.5 pointer-coarse:h-9"
+          aria-label={t("research.compose")}
           disabled={checkedIds.size === 0}
           onClick={() => {
             setComposeState("idle");
@@ -240,15 +283,15 @@ export function ResearchCanvasHost({
           }}
         >
           <NotebookPen className="h-3.5 w-3.5" />
-          {t("research.compose")}
+          <span className="hidden sm:inline">{t("research.compose")}</span>
         </Button>
       </div>
       {/* Below the unified top bar the canvas and the detail panel sit
-          side by side (knowledge-graph style): the drawer is an in-flow
-          column on ≥sm, an overlay on smaller screens. */}
+          side by side: the drawer is an in-flow column on ≥xl, a full-width
+          overlay on smaller screens. */}
       <div className="flex flex-1 min-h-0 overflow-hidden">
         <div className="relative flex-1 min-h-0 min-w-0">
-          {loading ? (
+          {loading || view === null ? (
             <div className="h-full flex items-center justify-center">
               <Skeleton className="h-24 w-56 rounded-md" />
             </div>
@@ -259,13 +302,25 @@ export function ResearchCanvasHost({
             <div className="h-full flex items-center justify-center text-sm text-muted-foreground">
               {t("research.notFound")}
             </div>
+          ) : view === "outline" ? (
+            <ResearchOutline
+              key={rid}
+              nodes={nodes}
+              onStop={onStopNode}
+              onRetry={onRetryNode}
+              checkedIds={checkedIds}
+              onToggleCheck={toggleCheck}
+              spawning={spawning}
+              onSpawnNode={spawnFrom}
+              spawnParent={spawnParent}
+            />
           ) : (
             <ResearchCanvas
               nodes={nodes}
               selectedId={selected?.id ?? null}
               onSelect={setSelected}
               onDeselect={() => setSelected(null)}
-              onSpawnPill={onSpawnPill}
+              onSpawnPill={spawnFrom}
               onStop={onStopNode}
               onRetry={onRetryNode}
               spawning={spawning}
