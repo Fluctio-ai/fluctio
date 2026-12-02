@@ -4,7 +4,7 @@
 // composer plus this agent's researches as KbRow rows (title / root
 // question / updated time / delete), with the two-tap delete confirm.
 // Shared by the standalone list page and the canvas page's left pane
-// (workflows master-detail dialect): activeId highlights the open research;
+// (master-detail dialect): activeId highlights the open research;
 // onDeleted fires when the deleted card is that active research so the host
 // can navigate away from the now-missing canvas.
 

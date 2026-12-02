@@ -53,7 +53,7 @@ import { useT } from "@/lib/i18n";
 // the sidebar showing the platform nav for /agents/<id>/project/...
 function extractAgentId(pathname: string): string | null {
   const match = pathname.match(
-    /^\/agents\/([^/]+)\/(chat|workflows|customize|skills|models|sessions|channels|chats|scheduler|project|wiki|knowledge|memory|regex-hooks|research)/,
+    /^\/agents\/([^/]+)\/(chat|customize|skills|models|sessions|channels|chats|scheduler|project|wiki|knowledge|memory|regex-hooks|research)/,
   );
   return match ? match[1] : null;
 }
@@ -86,8 +86,7 @@ const AGENT_NAV = (
       icon: PlusIcon,
       active: onNewChatRoute && !hasSession,
     },
-    // Workflows moved into the knowledge/tools tile grid below (last
-    // cell) — keep this group for New chat only.
+    // Keep this group for New chat only.
   ];
 };
 

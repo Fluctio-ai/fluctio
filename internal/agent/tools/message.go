@@ -49,7 +49,7 @@ func registerMessage(r *Registry) {
 			},
 			"account": map[string]interface{}{
 				"type":        "string",
-				"description": "Source account ID for the channel. Auto-filled when you pick a session in the workflow editor. Required when a channel has multiple accounts; leave empty for single-account channels.",
+				"description": "Source account ID for the channel. Required when a channel has multiple accounts; leave empty for single-account channels.",
 			},
 			"text": map[string]interface{}{
 				"type":        "string",

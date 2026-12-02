@@ -1,7 +1,7 @@
 "use client";
 
-// MarkdownCodeMirror — the notes body editor: the same IDE-grade CodeMirror
-// surface the workflow YAML tab uses, tuned for prose instead of config:
+// MarkdownCodeMirror — the notes body editor: an IDE-grade CodeMirror
+// surface tuned for prose:
 // markdown syntax highlighting, line wrapping on, line numbers off. All
 // CodeMirror imports live here so the wrapper (notes-view) can lazy-load
 // the whole chunk via next/dynamic — the notes list never pays for it

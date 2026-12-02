@@ -266,8 +266,7 @@ func archiveMemoryTidy(ctx context.Context, st store.Store, agentID string, entr
 }
 
 // memoryTidyHours reads FLUCTIO_MEMORY_TIDY_HOURS (default 24; 0
-// disables). Delegates to readRetentionHours, shared with the workflow
-// retention sweep.
+// disables). Delegates to readRetentionHours.
 func memoryTidyHours() int {
 	return readRetentionHours("FLUCTIO_MEMORY_TIDY_HOURS", 24)
 }

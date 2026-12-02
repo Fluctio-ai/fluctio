@@ -69,8 +69,7 @@ const PAGE_TYPE_SECTIONS = (t: ReturnType<typeof useT>) => [
 // so the values live as --graph-* tokens in globals.css (light + dark) and
 // are resolved here via getComputedStyle; the setTheme effect re-resolves
 // on resolvedTheme change, which hot-swaps the palette. Node fills mirror
-// the chart ring (cyan/blue/violet/rose/green, no amber) — the same family
-// the workflow node kinds use, so the two graphs read as one system.
+// the chart ring (cyan/blue/violet/rose/green, no amber).
 // Selection rides the surge-cyan brand axis.
 const cssVar = (name: string): string =>
   getComputedStyle(document.documentElement).getPropertyValue(name).trim();

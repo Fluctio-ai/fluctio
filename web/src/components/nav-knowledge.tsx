@@ -20,17 +20,15 @@ import {
   LinkIcon,
   StickyNoteIcon,
   TelescopeIcon,
-  WorkflowIcon,
 } from "lucide-react";
 import { useT } from "@/lib/i18n";
 import { navTileButton, navTileGrid, navTileIcon, navTileLabel } from "@/components/nav-tile";
 
 // NavKnowledge is the "Tools" section of the agent sidebar: a
 // collapsible group sitting between "New chat" and "Projects" that links
-// to the KB views (/knowledge/*), the wiki browser (/wiki/) and the
-// workflow editor (/workflows/). The KB *settings* (auto-query, wiki
-// auto-gen) stay in the Settings dialog — this group is only the
-// content-browsing + workflow entry points.
+// to the KB views (/knowledge/*) and the wiki browser (/wiki/). The KB
+// *settings* (auto-query, wiki auto-gen) stay in the Settings dialog —
+// this group is only the content-browsing entry points.
 //
 // Single-user build: no owner/viewer gate — if an agent is active the
 // group shows. Mirrors NavSessions' collapsible-section pattern (click
@@ -103,7 +101,6 @@ export function NavKnowledge({ agentId }: { agentId: string | null }) {
     if (!agentId) return;
     router.prefetch(`/agents/${agentId}/knowledge/`);
     router.prefetch(`/agents/${agentId}/wiki/`);
-    router.prefetch(`/agents/${agentId}/workflows/`);
     router.prefetch(`/agents/${agentId}/research/`);
   }, [agentId, router]);
 
@@ -124,7 +121,6 @@ export function NavKnowledge({ agentId }: { agentId: string | null }) {
     { title: t("knowledge.bookmarks"), url: `/agents/${agentId}/knowledge/bookmarks/`, icon: LinkIcon },
     { title: t("knowledge.cards"), url: `/agents/${agentId}/knowledge/cards/`, icon: LayersIcon },
     { title: t("nav.knowledge.wiki"), url: `/agents/${agentId}/wiki/`, icon: BookMarkedIcon },
-    { title: t("nav.workflow"), url: `/agents/${agentId}/workflows/`, icon: WorkflowIcon },
     { title: t("nav.research"), url: `/agents/${agentId}/research/`, icon: TelescopeIcon },
   ];
 

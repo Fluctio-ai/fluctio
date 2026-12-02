@@ -6,7 +6,7 @@
 // the preview aligns to the last stamped block at or above that line.
 // Anchors are the data-line attrs stamped after render (stampRunAnchors).
 // Preview→editor sync is deliberately absent: it needs re-entrancy locks
-// and isn't the workflow ("write here, read there").
+// and is not the intended direction ("write here, read there").
 //
 // It also exposes insertAtCursor(text): the hook already owns the
 // EditorView, so callers that need to write into the editor (notes'

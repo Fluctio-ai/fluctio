@@ -40,7 +40,6 @@ import (
 	"github.com/fluctio-ai/fluctio/internal/toolproviders"
 	"github.com/fluctio-ai/fluctio/internal/usage"
 	"github.com/fluctio-ai/fluctio/internal/workspace"
-	"github.com/fluctio-ai/fluctio/internal/workflow"
 )
 
 // Agent is the ReAct agent loop.
@@ -190,14 +189,6 @@ type Agent struct {
 	// ordinary agents, which then never see those tools and keep their
 	// per-chat file isolation. See SetProjectRuntime.
 	projectRuntime *coderuntime.Manager
-
-	// workflowSvc holds this agent's own workflows (the gateway loads them
-	// from this agent's home/workflows directory at boot) and backs the
-	// per-workflow tools registered by SetWorkflowService. Set at boot even
-	// with zero definitions — the authoring tools (workflow_list/get/save)
-	// must register on a fresh agent or its first workflow could never be
-	// created from chat. See SetWorkflowService.
-	workflowSvc *workflow.Service
 
 	// contextWindow is the agent's active model's context-window size
 	// (tokens), injected by the manager from Phase 1's ResolvedAgent.

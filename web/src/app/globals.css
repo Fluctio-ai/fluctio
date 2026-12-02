@@ -257,35 +257,6 @@ select option {
   --chart-4: oklch(0.62 0.2 350);          /* rose */
   --chart-5: oklch(0.55 0.12 180);         /* teal */
 
-  /* Canvas-painted palettes — vis-network (workflow) and the WebGL wiki
-     graph can't follow CSS vars at paint time, so their pages resolve these
-     tokens via getComputedStyle (the wiki graph re-resolves on theme change).
-     Workflow chips are theme-invariant by design: each bg holds its 13px
-     label at ≥4.5:1 on BOTH the light and dark canvas. */
-  --wf-node-llm: #0e7490;                /* cyan-700 — surge-cyan brand axis */
-  --wf-node-llm-fg: #ffffff;
-  --wf-node-tool: #115e59;               /* teal-800 — clear of kb-search teal */
-  --wf-node-tool-fg: #ffffff;
-  --wf-node-code: #aa4d00;               /* amber-900 */
-  --wf-node-code-fg: #ffffff;
-  --wf-node-form: #1d4ed8;               /* blue-700 — chart-ring blue */
-  --wf-node-form-fg: #ffffff;
-  --wf-node-reply: #06b6d4;              /* cyan — light chip, dark label */
-  --wf-node-reply-fg: #171717;
-  --wf-node-question-rewrite: #7e22ce;   /* violet-700 */
-  --wf-node-question-rewrite-fg: #ffffff;
-  --wf-node-http: #f97316;               /* orange — light chip, dark label */
-  --wf-node-http-fg: #171717;
-  --wf-node-kb-search: #14b8a6;          /* teal — light chip, dark label */
-  --wf-node-kb-search-fg: #171717;
-  --wf-node-set: #4d4d4d;                /* Geist gray-900 */
-  --wf-node-set-fg: #ffffff;
-  --wf-node-condition: #b91c1c;          /* red-700 */
-  --wf-node-condition-fg: #ffffff;
-  --wf-node-fallback: #6b7280;
-  --wf-node-fallback-fg: #ffffff;
-  --wf-node-border: #374151;
-
   /* Wiki knowledge-graph palette (light steps) — node fills mirror the
      chart ring (cyan/blue/violet/rose/green, no amber); selection rides the
      surge-cyan primary axis. */
@@ -370,7 +341,7 @@ select option {
 
   /* Wiki knowledge-graph palette (dark steps) — same families as light,
      lifted to dark-canvas lightness; bg keeps the deep-water cast instead
-     of pure black. Workflow chips stay theme-invariant (see :root). */
+     of pure black. */
   --graph-bg: #0a0e11;
   --graph-node: #6b7280;
   --graph-label: #e5e7eb;

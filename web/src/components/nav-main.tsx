@@ -144,9 +144,8 @@ export function NavMain({
 
 // TilesWrap renders children as-is, or inside the tile grid when tiles is
 // set (fragment <div> pairs can't express the conditional wrap inline
-// without ternary-duplicating the map). Single entry (新对话, after
-// workflows moved into the tools grid), so cols-1 keeps the tile
-// full-width instead of half a row.
+// without ternary-duplicating the map). Single entry (新对话), so
+// cols-1 keeps the tile full-width instead of half a row.
 function TilesWrap({ tiles, children }: { tiles: boolean; children: React.ReactNode }) {
   if (!tiles) return <>{children}</>;
   return <div className={`${navTileGrid} grid-cols-1`}>{children}</div>;

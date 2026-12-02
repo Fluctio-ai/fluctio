@@ -35,7 +35,6 @@ import (
 	"github.com/fluctio-ai/fluctio/internal/taskqueue"
 	"github.com/fluctio-ai/fluctio/internal/usage"
 	"github.com/fluctio-ai/fluctio/internal/users"
-	"github.com/fluctio-ai/fluctio/internal/workflow"
 	"github.com/fluctio-ai/fluctio/internal/workspace"
 )
 
@@ -84,25 +83,6 @@ type AgentHandle interface {
 	// estimates for the context-page UI. Mirrors agent.CompactionPreview
 	// so handlers stay on the AgentHandle abstraction.
 	CompactionPreview() agent.CompactionPreview
-	// RunWorkflow manually triggers one of this agent's own workflows
-	// (spec decision 14, manual-trigger path). owner is the calling user;
-	// session is "" for a bare manual run. Returns the ExecutionResult, or
-	// an error when the agent has no workflows / the id is unknown.
-	RunWorkflow(ctx context.Context, id string, input map[string]any, owner, session string) (*workflow.ExecutionResult, error)
-	// RunWorkflowStream is RunWorkflow with a progress-event sink for M4
-	// node-level streaming (NodeStart / NodeComplete / Done events). A nil
-	// sink behaves exactly like RunWorkflow.
-	RunWorkflowStream(ctx context.Context, id string, input map[string]any, owner, session string, sink func(workflow.RunEvent)) (*workflow.ExecutionResult, error)
-	// ResumeWorkflowStream resumes a waiting run (M6 form interaction) with
-	// the user's form answers; formNode is the run's pending_form_node and
-	// session the run's original session. A nil sink behaves like a plain
-	// resume.
-	ResumeWorkflowStream(ctx context.Context, id, runID, formNode string, formValues map[string]any, owner, session string, sink func(workflow.RunEvent)) (*workflow.ExecutionResult, error)
-	// WorkflowsDir returns the directory holding this agent's workflow YAMLs.
-	WorkflowsDir() string
-	// ReloadWorkflows re-reads this agent's workflow dir and rebuilds its
-	// Service, so edits take effect without a daemon restart.
-	ReloadWorkflows()
 	// RunResearchNodeTurn executes one research-canvas node turn: a
 	// retrieval-grounded loop (web_search/web_fetch only) under the
 	// research grounding contract. See specs/research-canvas/SPEC.md.
@@ -381,22 +361,6 @@ func (s *Server) Run(ctx context.Context) error {
 
 	// Chat
 	mux.HandleFunc("POST /api/chat", auth(s.handleChat))
-	mux.HandleFunc("GET /api/agents/{agentID}/workflows", auth(s.handleWorkflowList))
-	mux.HandleFunc("GET /api/agents/{agentID}/workflows/{wfID}", auth(s.handleWorkflowGet))
-	mux.HandleFunc("PUT /api/agents/{agentID}/workflows/{wfID}", auth(s.handleWorkflowPut))
-	mux.HandleFunc("DELETE /api/agents/{agentID}/workflows/{wfID}", auth(s.handleWorkflowDelete))
-	mux.HandleFunc("POST /api/agents/{agentID}/workflows/{wfID}/run", auth(s.handleWorkflowRun))
-	mux.HandleFunc("POST /api/agents/{agentID}/workflows/{wfID}/run/stream", auth(s.handleWorkflowRunStream))
-	mux.HandleFunc("POST /api/agents/{agentID}/workflows/{wfID}/runs/{runID}/resume", auth(s.handleWorkflowRunResume))
-	mux.HandleFunc("POST /api/agents/{agentID}/workflows/{wfID}/runs/{runID}/resume/stream", auth(s.handleWorkflowRunResumeStream))
-	mux.HandleFunc("GET /api/agents/{agentID}/workflows/{wfID}/runs", auth(s.handleWorkflowRunsList))
-	mux.HandleFunc("GET /api/agents/{agentID}/workflows/{wfID}/runs/{runID}", auth(s.handleWorkflowRunGet))
-	mux.HandleFunc("DELETE /api/agents/{agentID}/workflows/{wfID}/runs/{runID}", auth(s.handleWorkflowRunDelete))
-	mux.HandleFunc("DELETE /api/agents/{agentID}/workflows/{wfID}/runs", auth(s.handleWorkflowRunsBatchDelete))
-	mux.HandleFunc("GET /api/agents/{agentID}/workflows/{wfID}/schedules", auth(s.handleWorkflowScheduleList))
-	mux.HandleFunc("POST /api/agents/{agentID}/workflows/{wfID}/schedules", auth(s.handleWorkflowScheduleCreate))
-	mux.HandleFunc("PATCH /api/agents/{agentID}/workflows/{wfID}/schedules/{schedID}", auth(s.handleWorkflowScheduleToggle))
-	mux.HandleFunc("DELETE /api/agents/{agentID}/workflows/{wfID}/schedules/{schedID}", auth(s.handleWorkflowScheduleDelete))
 	// Research canvas (specs/research-canvas/SPEC.md)
 	mux.HandleFunc("GET /api/agents/{agentID}/research", auth(s.handleResearchList))
 	mux.HandleFunc("POST /api/agents/{agentID}/research", auth(s.handleResearchCreate))
