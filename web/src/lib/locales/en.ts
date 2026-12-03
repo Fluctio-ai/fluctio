@@ -945,6 +945,7 @@ const en: Record<string, string> = {
   "cards.reviewN": "{n} due",
   "cards.reviewProgress": "{cur} / {total}",
   "cards.reviewExit": "Exit",
+  "cards.deleteConfirm": "Click again to delete",
   "cards.reviewDoneTitle": "Review done for today 🎉",
   "cards.practice": "Practice again",
   "cards.practiceDoneTitle": "Practice done 🎉",

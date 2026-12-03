@@ -945,6 +945,7 @@ const zhCN: Record<string, string> = {
   "cards.reviewN": "{n} 张待复习",
   "cards.reviewProgress": "{cur} / {total}",
   "cards.reviewExit": "退出",
+  "cards.deleteConfirm": "再点一次删除",
   "cards.reviewDoneTitle": "今日复习完成 🎉",
   "cards.practice": "再练一轮",
   "cards.practiceDoneTitle": "练习完成 🎉",

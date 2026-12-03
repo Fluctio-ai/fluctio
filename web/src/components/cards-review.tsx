@@ -4,8 +4,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
-import { CalendarIcon, ExternalLinkIcon, FileTextIcon, XIcon } from "lucide-react";
-import { type KBCard, getAgentConfig, listCards, reviewCard } from "@/lib/api";
+import { CalendarIcon, ExternalLinkIcon, FileTextIcon, TrashIcon, XIcon } from "lucide-react";
+import { type KBCard, deleteCard, getAgentConfig, listCards, reviewCard } from "@/lib/api";
 import { useWikiTitle } from "@/hooks/use-wiki-title";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -63,6 +63,18 @@ export function CardDeck({
   // anim: "" idle | "out-left"/"out-right"/"out-down" the graded card flying off.
   const [anim, setAnim] = useState<"" | "out-left" | "out-right" | "out-down">("");
   const [saving, setSaving] = useState(false);
+  // Delete-in-review: permanent deletes don't belong in a swipe gesture,
+  // so the trash button double-taps instead — first tap arms it (red),
+  // second taps deletes. The armed state auto-resets so a stale arm can't
+  // fire on the next card. Deleted cards leave the queue without a grade
+  // and don't count toward the session tally.
+  const [deleting, setDeleting] = useState(false);
+  const [confirmDel, setConfirmDel] = useState(false);
+  useEffect(() => {
+    if (!confirmDel) return;
+    const t = window.setTimeout(() => setConfirmDel(false), 2500);
+    return () => window.clearTimeout(t);
+  }, [confirmDel]);
   // Drag state: dragX/dragY are the live offsets (state-driven so the
   // verdict badges track), moved remembers whether the pointer ever left
   // click radius. dragStartRef holds the pointerdown origin.
@@ -132,6 +144,7 @@ export function CardDeck({
         forgot: r.forgot + (g === "forgot" ? 1 : 0),
       }));
       setFlipped(false);
+      setConfirmDel(false);
       setDragX(0);
       setDragY(0);
       if (via === "swipe") {
@@ -142,6 +155,29 @@ export function CardDeck({
     },
     [saving, anim, queue, idx, agentId, practice],
   );
+
+  // handleDelete double-taps: first tap arms, second deletes the front
+  // card and splices it out — idx stays put, now pointing at the next
+  // card (or past the end, finishing the session). A failed delete keeps
+  // the card in place (it stays due) instead of silently vanishing.
+  const handleDelete = useCallback(async () => {
+    if (!confirmDel) { setConfirmDel(true); return; }
+    if (deleting || saving || anim !== "" || queue === null || idx >= queue.length) return;
+    setConfirmDel(false);
+    const card = queue[idx];
+    setDeleting(true);
+    let ok = false;
+    try {
+      const res = await deleteCard(agentId, card.id);
+      ok = !res.error;
+    } catch { /* network error — keep the card */ }
+    setDeleting(false);
+    if (!ok) return;
+    setFlipped(false);
+    setDragX(0);
+    setDragY(0);
+    setQueue((q) => (q ? q.filter((c) => c.id !== card.id) : q));
+  }, [confirmDel, deleting, saving, anim, queue, idx, agentId]);
 
   // Keyboard: space/enter flip, ← 忘了 / ↓ 模糊 / → 记得 (matching the
   // swipe directions), 1/2/3 the buttons, Esc exits early (overlay only)
@@ -399,6 +435,28 @@ export function CardDeck({
             >
               <span className="text-sm">{t("cards.grade.remembered")}</span>
               <span className="text-2xs opacity-60">→</span>
+            </Button>
+            {/* Delete sits beside the grade row (not on the card) so it
+                can't clash with the flip/swipe pointer handlers. First tap
+                arms it red; a second tap deletes the front card. Layout
+                mirrors the grade buttons (label + hint line), only the
+                coloring stays quiet so it doesn't compete with the
+                primary actions. */}
+            <Button
+              variant="outline"
+              aria-label={t("common.delete")}
+              title={confirmDel ? t("cards.deleteConfirm") : t("common.delete")}
+              className={cn(
+                "h-11 w-14 shrink-0 flex-col gap-0 py-1",
+                confirmDel
+                  ? "border-destructive/60 bg-destructive/15 text-destructive"
+                  : "text-muted-foreground hover:bg-destructive/10 hover:text-destructive",
+              )}
+              disabled={deleting}
+              onClick={handleDelete}
+            >
+              <span className="text-sm">{t("common.delete")}</span>
+              <TrashIcon className="size-3 opacity-60" />
             </Button>
           </div>
         </div>
