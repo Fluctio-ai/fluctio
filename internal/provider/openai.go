@@ -60,7 +60,9 @@ type chatRequest struct {
 	Temperature         *float64          `json:"temperature,omitempty"`
 	Stream              bool              `json:"stream"`
 	StreamOptions       *streamOptions    `json:"stream_options,omitempty"`
-	Thinking            *thinkingControl  `json:"thinking,omitempty"`        // LongCat-2.0: {"type":"disabled"} turns reasoning off
+	Thinking            *thinkingControl  `json:"thinking,omitempty"`        // LongCat-2.0/z.ai: {"type":"disabled"} turns reasoning off
+	EnableThinking      *bool             `json:"enable_thinking,omitempty"` // DashScope Qwen3: false turns reasoning off
+	ReasoningEffort     string            `json:"reasoning_effort,omitempty"` // OpenAI gpt-5*/o-series: "minimal" is the lowest reasoning floor
 	ResponseFormat      *responseFormat   `json:"response_format,omitempty"` // {type:json_object} forces valid JSON
 }
 
@@ -293,15 +295,25 @@ type openAIRequestMode struct {
 	maxCompletionTokens bool
 	omitTemperature     bool
 	omitResponseFormat  bool // flipped when a 4xx says the model rejects response_format
+	// reasoningFamily selects the wire shape of the thinking-off toggle
+	// (WithNoThinking): "" = generic `thinking:{type:"disabled"}` (the
+	// z.ai/LongCat shape, ignored by endpoints that don't know it);
+	// "openai" = `reasoning_effort:"minimal"` (gpt-5*/o-series can't
+	// switch reasoning off — minimal is the floor — and take the official
+	// knob instead of the foreign `thinking` field); "qwen" =
+	// `enable_thinking:false` (DashScope Qwen3's own toggle).
+	reasoningFamily string
 }
 
 func initialOpenAIRequestMode(model string) openAIRequestMode {
 	model = strings.ToLower(StripProviderPrefix(model))
 	switch {
 	case strings.HasPrefix(model, "gpt-5"):
-		return openAIRequestMode{maxCompletionTokens: true, omitTemperature: true}
+		return openAIRequestMode{maxCompletionTokens: true, omitTemperature: true, reasoningFamily: "openai"}
 	case strings.HasPrefix(model, "o1"), strings.HasPrefix(model, "o3"), strings.HasPrefix(model, "o4"):
-		return openAIRequestMode{maxCompletionTokens: true, omitTemperature: true}
+		return openAIRequestMode{maxCompletionTokens: true, omitTemperature: true, reasoningFamily: "openai"}
+	case strings.Contains(model, "qwen"):
+		return openAIRequestMode{reasoningFamily: "qwen"}
 	default:
 		return openAIRequestMode{}
 	}
@@ -332,7 +344,15 @@ func (p *OpenAIProvider) buildRequest(ctx context.Context, messages []Message, t
 		req.Tools = tools
 	}
 	if NoThinkingRequested(ctx) {
-		req.Thinking = &thinkingControl{Type: "disabled"}
+		switch mode.reasoningFamily {
+		case "openai":
+			req.ReasoningEffort = "minimal"
+		case "qwen":
+			off := false
+			req.EnableThinking = &off
+		default:
+			req.Thinking = &thinkingControl{Type: "disabled"}
+		}
 	}
 	if JSONModeRequested(ctx) && !mode.omitResponseFormat {
 		req.ResponseFormat = &responseFormat{Type: "json_object"}

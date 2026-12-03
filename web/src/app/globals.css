@@ -428,6 +428,28 @@ html.theme-transition *::after {
   animation: typing-dot 1.4s var(--ease-flow) infinite;
 }
 
+/* Thinking chip blink — the composer brain toggle breathes on the same
+   1.4s loop as the typing dots while the turn waits for its first
+   token (web twin of the android composer's thinking badge). */
+@keyframes thinking-blink {
+  0%, 100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.thinking-blink {
+  animation: thinking-blink 1.4s var(--ease-flow) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .thinking-blink {
+    animation: none;
+  }
+}
+
 /* ── ChatMarkdown — flatten Streamdown's default "card" chrome so code /
    table / mermaid blocks sit flat on the chat surface instead of nesting
    boxes-in-boxes. Paired with the `.chat-md` prose typography set inline in

@@ -1355,6 +1355,8 @@ const zhCN: Record<string, string> = {
   "chat.attachFiles": "添加附件",
   "chat.chatOnly": "仅聊天",
   "chat.chatOnlyHint": "开启后本会话只保留记忆与知识库的只读检索工具，其余工具不发送，纯对话思考、不受工具干扰；记忆召回降级为关键词触发。随时可切回，切回后下一轮即恢复完整能力。",
+  "chat.thinking": "思考",
+  "chat.thinkingHint": "开启时跟随模型自身行为；关闭后从本条消息起尽量压制模型思考，简单任务响应更快、更省 token。开关随每条消息生效，按需逐条切换。强制思考的模型关闭后仍可能输出思考内容，属正常现象。",
   "chat.files.delete": "删除",
   "chat.files.deleteConfirmFile": "确定删除「{name}」？删除后无法恢复。",
   "chat.files.deleteConfirmDir": "确定删除文件夹「{name}」及其 {count} 个文件？删除后无法恢复。",

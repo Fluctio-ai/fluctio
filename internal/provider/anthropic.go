@@ -119,10 +119,11 @@ type thinkingDisabledCtx struct{}
 // WithThinkingDisabled asks the provider to turn the model's reasoning
 // off. Consumed by the anthropic path (emitted as {"type":"disabled"});
 // other apiTypes ignore it. Unlike WithNoThinking — which this package
-// does not act on, since native anthropic thinking is opt-off by default —
-// this works on always-reasoning backends that ignore the off switch,
-// and is only for retry paths: native Anthropic rejects the block, so it
-// must never ride the primary call.
+// acts on only for non-native backends (native anthropic thinking is
+// opt-off by default, so the toggle is a no-op there) — this lever
+// always emits, works on always-reasoning backends that ignore the off
+// switch, and is meant for retry paths: native Anthropic rejects the
+// block, so it must never ride the primary call.
 func WithThinkingDisabled(ctx context.Context) context.Context {
 	return context.WithValue(ctx, thinkingDisabledCtx{}, true)
 }
@@ -130,6 +131,16 @@ func WithThinkingDisabled(ctx context.Context) context.Context {
 func thinkingDisabledFromContext(ctx context.Context) bool {
 	v, _ := ctx.Value(thinkingDisabledCtx{}).(bool)
 	return v
+}
+
+// isNativeAnthropicBackend reports whether apiBase points at Anthropic's
+// own API — the one backend documented to reject a request-level
+// thinking block (its thinking is opt-off, so there is nothing to
+// suppress). Anthropic-compatible backends take the block: z.ai's GLM
+// endpoint is verified to honor it, and compat layers that don't
+// recognize the field ignore it.
+func isNativeAnthropicBackend(apiBase string) bool {
+	return strings.Contains(apiBase, "api.anthropic.com")
 }
 
 // toAnthropicMessages converts provider Messages to Anthropic wire format.
@@ -508,7 +519,14 @@ func (p *AnthropicProvider) buildRequest(ctx context.Context, messages []Message
 			})
 		}
 	}
-	if thinkingDisabledFromContext(ctx) {
+	// Two levers converge on the same wire block. WithThinkingDisabled is
+	// the explicit retry-path lever (memory tidy) and always emits.
+	// WithNoThinking is the per-turn user toggle (chat thinking-off
+	// switch): honored only on anthropic-COMPATIBLE backends (z.ai GLM-5.3
+	// et al, where reasoning is always-on and the block is verified to
+	// suppress it) — native Anthropic thinks opt-off already and rejects
+	// the disabled block, so there the toggle is a no-op.
+	if thinkingDisabledFromContext(ctx) || (NoThinkingRequested(ctx) && !isNativeAnthropicBackend(p.apiBase)) {
 		req.Thinking = &anthropicThinkingControl{Type: "disabled"}
 	}
 

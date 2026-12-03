@@ -1355,6 +1355,8 @@ const en: Record<string, string> = {
   "chat.attachFiles": "Attach files",
   "chat.chatOnly": "Chat only",
   "chat.chatOnlyHint": "Only the read-only memory and knowledge-base search tools stay connected in this session; all other tools are withheld for pure conversation. Memory recall degrades to keyword-triggered. Toggle back anytime; the next turn restores full capabilities.",
+  "chat.thinking": "Thinking",
+  "chat.thinkingHint": "On = follow the model's own behavior. Off = suppress model reasoning from this message on — faster and cheaper for simple tasks. The choice rides each send, so flip it per message as needed. Always-reasoning models may still think; whatever comes back is accepted.",
   "chat.files.delete": "Delete",
   "chat.files.deleteConfirmFile": "Delete \"{name}\"? This cannot be undone.",
   "chat.files.deleteConfirmDir": "Delete folder \"{name}\" and its {count} files? This cannot be undone.",

@@ -53,3 +53,40 @@ func readBody(t *testing.T, req *http.Request) []byte {
 	}
 	return b
 }
+
+// TestAnthropicNoThinkingContext pins the per-turn user toggle path:
+// WithNoThinking (the chat-level thinking-off switch) reaches the wire
+// as the same {"type":"disabled"} block on anthropic-COMPATIBLE
+// backends (z.ai GLM et al — verified to honor it), but is DROPPED for
+// native Anthropic, where thinking is opt-off already and the block
+// would 400.
+func TestAnthropicNoThinkingContext(t *testing.T) {
+	msgs := []Message{{Role: "user", Content: "hi"}}
+
+	compat := &AnthropicProvider{apiBase: "https://api.z.ai/api/anthropic"}
+	req, err := compat.buildRequest(WithNoThinking(context.Background()), msgs, nil, "m", 8192, 0.2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Thinking *struct {
+			Type string `json:"type"`
+		} `json:"thinking"`
+	}
+	body := readBody(t, req)
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		t.Fatalf("parse body: %v (%s)", err, body)
+	}
+	if parsed.Thinking == nil || parsed.Thinking.Type != "disabled" {
+		t.Errorf("compat backend: thinking block = %+v, want {type: disabled}", parsed.Thinking)
+	}
+
+	native := &AnthropicProvider{apiBase: "https://api.anthropic.com"}
+	req, err = native.buildRequest(WithNoThinking(context.Background()), msgs, nil, "m", 8192, 0.2, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := readBody(t, req); strings.Contains(string(body), "thinking") {
+		t.Errorf("native Anthropic must not receive a thinking field: %s", body)
+	}
+}

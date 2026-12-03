@@ -744,6 +744,10 @@ export function ChatScreen() {
   // one session's finally reset another session's Stop button.
   const [sendingSessions, setSendingSessions] = useState<ReadonlySet<string>>(new Set());
   const sending = sessionId !== null && sendingSessions.has(sessionId);
+  // Awaiting-first-delta: true from send until the turn's first streamed
+  // content/tool event arrives. Drives the composer brain chip's blink —
+  // the web twin of the android composer's thinking badge.
+  const [awaitingFirstDelta, setAwaitingFirstDelta] = useState(false);
   // todo.md state for the current session — agent maintains the file,
   // we re-fetch on every write_file/edit_file event that touches
   // todo.md plus once at mount. Empty `items` hides the panel.
@@ -1567,6 +1571,15 @@ export function ChatScreen() {
   );
   const chatOnly = chatOnlyLocal[sessionId] ?? rowChatOnly;
 
+  // Thinking toggle: ON by default; off asks the backend to suppress
+  // model reasoning for that send (params.thinking=false). Deliberately
+  // NOT persisted — not to the session row, not to localStorage: it's a
+  // per-task knob the user flips for the next message ("simple task,
+  // skip the reasoning"), so component state is the whole truth and a
+  // reload/session-switch returns to the default. Always-reasoning
+  // models may still think; the turn accepts whatever comes back.
+  const [thinkingEnabled, setThinkingEnabled] = useState(true);
+
   const handleToggleChatOnly = useCallback(() => {
     if (!selectedAgent || !sessionId || !canUseComposer) return;
     // Optimistic flip only — the sync effect below is the single writer
@@ -2123,6 +2136,8 @@ export function ChatScreen() {
       next.add(sessionId);
       return next;
     });
+    // Brain chip starts blinking until the turn's first streamed event.
+    setAwaitingFirstDelta(true);
     const ac = new AbortController();
     abortMapRef.current.set(sessionId, ac);
 
@@ -2142,7 +2157,7 @@ export function ChatScreen() {
     // streaming switch — delta flush, content seal, tool-group rounds,
     // notice pills — plus the seq-dedup and session-switch guards.
     const turn: TurnState = { curGroupId: "", curCalls: [], turnFiles: [], seenPaths: new Set() };
-    const onStreamEvent = createTurnEventHandler({
+    const baseOnStreamEvent = createTurnEventHandler({
       agentId: selectedAgent,
       sessionId,
       projectIdHint,
@@ -2168,9 +2183,23 @@ export function ChatScreen() {
         t,
       },
     });
+    // First sign of generation (streamed text or a tool call) ends the
+    // brain chip's blink — the model is visibly working now.
+    const onStreamEvent = (evt: ChatStreamEvent) => {
+      if (evt.type === "content_delta" || evt.type === "tool_call") {
+        setAwaitingFirstDelta(false);
+      }
+      baseOnStreamEvent(evt);
+    };
 
     try {
-      await sendChatStream(selectedAgent, sessionId, fullText, onStreamEvent, ac.signal, imageDataUrls, projectIdHint, chatOnly ? { chatOnly: true } : undefined, rollbackPending);
+      // Per-send flags ride one params blob: chatOnly for pure-
+      // conversation turns, thinking:false when the user flipped the
+      // brain chip off for a simple task.
+      const sendParams: Record<string, unknown> = {};
+      if (chatOnly) sendParams.chatOnly = true;
+      if (!thinkingEnabled) sendParams.thinking = false;
+      await sendChatStream(selectedAgent, sessionId, fullText, onStreamEvent, ac.signal, imageDataUrls, projectIdHint, Object.keys(sendParams).length > 0 ? sendParams : undefined, rollbackPending);
       // The streamed turn's bubbles carry no seq (content_delta path), so
       // the message-space cursor lastMsgSeqRef is stale until re-anchored —
       // a scroll-to-bottom syncNewer right after would re-append the whole
@@ -2296,6 +2325,8 @@ export function ChatScreen() {
         next.delete(sessionId);
         return next;
       });
+      // Turn over (done, error, or stop) — the brain chip rests.
+      setAwaitingFirstDelta(false);
       // Belt-and-suspenders: the subagent's done event clears this on
       // the happy path, but if a network blip drops that event we don't
       // want a stale "iteration 5/20" sitting under a finished turn.
@@ -2312,7 +2343,7 @@ export function ChatScreen() {
         .catch(() => {});
       textareaRef.current?.focus();
     }
-  }, [input, attachments, selectedAgent, sessionId, sending, isReadOnlyView, isReadOnlySafeSlashCommand, loadSessions, pathname, router, urlProjectId, chatOnly]);
+  }, [input, attachments, selectedAgent, sessionId, sending, isReadOnlyView, isReadOnlySafeSlashCommand, loadSessions, pathname, router, urlProjectId, chatOnly, thinkingEnabled]);
 
   const handleStop = useCallback(() => {
     // Ask the server to cancel the running turn first — aborting the
@@ -3074,6 +3105,31 @@ export function ChatScreen() {
                         <MessageCircle className="h-3.5 w-3.5" />
                         {t("chat.chatOnly")}
                       </button>
+                      {/* Thinking toggle — the web twin of the android
+                          composer's brain chip. Click flips reasoning
+                          for the NEXT send (params.thinking=false); the
+                          chip blinks while the running turn waits for
+                          its first token. Not disabled mid-turn: a flip
+                          simply rides the following message. */}
+                      <button
+                        type="button"
+                        onClick={() => setThinkingEnabled((v) => !v)}
+                        disabled={!canUseComposer}
+                        aria-pressed={thinkingEnabled}
+                        aria-label={t("chat.thinking")}
+                        title={t("chat.thinkingHint")}
+                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-md border transition-colors ${
+                          thinkingEnabled
+                            ? "border-primary/60 bg-primary/10 text-primary"
+                            : "border-border text-muted-foreground hover:bg-muted hover:text-foreground"
+                        } disabled:opacity-50 ${
+                          sending && awaitingFirstDelta && thinkingEnabled
+                            ? "thinking-blink"
+                            : ""
+                        }`}
+                      >
+                        <Brain className="h-4 w-4" />
+                      </button>
                       {urlProjectId && projectInfo && (
                         <div
                           className="flex h-9 min-w-0 items-center gap-1.5 rounded-full border border-border px-3 text-xs text-muted-foreground"
@@ -3113,21 +3169,8 @@ export function ChatScreen() {
                 </>
               ) : (
                 <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleToggleChatOnly}
-                    disabled={!canUseComposer}
-                    aria-pressed={chatOnly}
-                    aria-label={t("chat.chatOnly")}
-                    title={t("chat.chatOnlyHint")}
-                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition-colors ${
-                      chatOnly
-                        ? "bg-primary/15 text-primary"
-                        : "text-muted-foreground hover:bg-muted hover:text-foreground"
-                    } disabled:opacity-50`}
-                  >
-                    <MessageCircle className="h-4 w-4" />
-                  </button>
+                  {/* Tool-row order matches the android composer:
+                      attach → chat-only → thinking. */}
                   <label
                     className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors ${
                       !canAttach
@@ -3146,6 +3189,40 @@ export function ChatScreen() {
                       disabled={!canAttach}
                     />
                   </label>
+                  <button
+                    type="button"
+                    onClick={handleToggleChatOnly}
+                    disabled={!canUseComposer}
+                    aria-pressed={chatOnly}
+                    aria-label={t("chat.chatOnly")}
+                    title={t("chat.chatOnlyHint")}
+                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition-colors ${
+                      chatOnly
+                        ? "bg-primary/15 text-primary"
+                        : "text-muted-foreground hover:bg-muted hover:text-foreground"
+                    } disabled:opacity-50`}
+                  >
+                    <MessageCircle className="h-4 w-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setThinkingEnabled((v) => !v)}
+                    disabled={!canUseComposer}
+                    aria-pressed={thinkingEnabled}
+                    aria-label={t("chat.thinking")}
+                    title={t("chat.thinkingHint")}
+                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-md transition-colors ${
+                      thinkingEnabled
+                        ? "bg-primary/15 text-primary"
+                        : "text-muted-foreground hover:bg-muted hover:text-foreground"
+                    } disabled:opacity-50 ${
+                      sending && awaitingFirstDelta && thinkingEnabled
+                        ? "thinking-blink"
+                        : ""
+                    }`}
+                  >
+                    <Brain className="h-4 w-4" />
+                  </button>
                   <textarea
                     ref={textareaRef}
                     value={input}

@@ -1498,6 +1498,13 @@ func paramTruthy(params map[string]any, key string) bool {
 	if !ok {
 		return false
 	}
+	return paramValueTruthy(v)
+}
+
+// paramValueTruthy interprets a single param value as a boolean — the
+// value-level half of paramTruthy, split out so popThinkingOff can ask
+// "explicitly falsy?" rather than "present and truthy?".
+func paramValueTruthy(v any) bool {
 	switch t := v.(type) {
 	case bool:
 		return t
@@ -1522,6 +1529,23 @@ func popChatOnly(params map[string]any) bool {
 	v := paramTruthy(params, "chatOnly")
 	delete(params, "chatOnly")
 	return v
+}
+
+// popThinkingOff lifts and REMOVES the per-send thinking toggle from
+// client params — same pop discipline as popChatOnly, but inverted:
+// thinking defaults ON (provider's own default), so only an explicit
+// falsy value asks the turn to suppress model reasoning. A missing key
+// or an explicit true both mean "leave the provider alone". The flag
+// rides params (not the session row) so it works on a brand-new chat's
+// first turn and needs no persistence — the composer re-decides per
+// send.
+func popThinkingOff(params map[string]any) bool {
+	v, ok := params["thinking"]
+	if !ok {
+		return false
+	}
+	delete(params, "thinking")
+	return !paramValueTruthy(v)
 }
 
 // chatOnlyRecallTools are the read-only retrieval tools that stay
@@ -3399,6 +3423,15 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	// reaches the turn's tool resolution without leaking into the
 	// Client Parameters blob.
 	chatOnlyParam := popChatOnly(msg.Params)
+	// Per-send thinking toggle: an explicit thinking:false suppresses
+	// model reasoning for the whole turn (ReAct loop + in-turn
+	// subcalls) via the provider ctx flag. Providers that can't or
+	// don't reason ignore it; a model that reasons anyway still has its
+	// thinking content accepted downstream — the extraction paths never
+	// gated on the request flag.
+	if popThinkingOff(msg.Params) {
+		ctx = provider.WithNoThinking(ctx)
+	}
 	// IM channels, cron, and legacy callers never set params["lang"], so
 	// fall back to the agent's configured default language (agent.json
 	// "language" field). Empty stays empty → slashT then applies its own
@@ -4609,6 +4642,10 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 	// Same lift-and-remove as HandleMessage's popLang site: recognized
 	// keys must not survive into the Client Parameters blob.
 	chatOnlyParam := popChatOnly(msg.Params)
+	// Same per-send thinking toggle as HandleMessage — see there.
+	if popThinkingOff(msg.Params) {
+		ctx = provider.WithNoThinking(ctx)
+	}
 	// Regex hooks: intercept messages matching a pattern and execute CLI
 	// instead of the LLM.
 	if reply, hookName, matched, feedToLLM := a.matchRegexHooks(ctx, msg.Text); matched {
