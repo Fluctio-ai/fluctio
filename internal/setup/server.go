@@ -69,6 +69,11 @@ type AgentHandle interface {
 	// the next turn cold-starts at the new bind-mount path.
 	MoveWebChatSession(ctx context.Context, sessionId, projectID string) error
 	ForkSession(sourceSessionKey string, forkSeq int) (string, error)
+	// RewindWebChatSession drops the message at beforeSeq and everything
+	// after it (archive tombstoned + working set rebuilt from the
+	// surviving prefix). Returns the resolved session key (the handler
+	// needs it for the rewind broadcast) and the number of rows cut.
+	RewindWebChatSession(sessionKey string, beforeSeq int) (resolvedKey string, removed int, err error)
 	ReloadWorkspaceFiles()
 	// WriteSessionAttachments materializes user-uploaded bytes (data
 	// URLs / HTTPS URLs) into the agent's session workspace so skills can
@@ -389,6 +394,15 @@ func (s *Server) Run(ctx context.Context) error {
 	mux.HandleFunc("PATCH /api/chat/sessions/{key}/chat-only", auth(s.handleSetSessionChatOnly))
 	mux.HandleFunc("PATCH /api/chat/sessions/{key}/pin", auth(s.handleSetSessionPinned))
 	mux.HandleFunc("POST /api/chat/sessions/fork", auth(s.handleForkSession))
+	mux.HandleFunc("POST /api/chat/sessions/{key}/rewind", auth(s.handleRewindSession))
+	// Capability probe (GET on the rewind path must answer 405). The
+	// /api/ catch-all below matches any method, so leaving GET
+	// unregistered would answer 404 instead — clients treat anything
+	// but 405 as "rewind unsupported". No auth, no side effects.
+	mux.HandleFunc("GET /api/chat/sessions/{key}/rewind", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", "POST")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	})
 	// Raw session_events dump (debugging: "record exists but UI didn't
 	// render it" vs "record gone"). Reads the same store the chat page
 	// does, minus the history projection.

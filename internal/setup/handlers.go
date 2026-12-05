@@ -2340,6 +2340,82 @@ func (s *Server) handleForkSession(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, http.StatusOK, map[string]any{"sessionKey": newKey})
 }
 
+// handleRewindSession drops the message at beforeSeq and everything
+// after it from a chat — the web "resend from here" flow. Archive rows
+// are tombstoned (seq never reused) and the LLM working set is rebuilt
+// from the surviving prefix. On success the session's subscribers get a
+// live `rewind` event so other open tabs trim their transcript.
+//
+// Request body: { "agentId": "...", "beforeSeq": <int> }
+// Response: { "ok": true, "removed": <n> }
+//
+// Owner-only — a rewind mutates the conversation a read-only viewer
+// must never touch.
+func (s *Server) handleRewindSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		AgentID   string `json:"agentId"`
+		BeforeSeq int    `json:"beforeSeq"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if req.AgentID == "" {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "agentId required"})
+		return
+	}
+	if rec := s.requireAgentOwner(w, r, req.AgentID); rec == nil {
+		return
+	}
+	if !s.requireWritable(w, r) {
+		return
+	}
+	ag := s.resolveAgent(r, req.AgentID)
+	if ag == nil {
+		jsonResponse(w, http.StatusNotFound, map[string]any{"error": "agent not found"})
+		return
+	}
+	resolvedKey, removed, err := ag.RewindWebChatSession(r.PathValue("key"), req.BeforeSeq)
+	if err != nil {
+		switch {
+		case errors.Is(err, agent.ErrRewindNotFound):
+			jsonResponse(w, http.StatusNotFound, map[string]any{"error": "session not found"})
+		case errors.Is(err, agent.ErrRewindInvalidSeq), errors.Is(err, agent.ErrRewindNotLiveUser):
+			jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		case errors.Is(err, agent.ErrRewindTurnInFlight):
+			jsonResponse(w, http.StatusConflict, map[string]any{
+				"error": "a turn is still running in this chat",
+				"code":  "turn_in_flight",
+			})
+		case errors.Is(err, agent.ErrRewindHasForkChildren):
+			jsonResponse(w, http.StatusConflict, map[string]any{
+				"error": "a forked branch depends on this part of the chat",
+				"code":  "has_fork_children",
+			})
+		case errors.Is(err, agent.ErrRewindUnsupported):
+			jsonResponse(w, http.StatusInternalServerError, map[string]any{
+				"error": err.Error(),
+				"code":  "unsupported",
+			})
+		default:
+			jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		}
+		return
+	}
+	// Best-effort live broadcast so other open tabs trim their transcript.
+	// Failure must not fail the rewind — history reads are already correct.
+	if s.dataStore != nil {
+		blob, _ := json.Marshal(map[string]any{"beforeSeq": req.BeforeSeq})
+		if seq, err := s.dataStore.AppendSessionEvent(r.Context(), req.AgentID, resolvedKey, "rewind", blob); err != nil {
+			slog.Warn("rewind: persist event", "agent", req.AgentID, "session", resolvedKey, "error", err)
+		} else {
+			s.chatEventHub().Publish(r.Context(), s.effectiveUserID(r), req.AgentID, resolvedKey,
+				agent.EventEnvelope{Seq: seq, Event: agent.ChatEvent{Type: "rewind", Data: map[string]any{"beforeSeq": req.BeforeSeq}}})
+		}
+	}
+	jsonResponse(w, http.StatusOK, map[string]any{"ok": true, "removed": removed})
+}
+
 // handleFeishuWebhook receives Feishu / Feishu event POSTs. The route is
 // public (Feishu doesn't auth via fluctio bearer); per-event security
 // is enforced inside the Feishu adapter by validating the payload's

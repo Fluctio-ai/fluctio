@@ -2280,6 +2280,64 @@ func (a *Agent) ForkSession(sourceSessionKey string, forkSeq int) (string, error
 	return newKey, nil
 }
 
+// Rewind sentinels, mapped to HTTP statuses by the setup handler.
+var (
+	ErrRewindNotFound        = errors.New("rewind: session not found")
+	ErrRewindInvalidSeq      = errors.New("rewind: beforeSeq must be non-negative")
+	ErrRewindHasForkChildren = errors.New("rewind: fork children depend on the rewound range")
+	ErrRewindTurnInFlight    = session.ErrRewindTurnInFlight
+	ErrRewindUnsupported     = session.ErrRewindUnsupported
+	ErrRewindNotLiveUser     = session.ErrRewindNotLiveUser
+)
+
+// RewindWebChatSession drops the message at beforeSeq and everything
+// after it from the session — the web "resend from here" flow. The
+// archive rows are tombstoned (never deleted, so seq is never reused)
+// and the LLM working set is rebuilt from the surviving prefix.
+//
+// Refuses when a turn is in flight (the turn's appends would race the
+// cut) and when a fork child inherited a prefix reaching into the cut
+// range (its read-only prefix would change underneath it). The summary
+// watermark is lowered when it covered the dropped range so the next
+// extraction doesn't skip past it.
+// Returns the resolved session key and the number of archive rows cut.
+func (a *Agent) RewindWebChatSession(sessionKey string, beforeSeq int) (string, int, error) {
+	if beforeSeq < 0 {
+		return "", 0, ErrRewindInvalidSeq
+	}
+	key := a.sessions.ResolveSessionKey(sessionKey)
+	if !a.sessions.SessionExists(key) {
+		return "", 0, ErrRewindNotFound
+	}
+	sess := a.sessions.GetByKey(key)
+	if sess == nil {
+		return "", 0, ErrRewindNotFound
+	}
+	ctx := context.Background()
+	// Fork check first: reject before any mutation lands.
+	if a.dataStore != nil {
+		hasChild, err := a.dataStore.ForkChildAtOrAfter(ctx, a.agentID, key, beforeSeq)
+		if err != nil {
+			return "", 0, err
+		}
+		if hasChild {
+			return "", 0, ErrRewindHasForkChildren
+		}
+	}
+	removed, err := sess.RewindTo(beforeSeq)
+	if err != nil {
+		return "", 0, err
+	}
+	if a.dataStore != nil {
+		if rec, err := a.dataStore.GetSession(ctx, a.agentID, key); err == nil && rec != nil && rec.LastSummarizedSeq >= beforeSeq {
+			if err := a.dataStore.SetSessionLastSummarizedSeq(ctx, a.agentID, key, max(beforeSeq-1, 0)); err != nil {
+				slog.Warn("rewind: lower summary watermark", "agent", a.name, "session", key, "error", err)
+			}
+		}
+	}
+	return key, removed, nil
+}
+
 // Model returns the agent's model name.
 func (a *Agent) Model() string {
 	return a.model
