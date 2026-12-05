@@ -172,6 +172,30 @@ func (a *StoreAdapter) ListMessages(ctx context.Context, agentID, sessionKey str
 	return msgs, nil
 }
 
+// RewindMessages tombstones the archive rows at/after beforeSeq.
+func (a *StoreAdapter) RewindMessages(ctx context.Context, agentID, sessionKey string, beforeSeq int) (int64, error) {
+	return a.st.RewindSessionMessages(ctx, agentID, sessionKey, beforeSeq)
+}
+
+// SessionMessageIsLiveUser validates the rewind target against the archive.
+func (a *StoreAdapter) SessionMessageIsLiveUser(ctx context.Context, agentID, sessionKey string, seq int) (bool, error) {
+	return a.st.SessionMessageIsLiveUser(ctx, agentID, sessionKey, seq)
+}
+
+// ListLLMVisibleMessagesBefore returns the surviving prefix after a
+// rewind, decoded back into provider messages for the working set.
+func (a *StoreAdapter) ListLLMVisibleMessagesBefore(ctx context.Context, agentID, sessionKey string, beforeSeq int) ([]provider.Message, error) {
+	sms, err := a.st.ListSessionMessagesForLLMBefore(ctx, agentID, sessionKey, beforeSeq)
+	if err != nil {
+		return nil, err
+	}
+	msgs := make([]provider.Message, len(sms))
+	for i, m := range sms {
+		msgs[i] = providerMessageFromStored(m)
+	}
+	return msgs, nil
+}
+
 // sessionMessageFromProvider converts a provider.Message into the wire
 // shape stored in both sessions.messages (as a JSON array element) and
 // session_messages (as a row). Single conversion site so the two paths

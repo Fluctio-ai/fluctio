@@ -5,6 +5,7 @@ import (
 	"context"
 	cryptorand "crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -16,6 +17,19 @@ import (
 
 	"github.com/fluctio-ai/fluctio/internal/config"
 	"github.com/fluctio-ai/fluctio/internal/provider"
+)
+
+// Rewind sentinel errors, mapped to HTTP statuses by the caller.
+var (
+	// ErrRewindTurnInFlight: a HandleMessage turn is running on this
+	// session; rewinding it would race the turn's own appends.
+	ErrRewindTurnInFlight = errors.New("rewind: turn in flight")
+	// ErrRewindUnsupported: no store is wired (file-backed dev mode).
+	ErrRewindUnsupported = errors.New("rewind: unsupported without a session store")
+	// ErrRewindNotLiveUser: beforeSeq is not a live role=user row of
+	// this session (wrong role, already rewound, or a fork prefix's
+	// negative seq).
+	ErrRewindNotLiveUser = errors.New("rewind: beforeSeq is not a live user message")
 )
 
 // Session holds the message history for one conversation thread within
@@ -272,6 +286,16 @@ type SessionStore interface {
 	// SetSessionPinned flips a session's sidebar keep-at-top flag
 	// (pinned). Pure display metadata — never read by the agent loop.
 	SetSessionPinned(ctx context.Context, agentID, sessionKey string, on bool) error
+	// RewindMessages tombstones the session_messages archive rows at or
+	// after beforeSeq and returns how many rows were cut. See
+	// store.Store.RewindSessionMessages for the soft-delete rationale.
+	RewindMessages(ctx context.Context, agentID, sessionKey string, beforeSeq int) (int64, error)
+	// SessionMessageIsLiveUser reports beforeSeq is a live role=user
+	// archive row of this session — the rewind target validation.
+	SessionMessageIsLiveUser(ctx context.Context, agentID, sessionKey string, seq int) (bool, error)
+	// ListLLMVisibleMessagesBefore returns the surviving LLM-visible
+	// prefix (seq < beforeSeq) for working-set reconstruction.
+	ListLLMVisibleMessagesBefore(ctx context.Context, agentID, sessionKey string, beforeSeq int) ([]provider.Message, error)
 }
 
 type Manager struct {
@@ -818,6 +842,52 @@ func (s *Session) RollbackLastUser() int {
 	return n
 }
 
+// RewindTo drops beforeSeq and everything after it from this session —
+// both the archive (tombstoned, never physically deleted so seq numbers
+// stay unique) and the LLM working set. The working set is rebuilt from
+// the surviving archive prefix, which also replaces a compressed
+// "[Conversation Summary]" stub with the original uncompressed turns it
+// covered (the next turn may re-compress them).
+//
+// Holds s.mu for the whole operation, so it serializes with BeginTurn
+// and Append: a turn can't start mid-rewind and an in-flight turn is
+// rejected before any change lands. The archive write is idempotent —
+// replaying the same beforeSeq after a partial failure is safe.
+// Returns the number of archive rows tombstoned.
+func (s *Session) RewindTo(beforeSeq int) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.turnDepth > 0 {
+		return 0, ErrRewindTurnInFlight
+	}
+	if s.store == nil {
+		return 0, ErrRewindUnsupported
+	}
+	ctx := s.ctx()
+	ok, err := s.store.SessionMessageIsLiveUser(ctx, s.agentID, s.sessionKey, beforeSeq)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, ErrRewindNotLiveUser
+	}
+	msgs, err := s.store.ListLLMVisibleMessagesBefore(ctx, s.agentID, s.sessionKey, beforeSeq)
+	if err != nil {
+		return 0, err
+	}
+	s.Messages = msgs
+	s.LastConsolidated = 0
+	s.mutSeq++
+	if err := s.store.SaveSession(ctx, s.agentID, s.sessionKey, s.channel, s.accountID, s.chatID, s.projectID, s.Messages); err != nil {
+		return 0, err
+	}
+	removed, err := s.store.RewindMessages(ctx, s.agentID, s.sessionKey, beforeSeq)
+	if err != nil {
+		return 0, err
+	}
+	return int(removed), nil
+}
+
 // AppendArchivedHidden writes msgs to the session_messages archive with
 // llm_visible=0, WITHOUT adding them to the in-memory Messages slice and
 // WITHOUT calling SaveSession. The LLM working set (and its sessions-table
@@ -863,14 +933,17 @@ func (s *Session) ArchivedMessages() []provider.Message {
 	return msgs
 }
 
-// ParentPrefixMessages returns the parent's archived messages [0..forkSeq]
-// (inclusive) for a forked session — the read-only conversation prefix
-// merged into LLM context + web history at read time, never physically
-// copied into B's archive. Returns nil for a normal non-fork session.
+// ParentPrefixMessages returns the parent's archived messages up to and
+// including seq forkSeq for a forked session — the read-only conversation
+// prefix merged into LLM context + web history at read time, never
+// physically copied into B's archive. Returns nil for a normal non-fork
+// session.
 //
-// Reads the parent's append-only archive (session_messages) so the prefix
-// is a frozen snapshot: later compaction or new turns in the parent do
-// not change what B sees.
+// Selects by seq, not by slice position: the caller's forkSeq is a
+// session_messages.seq, and a rewound archive keeps its original seqs
+// while hiding tombstoned rows — so position stopped being a faithful
+// index. (Before rewinds existed the two were always equal: seq is
+// allocated densely from 0 and only trailing rows were ever deleted.)
 func (s *Session) ParentPrefixMessages() []provider.Message {
 	s.mu.Lock()
 	pk := s.parentSessionKey
@@ -888,10 +961,14 @@ func (s *Session) ParentPrefixMessages() []provider.Message {
 	if fs < 0 {
 		fs = 0
 	}
-	if fs >= len(archive) {
-		fs = len(archive) - 1
+	prefix := make([]provider.Message, 0, min(fs+1, len(archive)))
+	for _, m := range archive {
+		if m.Seq > fs {
+			break
+		}
+		prefix = append(prefix, m)
 	}
-	return archive[:fs+1]
+	return prefix
 }
 
 // GetMessages returns a copy of all messages.

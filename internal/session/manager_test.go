@@ -60,6 +60,15 @@ func (noopSessionStore) SessionChatOnly(context.Context, string, string) (bool, 
 func (noopSessionStore) SetSessionPinned(context.Context, string, string, bool) error {
 	return nil
 }
+func (noopSessionStore) RewindMessages(context.Context, string, string, int) (int64, error) {
+	return 0, nil
+}
+func (noopSessionStore) SessionMessageIsLiveUser(context.Context, string, string, int) (bool, error) {
+	return false, nil
+}
+func (noopSessionStore) ListLLMVisibleMessagesBefore(context.Context, string, string, int) ([]provider.Message, error) {
+	return nil, nil
+}
 
 func TestNewManagerWithStoreForUserEmptyUserIDDoesNotPanic(t *testing.T) {
 	mgr := NewManagerWithStoreForUser(t.TempDir(), noopSessionStore{}, "", "agent-1")
