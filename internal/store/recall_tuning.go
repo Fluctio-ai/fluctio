@@ -481,14 +481,14 @@ func (d *DBStore) ListSessionMessagesAfterTime(ctx context.Context, agentID, ses
 		rows, err = d.db.QueryContext(ctx,
 			`SELECT seq, role, content, content_parts, tool_calls, tool_call_id, name, metadata, thinking, raw_assistant, origin, created_at, llm_visible
 			 FROM session_messages
-			 WHERE agent_id = $1 AND session_key = $2 AND created_at > $3 AND llm_visible = TRUE
+			 WHERE agent_id = $1 AND session_key = $2 AND created_at > $3 AND llm_visible = TRUE AND rewound = FALSE
 			 ORDER BY created_at ASC LIMIT $4`,
 			agentID, sessionKey, after, limit)
 	} else {
 		rows, err = d.db.QueryContext(ctx,
 			`SELECT seq, role, content, content_parts, tool_calls, tool_call_id, name, metadata, thinking, raw_assistant, origin, created_at, llm_visible
 			 FROM session_messages
-			 WHERE agent_id = ? AND session_key = ? AND created_at > ? AND llm_visible = TRUE
+			 WHERE agent_id = ? AND session_key = ? AND created_at > ? AND llm_visible = TRUE AND rewound = FALSE
 			 ORDER BY created_at ASC LIMIT ?`,
 			agentID, sessionKey, after, limit)
 	}

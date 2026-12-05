@@ -302,6 +302,13 @@ func (d *DBStore) Migrate(ctx context.Context) error {
 	if err := d.migrateSessionMessagesDropUserID(ctx); err != nil {
 		return fmt.Errorf("migrate session_messages drop user_id: %w", err)
 	}
+	// Add session_messages.rewound AFTER the drop-user_id table rebuild
+	// above — that rebuild recreates the table from an explicit column
+	// list, so an ALTER run before it would be silently wiped (same
+	// ordering hazard as sessions.pinned below).
+	if err := d.migrateSessionMessagesRewound(ctx); err != nil {
+		return fmt.Errorf("migrate session_messages.rewound: %w", err)
+	}
 	// Drop session_events.user_id (chatter_user_id stays until phase 2.4).
 	// PK becomes (agent_id, session_key, seq).
 	if err := d.migrateSessionEventsDropUserID(ctx); err != nil {
@@ -961,6 +968,28 @@ func (d *DBStore) migrateSessionMessagesLLMVisible(ctx context.Context) error {
 	if _, err := d.db.ExecContext(ctx,
 		`ALTER TABLE session_messages ADD COLUMN llm_visible BOOLEAN NOT NULL DEFAULT 1`); err != nil {
 		return fmt.Errorf("add llm_visible: %w", err)
+	}
+	return nil
+}
+
+// migrateSessionMessagesRewound retrofits the rewound tombstone column
+// onto pre-feature installs. Default FALSE backfills every existing
+// archive row as live. A rewind flips rows to TRUE instead of deleting
+// them, so the per-session seq counter (COALESCE(MAX(seq))+1) never
+// reuses a number — diary #seq-N deep links and fork prefixes stay
+// pinned to the same rows. Must run AFTER migrateSessionMessagesDropUserID
+// (that rebuild drops unknown columns).
+func (d *DBStore) migrateSessionMessagesRewound(ctx context.Context) error {
+	has, err := d.tableHasColumn(ctx, "session_messages", "rewound")
+	if err != nil {
+		return err
+	}
+	if has {
+		return nil
+	}
+	if _, err := d.db.ExecContext(ctx,
+		`ALTER TABLE session_messages ADD COLUMN rewound BOOLEAN NOT NULL DEFAULT 0`); err != nil {
+		return fmt.Errorf("add rewound: %w", err)
 	}
 	return nil
 }
@@ -3003,6 +3032,11 @@ func (d *DBStore) migrationSQL() []string {
 			-- FeedToLLM=false) that stay in the archive for the web UI but
 			-- are filtered out of context/summary/recall queries.
 			llm_visible BOOLEAN NOT NULL DEFAULT 1,
+			-- rewound: 1 marks a row dropped by an in-place rewind (the
+			-- web "resend from here" flow). Tombstoned, never deleted, so
+			-- the seq counter never reuses a number — see
+			-- RewindSessionMessages.
+			rewound BOOLEAN NOT NULL DEFAULT 0,
 			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			-- chatter_user_id mirrors sessions.chatter_user_id — see that
 			-- comment for semantics. Stored per row so a per-chatter
@@ -4510,7 +4544,7 @@ func (d *DBStore) DeleteLastUserMessages(ctx context.Context, agentID, sessionKe
 	defer tx.Rollback()
 
 	sel := fmt.Sprintf(`SELECT seq, role FROM session_messages
-		 WHERE agent_id = %s AND session_key = %s
+		 WHERE agent_id = %s AND session_key = %s AND rewound = FALSE
 		 ORDER BY seq DESC LIMIT 1`, d.ph(1), d.ph(2))
 	del := fmt.Sprintf(`DELETE FROM session_messages
 		 WHERE agent_id = %s AND session_key = %s AND seq = %s`, d.ph(1), d.ph(2), d.ph(3))
@@ -4538,6 +4572,77 @@ func (d *DBStore) DeleteLastUserMessages(ctx context.Context, agentID, sessionKe
 		return deleted, err
 	}
 	return deleted, nil
+}
+
+// RewindSessionMessages tombstones every live row at/after beforeSeq.
+// Soft delete is deliberate: AppendSessionMessage allocates seq via
+// COALESCE(MAX(seq),-1)+1 over ALL rows, so physically deleting would
+// hand the same numbers to later inserts — diary #seq-N deep links and
+// fork prefixes would then point at different messages. Idempotent:
+// already-rewound rows are left alone.
+func (d *DBStore) RewindSessionMessages(ctx context.Context, agentID, sessionKey string, beforeSeq int) (int64, error) {
+	res, err := d.db.ExecContext(ctx,
+		fmt.Sprintf(`UPDATE session_messages SET rewound = TRUE
+			WHERE agent_id = %s AND session_key = %s AND seq >= %s AND rewound = FALSE`,
+			d.ph(1), d.ph(2), d.ph(3)),
+		agentID, sessionKey, beforeSeq)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// SessionMessageIsLiveUser reports whether beforeSeq is a live
+// (not rewound) role=user row of this session — the rewind target
+// validation. Fork-inherited prefix rows are negative seqs and live in
+// the parent's archive, so they fail this check naturally.
+func (d *DBStore) SessionMessageIsLiveUser(ctx context.Context, agentID, sessionKey string, seq int) (bool, error) {
+	var n int
+	err := d.db.QueryRowContext(ctx,
+		fmt.Sprintf(`SELECT COUNT(*) FROM session_messages
+			WHERE agent_id = %s AND session_key = %s AND seq = %s AND role = 'user' AND rewound = FALSE`,
+			d.ph(1), d.ph(2), d.ph(3)),
+		agentID, sessionKey, seq).Scan(&n)
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// ListSessionMessagesForLLMBefore returns the surviving LLM-visible
+// prefix (seq < beforeSeq) used to rebuild a session's working set
+// after a rewind. The in-memory messages carry no seq (Session.Append
+// doesn't write the archive-assigned one back), so the prefix has to
+// be reconstructed from the archive.
+func (d *DBStore) ListSessionMessagesForLLMBefore(ctx context.Context, agentID, sessionKey string, beforeSeq int) ([]SessionMessage, error) {
+	rows, err := d.db.QueryContext(ctx,
+		fmt.Sprintf(`SELECT seq, role, content, content_parts, tool_calls, tool_call_id, name, metadata, thinking, raw_assistant, origin, created_at, provider, model, llm_visible
+			FROM session_messages
+			WHERE agent_id = %s AND session_key = %s AND rewound = FALSE AND llm_visible = TRUE AND seq < %s
+			ORDER BY seq ASC`, d.ph(1), d.ph(2), d.ph(3)),
+		agentID, sessionKey, beforeSeq)
+	if err != nil {
+		return nil, err
+	}
+	return scanSessionMessages(rows)
+}
+
+// ForkChildAtOrAfter reports whether any child session was forked from
+// this one at parent_fork_seq >= forkSeq — i.e. it inherits a prefix
+// that reaches into the range a rewind would drop. (parent_fork_seq is
+// the fork's endpoint index into the parent's archive, matching
+// ParentPrefixMessages' slice semantics.)
+func (d *DBStore) ForkChildAtOrAfter(ctx context.Context, agentID, sessionKey string, forkSeq int) (bool, error) {
+	var n int
+	err := d.db.QueryRowContext(ctx,
+		fmt.Sprintf(`SELECT COUNT(*) FROM sessions
+			WHERE agent_id = %s AND parent_session_key = %s AND parent_fork_seq >= %s`,
+			d.ph(1), d.ph(2), d.ph(3)),
+		agentID, sessionKey, forkSeq).Scan(&n)
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // AppendSessionEvent persists one streaming-event delta and returns the
@@ -4871,12 +4976,18 @@ func (d *DBStore) ListSessionMessages(ctx context.Context, agentID, sessionKey s
 	rows, err := d.db.QueryContext(ctx,
 		fmt.Sprintf(`SELECT seq, role, content, content_parts, tool_calls, tool_call_id, name, metadata, thinking, raw_assistant, origin, created_at, provider, model, llm_visible
 			FROM session_messages
-			WHERE agent_id = %s AND session_key = %s
+			WHERE agent_id = %s AND session_key = %s AND rewound = FALSE
 			ORDER BY seq ASC`, d.ph(1), d.ph(2)),
 		agentID, sessionKey)
 	if err != nil {
 		return nil, err
 	}
+	return scanSessionMessages(rows)
+}
+
+// scanSessionMessages decodes rows selected with the standard
+// session_messages column list (seq … llm_visible) and closes them.
+func scanSessionMessages(rows *sql.Rows) ([]SessionMessage, error) {
 	defer rows.Close()
 	var out []SessionMessage
 	for rows.Next() {
@@ -4921,7 +5032,7 @@ func (d *DBStore) FirstUserTurns(ctx context.Context, agentID, sessionKey string
 	rows, err := d.db.QueryContext(ctx,
 		fmt.Sprintf(`SELECT seq, content, content_parts, origin, created_at
 			FROM session_messages
-			WHERE agent_id = %s AND session_key = %s AND role = %s
+			WHERE agent_id = %s AND session_key = %s AND role = %s AND rewound = FALSE
 			ORDER BY seq ASC LIMIT %s`, d.ph(1), d.ph(2), d.ph(3), d.ph(4)),
 		agentID, sessionKey, "user", maxTurns)
 	if err != nil {
@@ -4961,7 +5072,7 @@ func (d *DBStore) ListSessionMessagesByAgentAndTimeRange(ctx context.Context, ag
 	rows, err := d.db.QueryContext(ctx,
 		fmt.Sprintf(`SELECT session_key, seq, role, content, content_parts, tool_calls, tool_call_id, name, metadata, thinking, raw_assistant, origin, created_at, provider, model, llm_visible
 			FROM session_messages
-			WHERE agent_id = %s AND created_at >= %s AND created_at < %s
+			WHERE agent_id = %s AND created_at >= %s AND created_at < %s AND rewound = FALSE
 			ORDER BY created_at ASC, seq ASC`,
 			d.ph(1), d.ph(2), d.ph(3)),
 		agentID, from, to)
@@ -6511,7 +6622,7 @@ func (d *DBStore) ListSessionMessagesBySeq(ctx context.Context, agentID, session
 	rows, err := d.db.QueryContext(ctx,
 		fmt.Sprintf(`SELECT seq, role, content, content_parts, tool_calls, tool_call_id, name, metadata, thinking, raw_assistant, origin, created_at
 			FROM session_messages
-			WHERE agent_id = %s AND session_key = %s AND llm_visible = TRUE
+			WHERE agent_id = %s AND session_key = %s AND llm_visible = TRUE AND rewound = FALSE
 			  AND (%s)
 			ORDER BY seq ASC`,
 			d.ph(1), d.ph(2), strings.Join(orClauses, " OR ")),

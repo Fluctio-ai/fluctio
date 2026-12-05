@@ -276,6 +276,24 @@ type Store interface {
 	// duplicate orphan user rows that history-reload re-renders
 	// alongside the new turn.
 	DeleteLastUserMessages(ctx context.Context, agentID, sessionKey string, limit int) (int64, error)
+	// RewindSessionMessages tombstones every live row at/after beforeSeq
+	// (rewound=TRUE) and returns how many rows changed. Rows are never
+	// physically deleted: AppendSessionMessage's COALESCE(MAX(seq),-1)+1
+	// must keep seeing them, or a later insert would reuse a seq that
+	// diary #seq-N deep links and fork prefixes still point at.
+	RewindSessionMessages(ctx context.Context, agentID, sessionKey string, beforeSeq int) (int64, error)
+	// SessionMessageIsLiveUser reports beforeSeq is a live (not rewound)
+	// role=user row of this session — the rewind target validation.
+	SessionMessageIsLiveUser(ctx context.Context, agentID, sessionKey string, seq int) (bool, error)
+	// ListSessionMessagesForLLMBefore returns non-rewound, llm_visible
+	// rows with seq < beforeSeq, ascending. Used to rebuild the LLM
+	// working set after a rewind — the in-memory messages carry no seq,
+	// so the surviving prefix has to come from the archive.
+	ListSessionMessagesForLLMBefore(ctx context.Context, agentID, sessionKey string, beforeSeq int) ([]SessionMessage, error)
+	// ForkChildAtOrAfter reports a child session forked at
+	// parent_fork_seq >= forkSeq. Rewinding such a parent would change
+	// the child's read-only prefix, so the caller refuses with 409.
+	ForkChildAtOrAfter(ctx context.Context, agentID, sessionKey string, forkSeq int) (bool, error)
 
 	// --- Chat events (in-flight streaming deltas, persisted for resume) ---
 	//
