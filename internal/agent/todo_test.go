@@ -80,9 +80,6 @@ func TestTodoItemKeepsItsLineForEditHints(t *testing.T) {
 	if got, want := items[0].Line(), "* [ ] ship   it  (keep spacing)"; got != want {
 		t.Fatalf("Line() = %q, want %q", got, want)
 	}
-	if got, want := items[0].WithBox("x"), "* [x] ship   it  (keep spacing)"; got != want {
-		t.Fatalf("WithBox(x) = %q, want %q", got, want)
-	}
 	if got, want := items[0].Text, "ship   it  (keep spacing)"; got != want {
 		t.Fatalf("Text = %q, want %q", got, want)
 	}

@@ -170,7 +170,7 @@ export function TodoPanel({
                 {doneCount}/{total}
               </span>
               <span className="truncate flex-1">
-                {current ? current.text : "Plan checklist"}
+                {current ? current.text : t("chatScreen.planChecklist")}
               </span>
               {open ? (
                 <ChevronDown className="size-4 shrink-0 text-muted-foreground" />

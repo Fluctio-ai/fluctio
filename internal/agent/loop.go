@@ -1107,7 +1107,6 @@ func resolveFirstTokenStallDeadline() time.Duration {
 // the latest one; a stream that never started generating still fires on
 // schedule.
 type firstTokenWatchdog struct {
-	got       atomic.Bool
 	fired     atomic.Bool
 	stopped   atomic.Bool
 	deadline  time.Duration
@@ -1145,7 +1144,6 @@ func (w *firstTokenWatchdog) check() {
 // every chunk (only the first transition matters).
 func (w *firstTokenWatchdog) mark() {
 	w.stopped.Store(true)
-	w.got.Store(true)
 	w.timer.Stop()
 }
 
@@ -1241,7 +1239,7 @@ func (a *Agent) streamChatToResponseWithOptions(ctx context.Context, messages []
 			}
 		}
 	}
-	if stallFired := watchdog.fired.Load(); stallFired {
+	if err := watchdog.stallErr(); err != nil {
 		// Override BEFORE the sr.Err() branch below: the watchdog's cancel
 		// makes the stream error read as context.Canceled, which the loop's
 		// error path would silently swallow as a user Stop. A stall is not
@@ -1250,7 +1248,7 @@ func (a *Agent) streamChatToResponseWithOptions(ctx context.Context, messages []
 			status: "first_token_stall", errMsg: "no first chunk within " + firstTokenStallDeadline.String(),
 			msgCount: msgCount, hasImage: hasImg,
 		})
-		return nil, watchdog.stallErr()
+		return nil, err
 	}
 	if err := sr.Err(); err != nil {
 		a.recordLLMCallDiag(ctx, time.Since(start), llmDiagInfo{
@@ -3920,9 +3918,6 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	// todoRounds counts the end-of-turn todo.md reconciliation rounds
 	// spent this turn (see enforceTodoGate).
 	todoRounds := 0
-	// todoCanEdit gates the reconciliation ask on the model actually
-	// holding edit_file this turn — a chat-only turn cannot tick anything.
-	todoCanEdit := !chatOnly && a.registry != nil && a.registry.GetFunc("edit_file") != nil
 
 	// replyParts accumulates every non-empty assistant text segment
 	// emitted across iterations (preamble lines before tool calls + the
@@ -4162,8 +4157,8 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 			// along into the next call so the model reconciles on top of it
 			// instead of repeating it. Reconciliation needs edit_file to be
 			// offered on the next call: when this turn dropped tools (failed
-			// rounds, streak breaker) asking would only burn rounds.
-			if reminder := a.enforceTodoGate(ctx, chatterUID, todoRounds, todoCanEdit && toolOffered(callTools, "edit_file")); reminder != nil {
+			// rounds, streak breaker, chat-only) asking would only burn rounds.
+			if reminder := a.enforceTodoGate(ctx, chatterUID, todoRounds, toolOffered(callTools, "edit_file")); reminder != nil {
 				todoRounds++
 				if resp.Content != "" {
 					messages = append(messages, asst)
@@ -5458,10 +5453,7 @@ func envMissingHint(content string) string {
 			parts = append(parts, hintMissingFile)
 		}
 	}
-	if len(parts) < 2 {
-		return parts[0]
-	}
-	return parts[0] + " 另外：" + parts[1]
+	return strings.Join(parts, " 另外：")
 }
 
 // classifyToolError 对失败的工具结果文本做分类 + recovery 提示。

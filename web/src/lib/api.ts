@@ -960,14 +960,16 @@ export async function getChatTodo(agentId: string, sessionId: string): Promise<T
 // clearChatTodo is the progress panel's dismiss action: the server archives
 // the live todo.md to a dated snapshot and clears it, so a checklist the
 // agent never ticked stops pinning the panel without the user having to
-// delete the file by hand. Returns false on a transport/server error.
-export async function clearChatTodo(agentId: string, sessionId: string): Promise<boolean> {
-  if (!agentId || !sessionId) return false;
+// delete the file by hand. Throws on a transport/server error (matching
+// deleteAgentFile) so the caller's catch can re-read instead of assuming the
+// file is gone.
+export async function clearChatTodo(agentId: string, sessionId: string): Promise<void> {
+  if (!agentId || !sessionId) return;
   const res = await apiFetch(
     `/api/chat/todo?agentId=${encodeURIComponent(agentId)}&sessionId=${encodeURIComponent(sessionId)}`,
     { method: "DELETE" },
   );
-  return res.ok;
+  if (!res.ok) throw new Error(`clear todo failed: ${res.status}`);
 }
 
 export async function getChatHistory(agentId: string, sessionId: string): Promise<ChatHistoryMessage[]> {

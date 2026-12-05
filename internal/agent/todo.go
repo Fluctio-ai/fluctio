@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/fluctio-ai/fluctio/internal/agent/tools"
 	"github.com/fluctio-ai/fluctio/internal/provider"
 )
 
@@ -16,6 +15,14 @@ import (
 // on multi-step turns ("Progress tracking via todo.md" in the system
 // prompt). The chat UI parses it into the live progress panel.
 const todoFileName = "todo.md"
+
+// TodoSnapshotName names the dated snapshot a terminal checklist is
+// archived to. Exported because the dashboard's dismiss action writes the
+// same snapshot (setup), and the naming is part of the prompt's documented
+// contract.
+func TodoSnapshotName(now time.Time, state string) string {
+	return "todo." + now.Format("2006-01-02T15-04-05") + "." + state + ".md"
+}
 
 // maxTodoReconcileRounds bounds the extra ReAct rounds a turn may spend on
 // todo.md reconciliation: one to tick what was finished and cancel what was
@@ -36,15 +43,6 @@ type TodoItem struct {
 
 // Line returns the item's checkbox line as it appears in the file.
 func (it TodoItem) Line() string { return it.line }
-
-// WithBox renders the item's line with its checkbox replaced by box
-// (" ", "x" or "-").
-func (it TodoItem) WithBox(box string) string {
-	if len(it.line) < 5 {
-		return "- [" + box + "] " + it.Text
-	}
-	return it.line[:3] + box + it.line[4:]
-}
 
 // ParseTodoItems extracts the checkbox items from a todo.md body. It is
 // the one grammar the chat UI's progress panel and the runtime's
@@ -124,7 +122,8 @@ func (a *Agent) readSessionTodo(ctx context.Context) (string, bool) {
 	if err != nil {
 		return "", false // not written yet — nothing to track
 	}
-	return strings.TrimPrefix(out, tools.MetaSandboxPrefix), true
+	out, _ = extractToolMeta(out)
+	return out, true
 }
 
 // writeSessionFile writes a session-relative workspace file through the
@@ -191,15 +190,9 @@ func (a *Agent) enforceTodoGate(ctx context.Context, chatterUID string, rounds i
 // reconciliation round — for paths that cannot run one (the API's single
 // streaming response can only carry one answer).
 func (a *Agent) archiveTodoIfTerminal(ctx context.Context, chatterUID string) {
-	body, ok := a.readSessionTodo(ctx)
-	if !ok {
-		return
-	}
-	items := ParseTodoItems(body)
-	if len(items) == 0 || len(OpenTodoItems(items)) > 0 {
-		return
-	}
-	a.archiveSessionTodo(ctx, chatterUID, body, items)
+	// With canEdit=false, enforceTodoGate only archives a terminal list and
+	// otherwise returns nil without asking for reconciliation.
+	a.enforceTodoGate(ctx, chatterUID, 0, false)
 }
 
 // archiveSessionTodo snapshots a terminal checklist to a dated file and
@@ -209,13 +202,6 @@ func (a *Agent) archiveTodoIfTerminal(ctx context.Context, chatterUID string) {
 // be written the live list is left in place: losing the record is worse
 // than a panel that stays up.
 func (a *Agent) archiveSessionTodo(ctx context.Context, chatterUID, body string, items []TodoItem) {
-	var loc *time.Location
-	if a.ctxBuilder != nil {
-		loc, _ = a.ctxBuilder.chatterLocation(chatterUID)
-	}
-	if loc == nil {
-		loc = time.Local
-	}
 	state := "cancelled"
 	for _, it := range items {
 		if it.Done {
@@ -223,7 +209,7 @@ func (a *Agent) archiveSessionTodo(ctx context.Context, chatterUID, body string,
 			break
 		}
 	}
-	snapshot := fmt.Sprintf("todo.%s.%s.md", time.Now().In(loc).Format("2006-01-02T15-04-05"), state)
+	snapshot := TodoSnapshotName(time.Now().In(a.chatterLocation(chatterUID)), state)
 	if err := a.writeSessionFile(ctx, snapshot, body); err != nil {
 		slog.Warn("todo.md archive snapshot failed; leaving the live list in place",
 			"agent", a.name, "file", snapshot, "error", err)

@@ -151,31 +151,12 @@ func toAnthropicMessages(msgs []Message) ([]anthropicSystemBlock, []anthropicMes
 	var out []anthropicMessage
 
 	// Anthropic rejects any tool_use whose tool_result doesn't appear
-	// in the immediately following message. The agent loop can produce
-	// this shape when loop detection / cap-reached synthesis injects a
-	// system or assistant message between the tool_use and the
-	// padOrphanToolResults pad. Reuse the openai-path scanner to flag
-	// orphan assistant tool_calls, then sweep the WHOLE message list
-	// for any tool replies whose tool_use we just decided to drop —
-	// the openai scanner only checks the immediate tool-run, which
-	// misses pad results that land after intervening non-tool messages.
-	// Session history stays untouched; this only affects wire build.
+	// in the immediately following message. The shared scanner flags both
+	// halves of every broken group — assistant tool_calls left unanswered
+	// and tool replies with no group directly above them (including pad
+	// results that land after an intervening message). Session history
+	// stays untouched; this only affects wire build.
 	orphanAssistant, orphanTool := findOrphanToolCalls(msgs)
-	orphanIDs := map[string]bool{}
-	for i, m := range msgs {
-		if orphanAssistant[i] {
-			for _, id := range assistantToolCallIDs(m) {
-				orphanIDs[id] = true
-			}
-		}
-	}
-	if len(orphanIDs) > 0 {
-		for i, m := range msgs {
-			if m.Role == "tool" && orphanIDs[m.ToolCallID] {
-				orphanTool[i] = true
-			}
-		}
-	}
 
 	for i, m := range msgs {
 		if m.Role == "system" {

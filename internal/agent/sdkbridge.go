@@ -150,16 +150,14 @@ func (e *sdkEngine) executeToolsConcurrently(ctx context.Context, fcRegistry *to
 	// deterministic denial result so every tool_use id still receives a
 	// paired tool_result. results is indexed by position in toolCalls
 	// (the caller pairs result[i] with toolCalls[i]), so the runnable
-	// subset must remember where each call came from — indexing results
-	// by runnable position instead overwrote the denial slots and left
-	// the tail as empty results whenever any call was refused.
-	var runnable []provider.ToolCall
-	origIdx := make([]int, 0, len(toolCalls)) // runnable[k] is toolCalls[origIdx[k]]
+	// subset keeps the original indices — indexing results by runnable
+	// position instead overwrote the denial slots and left the tail as
+	// empty results whenever any call was refused.
+	var runnableIdx []int
 	results := make([]toolCallResult, len(toolCalls))
 	for i, tc := range toolCalls {
 		if allowed[tc.Function.Name] {
-			runnable = append(runnable, tc)
-			origIdx = append(origIdx, i)
+			runnableIdx = append(runnableIdx, i)
 			continue
 		}
 		results[i] = toolCallResult{
@@ -178,13 +176,14 @@ func (e *sdkEngine) executeToolsConcurrently(ctx context.Context, fcRegistry *to
 	})
 
 	// Convert Fluctio tool calls to SDK format
-	calls := make([]sdktools.ToolCallRequest, len(runnable))
-	for i, tc := range runnable {
+	calls := make([]sdktools.ToolCallRequest, len(runnableIdx))
+	for k, i := range runnableIdx {
+		tc := toolCalls[i]
 		var input map[string]interface{}
 		if err := json.Unmarshal([]byte(tc.Function.Arguments), &input); err != nil {
 			input = map[string]interface{}{"_raw": tc.Function.Arguments}
 		}
-		calls[i] = sdktools.ToolCallRequest{
+		calls[k] = sdktools.ToolCallRequest{
 			ToolUseID: tc.ID,
 			ToolName:  tc.Function.Name,
 			Input:     input,
@@ -207,8 +206,8 @@ func (e *sdkEngine) executeToolsConcurrently(ctx context.Context, fcRegistry *to
 	for _, resp := range responses {
 		byID[resp.ToolUseID] = resp
 	}
-	for k, tc := range runnable {
-		i := origIdx[k]
+	for _, i := range runnableIdx {
+		tc := toolCalls[i]
 		resp, ok := byID[tc.ID]
 		if !ok {
 			results[i] = toolCallResult{

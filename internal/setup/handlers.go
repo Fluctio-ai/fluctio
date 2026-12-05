@@ -1813,7 +1813,7 @@ func (s *Server) clearWorkspaceTodo(ctx context.Context, agentName, relPath stri
 // safely stored — losing the record is worse than a panel that stays up.
 // Returns the snapshot's path.
 func archiveAndClearTodo(liveRelPath, body string, now time.Time, write func(relPath, content string) error) (string, error) {
-	snapshot := filepath.ToSlash(filepath.Join(filepath.Dir(liveRelPath), "todo."+now.Format("2006-01-02T15-04-05")+".cancelled.md"))
+	snapshot := filepath.ToSlash(filepath.Join(filepath.Dir(liveRelPath), agent.TodoSnapshotName(now, "cancelled")))
 	if err := write(snapshot, body); err != nil {
 		return "", err
 	}
@@ -1831,14 +1831,11 @@ func (s *Server) todoRelPath(r *http.Request, ag AgentHandle, sessionID string) 
 		return "", false
 	}
 	chatID := s.workspaceSessionScope(r.Context(), ag.Name(), sessionID)
-	projectID := s.resolveSessionProject(r.Context(), r, ag.Name(), sessionID)
-	switch {
-	case projectID != "" && chatID != "":
-		return "projects/" + projectID + "/" + chatID + "/todo.md", true
-	case chatID != "":
-		return "sessions/" + chatID + "/todo.md", true
+	if chatID == "" {
+		return "", false
 	}
-	return "", false
+	projectID := s.resolveSessionProject(r.Context(), r, ag.Name(), sessionID)
+	return workspace.ScopeKeyPrefix(projectID, chatID) + "/todo.md", true
 }
 
 // writeWorkspaceFileBytes is readWorkspaceFileBytes's inverse, for the
@@ -1849,14 +1846,9 @@ func (s *Server) writeWorkspaceFileBytes(ctx context.Context, agentID, relPath, 
 	if s.workspaceStore != nil {
 		return s.workspaceStore.Put(ctx, agentID, "", "", relPath, strings.NewReader(content), int64(len(content)), "")
 	}
-	home, err := config.HomeDir()
+	abs, err := s.workspaceAbsPath(agentID, relPath)
 	if err != nil {
 		return err
-	}
-	root := filepath.Join(home, "workspaces", agentID)
-	abs := filepath.Join(root, filepath.Clean("/"+relPath))
-	if !strings.HasPrefix(abs, root+string(os.PathSeparator)) {
-		return fmt.Errorf("path escape")
 	}
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return err
@@ -1878,16 +1870,27 @@ func (s *Server) readWorkspaceFileBytes(ctx context.Context, agentID, relPath st
 		defer rc.Close()
 		return io.ReadAll(rc)
 	}
-	home, err := config.HomeDir()
+	abs, err := s.workspaceAbsPath(agentID, relPath)
 	if err != nil {
 		return nil, err
+	}
+	return os.ReadFile(abs)
+}
+
+// workspaceAbsPath resolves an agent-relative path against the local
+// workspace root, refusing anything that escapes it. Shared by the local-FS
+// fallbacks of the read/write pair so the traversal check has one home.
+func (s *Server) workspaceAbsPath(agentID, relPath string) (string, error) {
+	home, err := config.HomeDir()
+	if err != nil {
+		return "", err
 	}
 	root := filepath.Join(home, "workspaces", agentID)
 	abs := filepath.Join(root, filepath.Clean("/"+relPath))
 	if !strings.HasPrefix(abs, root+string(os.PathSeparator)) {
-		return nil, fmt.Errorf("path escape")
+		return "", fmt.Errorf("path escape")
 	}
-	return os.ReadFile(abs)
+	return abs, nil
 }
 
 // parseTodoMarkdown extracts checkbox lines from a todo.md body and

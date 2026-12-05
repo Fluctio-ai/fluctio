@@ -36,10 +36,19 @@ const toolResultLostNote = "(no result recorded — the tool reply was lost befo
 // PadOrphanToolResultsAndMarkAborted own it (they add the boundary marker
 // the model needs, which this repair must not pre-empt).
 //
-// Pure function; the input slice is never mutated.
+// Pure function; the input slice is never mutated, and a well-formed set is
+// returned as-is rather than copied (this runs on every store-backed Get).
 func repairToolPairing(msgs []provider.Message) ([]provider.Message, bool) {
-	out := make([]provider.Message, 0, len(msgs))
-	changed := false
+	var out []provider.Message // nil until the first repair
+	// materialize copies the messages passed over so far, on the first
+	// change — a clean history is never copied.
+	materialize := func(upTo int) {
+		if out == nil {
+			out = make([]provider.Message, 0, len(msgs))
+			out = append(out, msgs[:upTo]...)
+		}
+	}
+	var kept, deferred []provider.Message // scratch, reset per group
 	for i := 0; i < len(msgs); {
 		m := msgs[i]
 		calls := declaredToolCalls(m)
@@ -47,19 +56,18 @@ func repairToolPairing(msgs []provider.Message) ([]provider.Message, bool) {
 			if m.Role == "tool" {
 				// Reached outside any group: nothing directly ahead
 				// declares this call, so no API will accept it.
-				changed = true
-			} else {
+				materialize(i)
+			} else if out != nil {
 				out = append(out, m)
 			}
 			i++
 			continue
 		}
 
-		out = append(out, m)
+		kept, deferred = kept[:0], deferred[:0]
 		answered := make(map[string]bool, len(calls))
-		var deferred []provider.Message // system notes wedged into the group
-		movedOn := false                // a user/assistant message ended the group
-		reordered := false              // a result had to climb over a note
+		movedOn := false // a user/assistant message ended the group
+		changed := false // a drop, reorder or pad is needed in this group
 		j := i + 1
 	scan:
 		for ; j < len(msgs); j++ {
@@ -74,9 +82,9 @@ func repairToolPairing(msgs []provider.Message) ([]provider.Message, bool) {
 				}
 				answered[id] = true
 				if len(deferred) > 0 {
-					reordered = true
+					changed = true // a result has to climb over a note
 				}
-				out = append(out, msgs[j])
+				kept = append(kept, msgs[j])
 			default:
 				movedOn = true
 				break scan
@@ -89,7 +97,7 @@ func repairToolPairing(msgs []provider.Message) ([]provider.Message, bool) {
 				if answered[tc.ID] {
 					continue
 				}
-				out = append(out, provider.Message{
+				kept = append(kept, provider.Message{
 					Role:       "tool",
 					ToolCallID: tc.ID,
 					Name:       tc.Function.Name,
@@ -99,13 +107,20 @@ func repairToolPairing(msgs []provider.Message) ([]provider.Message, bool) {
 				changed = true
 			}
 		}
-		if reordered {
-			changed = true
+		if changed {
+			materialize(i)
+			out = append(out, m)
+			out = append(out, kept...)
+			out = append(out, deferred...)
+		} else if out != nil {
+			out = append(out, msgs[i:j]...)
 		}
-		out = append(out, deferred...)
 		i = j
 	}
-	return out, changed
+	if out == nil {
+		return msgs, false
+	}
+	return out, true
 }
 
 // declaredToolCalls lists the tool calls an assistant message declares,
@@ -121,13 +136,18 @@ func declaredToolCalls(m provider.Message) []provider.ToolCall {
 			calls = raw.ToolCalls
 		}
 	}
-	out := calls[:0:0]
 	for _, tc := range calls {
-		if tc.ID != "" {
-			out = append(out, tc)
+		if tc.ID == "" {
+			out := make([]provider.ToolCall, 0, len(calls))
+			for _, tc := range calls {
+				if tc.ID != "" {
+					out = append(out, tc)
+				}
+			}
+			return out
 		}
 	}
-	return out
+	return calls
 }
 
 func containsID(calls []provider.ToolCall, id string) bool {

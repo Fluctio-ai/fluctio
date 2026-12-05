@@ -183,15 +183,16 @@ func toAPIMessages(msgs []Message) []json.RawMessage {
 // it do not match. Id-less calls are never replayable either — nothing can
 // answer them.
 func rawAssistantReplayable(m Message) bool {
-	if len(m.RawAssistant) == 0 || !rawAssistantHasRole(m.RawAssistant) {
+	if len(m.RawAssistant) == 0 {
 		return false
 	}
 	var raw struct {
+		Role      string `json:"role"`
 		ToolCalls []struct {
 			ID string `json:"id"`
 		} `json:"tool_calls"`
 	}
-	if err := json.Unmarshal(m.RawAssistant, &raw); err != nil {
+	if err := json.Unmarshal(m.RawAssistant, &raw); err != nil || raw.Role == "" {
 		return false
 	}
 	rawIDs := make([]string, 0, len(raw.ToolCalls))
@@ -255,11 +256,13 @@ func rawAssistantHasRole(raw json.RawMessage) bool {
 func findOrphanToolCalls(msgs []Message) (orphanAssistant, orphanTool map[int]bool) {
 	orphanAssistant = map[int]bool{}
 	orphanTool = map[int]bool{}
+	declared := make([][]string, len(msgs)) // parsed once, reused by both passes
 	for i, m := range msgs {
 		if m.Role != "assistant" {
 			continue
 		}
 		want := assistantToolCallIDs(m)
+		declared[i] = want
 		if len(want) == 0 {
 			continue
 		}
@@ -292,7 +295,7 @@ func findOrphanToolCalls(msgs []Message) (orphanAssistant, orphanTool map[int]bo
 		case "assistant":
 			inGroup = !orphanAssistant[i]
 			clear(pending)
-			for _, id := range assistantToolCallIDs(m) {
+			for _, id := range declared[i] {
 				pending[id] = true
 			}
 		case "tool":
