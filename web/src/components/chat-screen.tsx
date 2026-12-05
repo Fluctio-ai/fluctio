@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState, useRef, useCallback, memo } from "react";
 import { useRouter, usePathname, useSearchParams } from "next/navigation";
 import { useAgentIdFromURL } from "@/hooks/use-agent-id";
 import { Button } from "@/components/ui/button";
-import { clearChatTodo, fileUrl, getAgent, getAgentSkills, getChatHistoryWithCursor, getChatSessions, getChatTodo, listAgentFiles, listProjects, renameChatSession, setChatSessionChatOnly, forkChatSession, sendChatStream, steerChat, stopChat, uploadAgentFiles, getSkills, type ChatHistoryMessage, type ChatStreamEvent, type SkillInfo, type TodoItem, type KnowledgeSource, type ToolResultMetadata } from "@/lib/api";
+import { clearChatTodo, fileUrl, getAgent, getAgentSkills, getChatHistoryWithCursor, getChatSessions, getChatTodo, listAgentFiles, listProjects, renameChatSession, setChatSessionChatOnly, forkChatSession, rewindChatSession, supportsRewind, sendChatStream, steerChat, stopChat, uploadAgentFiles, getSkills, type ChatHistoryMessage, type ChatStreamEvent, type SkillInfo, type TodoItem, type KnowledgeSource, type ToolResultMetadata } from "@/lib/api";
 import { Bot, Send, Copy, Check, Pencil, Brain, BookOpen, Clock, CreditCard, Globe, Target, Wrench, Zap, ChevronDown, ChevronRight, X, File, FileText, Image as ImageIcon, FileCode, Music, Puzzle, SlidersHorizontal, ShieldCheck, Paperclip, Square, FolderOpen, GitBranch, RefreshCw, Eye, RotateCcw, ListChecks, Terminal, MessageCircle } from "lucide-react";
 import Link from "next/link";
 import { ChatMarkdown, knowledgeSourceLabel } from "@/components/chat-markdown";
@@ -72,6 +72,8 @@ const RegularBubble = memo(function RegularBubble({
   sending,
   copiedId,
   liveAfter,
+  rewindSupported,
+  readOnly,
   attachedImages,
   surfacedSrcs,
   suppressAllInlineImages,
@@ -300,13 +302,19 @@ const RegularBubble = memo(function RegularBubble({
                   <Copy className="h-3 w-3" />
                 )}
               </button>
-              <button
-                onClick={() => onRetry(msg)}
-                className="opacity-0 group-hover:opacity-100 p-0.5 rounded-md hover:bg-muted text-muted-foreground/60 hover:text-muted-foreground transition-[opacity,background-color]"
-                title={t("chat.resend")}
-              >
-                <RotateCcw className="h-3 w-3" />
-              </button>
+              {/* Resend/rewind entry. When the gateway supports rewind
+                  it is hidden mid-turn and in read-only views; against
+                  an older gateway it stays exactly as before (refill
+                  only). */}
+              {(!rewindSupported || (!sending && !readOnly)) && (
+                <button
+                  onClick={() => onRetry(msg)}
+                  className="opacity-0 group-hover:opacity-100 p-0.5 rounded-md hover:bg-muted text-muted-foreground/60 hover:text-muted-foreground transition-[opacity,background-color]"
+                  title={t("chat.resend")}
+                >
+                  <RotateCcw className="h-3 w-3" />
+                </button>
+              )}
             </>
           ) : (
             <>
@@ -432,6 +440,12 @@ interface RegularBubbleCallbacks {
   sessionId: string;
   workspaceRoot?: string;
   sending: boolean;
+  // True when the gateway exposes the in-place rewind endpoint (probed
+  // once at mount). Gates the resend entry's mid-turn / read-only
+  // visibility; against an older gateway the entry behaves as before.
+  rewindSupported: boolean;
+  // Read-only channel / actAs view — no rewind entry.
+  readOnly: boolean;
   copiedId: string | null;
   liveAfter: number; // timestamps ≤ this are pre-mount history (no msg-in animation)
   attachedImages: ReadonlyMap<string, Array<{ alt: string; src: string }>>;
@@ -878,6 +892,25 @@ export function ChatScreen() {
   // user row before appending the fresh turn). Ref not state so reading
   // it doesn't trigger a re-render.
   const pendingRollbackRef = useRef<string | null>(null);
+  // In-place rewind ("resend from here"): the gateway capability probe,
+  // the message the next send should rewind to, and a double-fire guard
+  // for the async rewind call. State (not a ref) so the composer hint
+  // renders and hides with the target.
+  const [rewindSupported, setRewindSupported] = useState(false);
+  const [resendTarget, setResendTarget] = useState<{ id: string; seq: number } | null>(null);
+  const rewindingRef = useRef(false);
+  // Probe once: the gateway answers GET on the rewind path with 405 when
+  // it supports in-place rewind. Anything else (old gateway, offline)
+  // falls back to the legacy refill-only resend.
+  useEffect(() => {
+    let aborted = false;
+    supportsRewind().then((ok) => {
+      if (!aborted) setRewindSupported(ok);
+    });
+    return () => {
+      aborted = true;
+    };
+  }, []);
   // First-send navigation (`/chat/` -> `/chat/<sid>/`) triggers the
   // history-loading effect while the POST stream is still in flight.
   // Keep that fetch from clearing optimistic bubbles or advancing the
@@ -1193,6 +1226,8 @@ export function ChatScreen() {
           // reloaded tab still gets the tappable buttons.
           description?: string;
           options?: { cmd: string; label_zh: string; label_en: string }[];
+          // rewind payload — the message-space seq to cut at (inclusive).
+          beforeSeq?: number;
           // reconnecting fields — live-only (not persisted), so catch-up
           // never carries this; kept for shape parity with the POST path.
           // reason is "rate_limit" when the model is being throttled.
@@ -1452,6 +1487,28 @@ export function ChatScreen() {
             }
             break;
           }
+          case "rewind": {
+            // Another tab/device rewound this session: trim the
+            // transcript at the first message at/after beforeSeq. The
+            // event cursors stay monotonic — tombstoned rows keep their
+            // seqs, so anything appended later is strictly newer.
+            const before = data.data?.beforeSeq;
+            if (typeof before === "number") {
+              claim();
+              // A reconnect replay can rebuild the rewound turn as a
+              // seq-less transient bubble before this event arrives —
+              // drop it too, or it lingers until the next history load.
+              const transient = transientBubbleIdRef.current;
+              transientBubbleIdRef.current = null;
+              setMessages((prev) => {
+                const i = prev.findIndex((m) => typeof m.seq === "number" && m.seq >= before);
+                const next = i < 0 ? prev : prev.slice(0, i);
+                return transient ? next.filter((m) => m.id !== transient) : next;
+              });
+              setResendTarget((cur) => (cur && cur.seq >= before ? null : cur));
+            }
+            break;
+          }
           // tool_call / tool_result during catch-up are skipped here —
           // the next history reload (on `done`) will render them
           // properly via buildChatMessages.
@@ -1691,6 +1748,8 @@ export function ChatScreen() {
     maxSeqRef.current = -1;
     subscribeSinceRef.current = -1;
     transientBubbleIdRef.current = null;
+    // A pending resend target belongs to the previous session's message ids.
+    setResendTarget(null);
     // Close the SSE gate for this sessionId; reopens once the history
     // fetch lands and subscribeSinceRef has been set to the real cursor.
     setLoadedSessionId(null);
@@ -2026,6 +2085,39 @@ export function ChatScreen() {
     }
     setSlashOpen(false);
 
+    // In-place rewind: this send was armed by a resend from a mid-history
+    // user message. Drop that message and everything after it server-side
+    // first, then trim the local transcript the same way; the rest of the
+    // send path (optimistic bubble + upload + stream) is unchanged. A
+    // rewind failure keeps the input and target so the user can retry.
+    if (resendTarget) {
+      if (rewindingRef.current) return;
+      rewindingRef.current = true;
+      try {
+        await rewindChatSession(selectedAgent, sessionId, resendTarget.seq);
+      } catch (e) {
+        const code = (e as { code?: string }).code;
+        const reason =
+          code === "turn_in_flight"
+            ? t("chat.rewindBusy")
+            : code === "has_fork_children"
+              ? t("chat.rewindForked")
+              : t("chat.rewindFailed");
+        setMessages((prev) => [
+          ...prev,
+          { id: `e-${Date.now()}`, role: "agent", content: reason, timestamp: Date.now() },
+        ]);
+        return;
+      } finally {
+        rewindingRef.current = false;
+      }
+      setMessages((prev) => {
+        const i = prev.findIndex((m) => m.id === resendTarget.id);
+        return i < 0 ? prev : prev.slice(0, i);
+      });
+      setResendTarget(null);
+    }
+
     // `/project/<pid>` is the lazy-create marker the sidebar dropped
     // us at. Captured here so it can ride the first chat request body;
     // once the session row exists, project_id is on the row and the URL
@@ -2345,7 +2437,7 @@ export function ChatScreen() {
         .catch(() => {});
       textareaRef.current?.focus();
     }
-  }, [input, attachments, selectedAgent, sessionId, sending, isReadOnlyView, isReadOnlySafeSlashCommand, loadSessions, pathname, router, urlProjectId, chatOnly, thinkingEnabled]);
+  }, [input, attachments, selectedAgent, sessionId, sending, isReadOnlyView, isReadOnlySafeSlashCommand, loadSessions, pathname, router, urlProjectId, chatOnly, thinkingEnabled, resendTarget, t]);
 
   // Dismiss the progress checklist. The agent is asked to tick and archive
   // todo.md itself (and the runtime reconciles it at end of turn), but a
@@ -2539,12 +2631,14 @@ export function ChatScreen() {
   // handleRetry refills the composer with this message's content so the
   // user can verify/edit before resending. Deliberately not auto-sending —
   // a one-click resend that quietly discards the existing agent reply is
-  // too easy to fire by accident. When the retried message is the
-  // trailing failed user turn (no successful assistant reply after it,
-  // only optional error bubbles), the next send also signals the server
-  // to roll that orphan row back so the LLM sees one copy, not two.
-  // Middle-of-history retries (a user turn with a real reply after it)
-  // stay as a plain refill for now; fork is a later feature.
+  // too easy to fire by accident. Three resend paths:
+  //   - trailing failed user turn (only error bubbles after it): the next
+  //     send signals the server to roll that orphan row back;
+  //   - any other user turn with an archive seq, on a gateway that
+  //     supports rewind: the next send first rewinds to this message and
+  //     restarts the conversation from there (entry hidden mid-turn and
+  //     in read-only views);
+  //   - otherwise: plain refill (legacy behavior).
   const handleRetry = (msg: ChatMessage) => {
     setInput(msg.content);
     const idx = messages.findIndex((m) => m.id === msg.id);
@@ -2553,6 +2647,10 @@ export function ChatScreen() {
       msg.role === "user" &&
       messages.slice(idx + 1).every((m) => m.id.startsWith("e-"));
     pendingRollbackRef.current = isFailedTail ? msg.id : null;
+    const seq = typeof msg.seq === "number" && msg.seq >= 0 ? msg.seq : null;
+    const canRewind =
+      rewindSupported && !sending && !isReadOnlyView && msg.role === "user" && seq !== null;
+    setResendTarget(canRewind && !isFailedTail ? { id: msg.id, seq } : null);
     setTimeout(() => {
       const el = textareaRef.current;
       if (el) {
@@ -2841,6 +2939,8 @@ export function ChatScreen() {
                         sessionId={sessionId}
                         workspaceRoot={workspaceRoot}
                         sending={sending}
+                        rewindSupported={rewindSupported}
+                        readOnly={isReadOnlyView}
                         copiedId={copiedId}
                         liveAfter={liveAfterRef.current}
                         attachedImages={attachedImages}
@@ -2875,6 +2975,8 @@ export function ChatScreen() {
                     sessionId={sessionId}
                     workspaceRoot={workspaceRoot}
                     sending={sending}
+                    rewindSupported={rewindSupported}
+                    readOnly={isReadOnlyView}
                     copiedId={copiedId}
                     liveAfter={liveAfterRef.current}
                     attachedImages={attachedImages}
@@ -3023,6 +3125,23 @@ export function ChatScreen() {
                   : "rounded-xl px-4 py-3")
               }
             >
+              {resendTarget && (
+                // Armed by "resend from here": sending rewinds to that
+                // message. ✕ only cancels the rewind — the refilled text
+                // stays in the composer and a plain send appends instead.
+                <div className="mb-2 flex items-center justify-between gap-2 border-b border-border/60 pb-2 text-xs text-muted-foreground">
+                  <span className="min-w-0 flex-1">{t("chat.resendHint")}</span>
+                  <button
+                    type="button"
+                    onClick={() => setResendTarget(null)}
+                    className="shrink-0 rounded-md p-0.5 hover:bg-muted hover:text-foreground"
+                    aria-label={t("chat.resendCancel")}
+                    title={t("chat.resendCancel")}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
               {attachments.length > 0 && (
                 <div className="flex flex-wrap gap-2 mb-2 pb-2 border-b border-border/60">
                   {attachments.map((f, i) => {

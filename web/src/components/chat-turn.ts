@@ -405,6 +405,20 @@ export function createTurnEventHandler(ctx: TurnEventContext): (evt: ChatStreamE
         setMessages((prev) => replaceSkillPills(prev, pills));
         break;
       }
+      case "rewind": {
+        // Another tab resent from beforeSeq: drop that message and
+        // everything after it locally. Tombstoned archive rows keep
+        // their seqs, so later messages can only be newer — the event
+        // cursors (maxSeqRef et al.) must stay monotonic.
+        const before = evt.data?.beforeSeq;
+        if (typeof before === "number") {
+          setMessages((prev) => {
+            const i = prev.findIndex((m) => typeof m.seq === "number" && m.seq >= before);
+            return i < 0 ? prev : prev.slice(0, i);
+          });
+        }
+        break;
+      }
     }
   };
 }

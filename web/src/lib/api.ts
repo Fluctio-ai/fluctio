@@ -1242,6 +1242,46 @@ export async function forkChatSession(
   return res.json();
 }
 
+// rewindChatSession drops the message at beforeSeq and everything after
+// it from the session — the "resend from here" flow. Server-side the
+// archive rows are tombstoned (seq is never reused) and the LLM working
+// set is rebuilt from the surviving prefix. Throws an Error carrying
+// { status, code } on failure; code is "turn_in_flight" (409),
+// "has_fork_children" (409), or absent for other failures.
+export async function rewindChatSession(
+  agentId: string,
+  sessionKey: string,
+  beforeSeq: number,
+): Promise<{ ok?: boolean; removed?: number }> {
+  const res = await apiFetch(`/api/chat/sessions/${encodeURIComponent(sessionKey)}/rewind`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ agentId, beforeSeq }),
+  });
+  if (!res.ok) {
+    let code: string | undefined;
+    try {
+      code = (await res.json())?.code;
+    } catch {
+      // non-JSON error body — fall through with just the status
+    }
+    throw Object.assign(new Error(`rewind failed: ${res.status}`), { status: res.status, code });
+  }
+  return res.json();
+}
+
+// supportsRewind probes the rewind capability contract: a gateway that
+// supports rewinding answers GET on the rewind path with 405 (the path
+// is registered for POST). Anything other than 405 — an old gateway's
+// 404, a network error — means unsupported.
+export async function supportsRewind(): Promise<boolean> {
+  try {
+    return (await apiFetch(`/api/chat/sessions/_/rewind`, { method: "GET" })).status === 405;
+  } catch {
+    return false;
+  }
+}
+
 export async function sendChat(agentId: string, sessionId: string, message: string): Promise<{ response: string }> {
   const res = await apiFetch("/api/chat", {
     method: "POST",
@@ -1344,6 +1384,9 @@ export interface ChatStreamEvent {
     | "auth_prompt"
     | "compaction_notice"
     | "skill_pending"
+    // In-place rewind broadcast: another tab resent from beforeSeq, so
+    // every open tab trims its transcript at that message.
+    | "rewind"
     // Emitted by the agent loop when a slash command queued a
     // continuation turn: the composer's own SSE stream closes with
     // turn_pending instead of done so the panel stays open ("stay
@@ -1402,6 +1445,8 @@ export interface ChatStreamEvent {
     attempt?: number;
     backoffMs?: number;
     reason?: "rate_limit" | string;
+    // rewind payload — the message-space seq to cut at (inclusive).
+    beforeSeq?: number;
   };
 }
 
