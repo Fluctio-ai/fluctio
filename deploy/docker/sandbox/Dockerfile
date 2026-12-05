@@ -73,8 +73,15 @@ RUN printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d \
 # unresolvable and broke CI. 0.7.0 leaves camoufox unpinned — pip then
 # pulls camoufox 0.5.x, whose install step crashes with
 # `ModuleNotFoundError: No module named 'camoufox.locale'` (0.5.x dropped
-# the locale submodule). 0.7.6 pins camoufox[geoip]==0.4.11 itself, which
-# matches our explicit camoufox pin. Playwright stays pinned too: 1.61+
+# the locale submodule). 0.7.6/0.8.0 pin camoufox[geoip]==0.4.11 itself,
+# which matches our explicit camoufox pin. We run 0.8.0 for its
+# `camoufox-cli skill` command: it prints the usage guide for the
+# installed version, so the bundled skill no longer carries a static
+# command list that drifts (the entry skill just tells the agent to run
+# it). Do NOT bump camoufox to 0.5.x (dropped the locale submodule the
+# CLI imports) or playwright past 1.52.0 (camoufox-cli pins 1.52.0
+# exactly; camoufox 0.5.9 itself declares playwright<1.63). Playwright
+# stays pinned for the old reason too: 1.61+
 # `setDefaultViewport` sends an `isMobile` field the Camoufox Firefox patch
 # rejects ("not described in this scheme"), killing every `camoufox-cli
 # open` at Browser.new_page; 1.52.0 is upstream's own pin and well under
@@ -97,7 +104,7 @@ RUN printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d \
 # reinstalled from scratch after every sandbox rebuild; baked in now.
 RUN pip install --break-system-packages --no-cache-dir \
         'camoufox==0.4.11' \
-        'camoufox-cli==0.7.6' \
+        'camoufox-cli==0.8.0' \
         'playwright==1.52.0' \
         uv \
         requests \
