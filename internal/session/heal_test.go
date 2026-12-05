@@ -390,3 +390,64 @@ func TestPadOrphanToolResultsAndMarkAborted(t *testing.T) {
 		t.Errorf("second call appended again: want 4 messages, got %d", len(got))
 	}
 }
+
+// TestHealSkipsSessionsWithTurnInFlight pins the cross-space false
+// positive: the failure sweep loads a session under the owner's user
+// space while a web turn is still running under the chatter's space. The
+// two spaces hold different Manager/Session copies, so the sweep's cold
+// load looked exactly like crash residue and appended a bogus
+// "service restarted" notice onto the live turn (observed on a real
+// gateway: a rewind+resend turn hit the 10-minute sweep pass). The
+// process-wide in-flight registry must make that cold load a no-op.
+func TestHealSkipsSessionsWithTurnInFlight(t *testing.T) {
+	dir := t.TempDir()
+	key := "chat-inflight-1"
+
+	// The chatter's space loads a clean (empty) conversation, then a turn
+	// starts and appends its user message — the live in-flight shape.
+	live := NewManager(dir).Get("web", "", key, "")
+	live.BeginTurn()
+	live.Append(provider.Message{Role: "user", Content: "long running task"})
+	if !SessionInFlight(live.AgentID(), live.Key()) {
+		t.Fatalf("in-flight registry missed the live turn (agent=%q key=%q)", live.AgentID(), live.Key())
+	}
+
+	// The sweep's owner space cold-loads the same conversation.
+	other := NewManager(dir).Get("web", "", key, "")
+	if got := other.GetMessages(); len(got) != 1 {
+		t.Fatalf("cold load during a live turn must not heal; got %d messages: %v", len(got), got)
+	}
+	if other.TryBeginTurn() {
+		t.Fatal("TryBeginTurn must refuse while another Manager's turn is in flight")
+	}
+
+	// Once the live turn ends, a fresh cold load heals as before.
+	live.EndTurn()
+	third := NewManager(dir).Get("web", "", key, "")
+	got := third.GetMessages()
+	if len(got) != 2 {
+		t.Fatalf("want 2 messages after the turn ended (user + lost-note), got %d: %v", len(got), got)
+	}
+	if got[1].Origin != provider.OriginTurnAbort {
+		t.Errorf("healed marker wrong: %+v", got[1])
+	}
+}
+
+// TestInFlightRegistryCountsOverlappingTurns: two spaces may both begin a
+// turn on the same conversation (a user send and an out-of-band trigger
+// racing). The registry counts them, so ending one does not clear the
+// in-flight signal for the other.
+func TestInFlightRegistryCountsOverlappingTurns(t *testing.T) {
+	a := &Session{agentID: "a", sessionKey: "k-overlap"}
+	b := &Session{agentID: "a", sessionKey: "k-overlap"}
+	a.BeginTurn()
+	b.BeginTurn()
+	a.EndTurn()
+	if !SessionInFlight("a", "k-overlap") {
+		t.Fatal("registry cleared while a second turn is still in flight")
+	}
+	b.EndTurn()
+	if SessionInFlight("a", "k-overlap") {
+		t.Fatal("registry kept the key after the last turn ended")
+	}
+}

@@ -427,8 +427,11 @@ func (g *Gateway) handleFailureSession(ctx context.Context, dbs *store.DBStore, 
 	}
 	// A turn is already running on this session — replaying now would
 	// interleave two turns in one conversation. Look again next pass (the
-	// chain analysis is idempotent, so nothing is lost).
-	if sess.TurnInFlight() {
+	// chain analysis is idempotent, so nothing is lost). The sweep loads
+	// the session under the owner's user space; a web turn may be in
+	// flight under a DIFFERENT space's Manager, where this copy's
+	// turnDepth sees nothing — the process-wide registry covers that.
+	if sess.TurnInFlight() || session.SessionInFlight(agentID, sessionKey) {
 		settled.nextAt = time.Now().Add(time.Minute)
 		g.setFailureState(agentID, sessionKey, settled)
 		return

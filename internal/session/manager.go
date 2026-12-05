@@ -988,6 +988,54 @@ func (s *Session) GetMessages() []provider.Message {
 // manager layer.
 var activeTurns atomic.Int64
 
+// inFlightSessions tracks in-flight turns process-wide, keyed by
+// agentID + sessionKey. One conversation can be loaded into more than one
+// Manager in the same process — the web user's space and the failure
+// sweep's owner space each cache their own *Session — and a turn begun on
+// one copy is invisible to the other's turnDepth. The crash heal and the
+// sweep's replay guard consult this registry so a turn running under one
+// space is never mistaken for crash residue (or interleaved) by another.
+// BeginTurn/TryBeginTurn increment, EndTurn decrements; zero is deleted.
+// Overlapping turns for one key (possible when two spaces both send) are
+// counted, not floored at one.
+var inFlightSessions = struct {
+	sync.Mutex
+	m map[string]int
+}{m: map[string]int{}}
+
+func inFlightKey(agentID, sessionKey string) string { return agentID + "\x00" + sessionKey }
+
+func markSessionTurn(agentID, sessionKey string, delta int) {
+	if sessionKey == "" {
+		return
+	}
+	inFlightSessions.Lock()
+	defer inFlightSessions.Unlock()
+	k := inFlightKey(agentID, sessionKey)
+	if delta > 0 {
+		inFlightSessions.m[k]++
+		return
+	}
+	if n := inFlightSessions.m[k]; n <= 1 {
+		delete(inFlightSessions.m, k)
+	} else {
+		inFlightSessions.m[k] = n - 1
+	}
+}
+
+// SessionInFlight reports whether any Session value in this process is
+// currently running a turn for (agentID, sessionKey). Advisory probe for
+// out-of-band triggers (the failure sweep) and the crash heal, which can
+// hold a cold-loaded copy of a session another space is actively using.
+func SessionInFlight(agentID, sessionKey string) bool {
+	if sessionKey == "" {
+		return false
+	}
+	inFlightSessions.Lock()
+	defer inFlightSessions.Unlock()
+	return inFlightSessions.m[inFlightKey(agentID, sessionKey)] > 0
+}
+
 // AnyTurnActive reports whether any session anywhere in this process
 // has a turn in-flight. Advisory probe (the DB maintenance coordinator's
 // idle window) — not a synchronization primitive: a false negative just
@@ -1013,6 +1061,7 @@ func (s *Session) BeginTurn() {
 	defer s.mu.Unlock()
 	s.turnDepth++
 	activeTurns.Add(1)
+	markSessionTurn(s.agentID, s.sessionKey, +1)
 }
 
 // TryBeginTurn begins a turn only when none is in flight, returning
@@ -1020,15 +1069,18 @@ func (s *Session) BeginTurn() {
 // that must not interleave with a user turn: probe-then-dispatch races
 // against a message landing between the TurnInFlight probe and the turn
 // start. Depth accounting matches BeginTurn, so the normal EndTurn
-// releases the claim.
+// releases the claim. Cross-space in-flight turns count too (see
+// inFlightSessions): another Manager's copy of this conversation may be
+// the one running.
 func (s *Session) TryBeginTurn() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.turnDepth > 0 {
+	if s.turnDepth > 0 || SessionInFlight(s.agentID, s.sessionKey) {
 		return false
 	}
 	s.turnDepth++
 	activeTurns.Add(1)
+	markSessionTurn(s.agentID, s.sessionKey, +1)
 	return true
 }
 
@@ -1042,6 +1094,7 @@ func (s *Session) EndTurn() []provider.Message {
 	if s.turnDepth > 0 {
 		s.turnDepth--
 		activeTurns.Add(-1)
+		markSessionTurn(s.agentID, s.sessionKey, -1)
 	}
 	if s.turnDepth > 0 || len(s.steerBuf) == 0 {
 		return nil
@@ -1207,6 +1260,14 @@ func (s *Session) PadOrphanToolResults(padText string) bool {
 // claim-gated (one per working set, compaction resets the claim). No-op on
 // clean histories, so it is safe to run on every fresh load.
 func (s *Session) healInterruptedTurn() {
+	// A cold look at a conversation another Manager value is actively
+	// running is NOT crash residue: this process-wide probe covers the
+	// failure sweep's owner-space load while a web turn is in flight under
+	// the user-space Manager (and vice versa). Healing here would pad live
+	// tool calls and append a bogus "service restarted" note.
+	if SessionInFlight(s.agentID, s.sessionKey) {
+		return
+	}
 	// Pick the marker wording by crash shape; "" means a clean history.
 	// Dangling tool_calls get the crash note (pads first) — the deferred
 	// PadOrphanToolResults never ran (process death skips defers), and the
