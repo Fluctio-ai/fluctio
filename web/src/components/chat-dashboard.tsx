@@ -59,6 +59,7 @@ import {
   listAgentCronJobs,
 } from "@/lib/api";
 import { daysSince, formatFullTime, formatListTime } from "@/lib/time";
+import { stripMdMarkers } from "@/lib/markdown-sync";
 import { cn } from "@/lib/utils";
 import { useLocale, useT } from "@/lib/i18n";
 
@@ -481,7 +482,10 @@ function ShelvedRow({
 
 // TodoRow renders one open KB todo: a hollow bullet for pending, the
 // warning ring for in_progress (matching the TodoCard status colors),
-// title text, and the due time — destructive-styled once past.
+// title text, and the due time — destructive-styled once past. Titles
+// keep their source markdown (deriveTitle takes the first content line
+// verbatim), so strip the markers for this one-line row; a title that
+// strips to nothing (image-only etc.) falls back to the raw text.
 function TodoRow({ todo, nowTs }: { todo: KBSource; nowTs: number }) {
   const t = useT();
   const { locale } = useLocale();
@@ -493,7 +497,7 @@ function TodoRow({ todo, nowTs }: { todo: KBSource; nowTs: number }) {
       ) : (
         <div className="mt-1 size-2.5 shrink-0 rounded-full border border-muted-foreground/40" />
       )}
-      <span className="min-w-0 flex-1 break-words">{todo.title}</span>
+      <span className="min-w-0 flex-1 break-words">{stripMdMarkers(todo.title) || todo.title}</span>
       {todo.end_at && (
         <span
           className={

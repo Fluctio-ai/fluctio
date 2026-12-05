@@ -406,58 +406,69 @@ export function CardDeck({
         </div>
 
         {/* grade buttons — mirror the swipe directions (↓ = 模糊) so the
-            deck is fully operable without dragging */}
-        <div className="px-4 pb-6 pt-2">
+            deck is fully operable without dragging. Inline runs compact
+            (px-2 row / px-1 text-xs buttons): the dashboard pane is
+            ~218px at 5 columns and en's "Remembered" needs the slack. */}
+        <div className={cn("pb-6 pt-2", variant === "inline" ? "px-2" : "px-4")}>
           <div className="mx-auto flex max-w-md gap-2">
             <Button
               variant="outline"
-              className="h-11 flex-1 flex-col gap-0 border-destructive/40 py-1 text-destructive hover:bg-destructive/10"
+              className={cn(
+                "h-11 flex-1 flex-col gap-0 border-destructive/40 py-1 text-destructive hover:bg-destructive/10",
+                variant === "inline" && "px-1",
+              )}
               disabled={saving}
               onClick={() => grade("forgot", "button")}
             >
-              <span className="text-sm">{t("cards.grade.forgot")}</span>
+              <span className={variant === "inline" ? "text-xs" : "text-sm"}>{t("cards.grade.forgot")}</span>
               <span className="text-2xs opacity-60">←</span>
             </Button>
             <Button
               variant="outline"
-              className="h-11 flex-1 flex-col gap-0 border-warning/50 py-1 text-warning hover:bg-warning/10"
+              className={cn(
+                "h-11 flex-1 flex-col gap-0 border-warning/50 py-1 text-warning hover:bg-warning/10",
+                variant === "inline" && "px-1",
+              )}
               disabled={saving}
               onClick={() => grade("fuzzy", "button")}
             >
-              <span className="text-sm">{t("cards.grade.fuzzy")}</span>
+              <span className={variant === "inline" ? "text-xs" : "text-sm"}>{t("cards.grade.fuzzy")}</span>
               <span className="text-2xs opacity-60">↓</span>
             </Button>
             <Button
               variant="outline"
-              className="h-11 flex-1 flex-col gap-0 border-success/40 py-1 text-success hover:bg-success/10"
+              className={cn(
+                "h-11 flex-1 flex-col gap-0 border-success/40 py-1 text-success hover:bg-success/10",
+                variant === "inline" && "px-1",
+              )}
               disabled={saving}
               onClick={() => grade("remembered", "button")}
             >
-              <span className="text-sm">{t("cards.grade.remembered")}</span>
+              <span className={variant === "inline" ? "text-xs" : "text-sm"}>{t("cards.grade.remembered")}</span>
               <span className="text-2xs opacity-60">→</span>
             </Button>
-            {/* Delete sits beside the grade row (not on the card) so it
-                can't clash with the flip/swipe pointer handlers. First tap
-                arms it red; a second tap deletes the front card. Layout
-                mirrors the grade buttons (label + hint line), only the
-                coloring stays quiet so it doesn't compete with the
-                primary actions. */}
-            <Button
-              variant="outline"
-              aria-label={t("common.delete")}
-              title={confirmDel ? t("cards.deleteConfirm") : t("common.delete")}
-              className={cn(
-                "h-11 w-14 shrink-0 flex-col gap-0 py-1",
-                confirmDel
-                  ? "border-destructive/60 bg-destructive/15 text-destructive"
-                  : "text-muted-foreground hover:bg-destructive/10 hover:text-destructive",
-              )}
-              disabled={deleting}
-              onClick={handleDelete}
-            >
-              <span className="text-sm">{t("common.delete")}</span>
-              <TrashIcon className="size-3 opacity-60" />
-            </Button>
+            {/* Overlay-only: permanent deletes don't belong in a swipe
+                gesture, so the trash button double-taps instead — first
+                tap arms it (red), second deletes. Inline mounts move it
+                to the progress row above (width). */}
+            {variant === "overlay" && (
+              <Button
+                variant="outline"
+                aria-label={t("common.delete")}
+                title={confirmDel ? t("cards.deleteConfirm") : t("common.delete")}
+                className={cn(
+                  "h-11 w-14 shrink-0 flex-col gap-0 py-1",
+                  confirmDel
+                    ? "border-destructive/60 bg-destructive/15 text-destructive"
+                    : "text-muted-foreground hover:bg-destructive/10 hover:text-destructive",
+                )}
+                disabled={deleting}
+                onClick={handleDelete}
+              >
+                <span className="text-sm">{t("common.delete")}</span>
+                <TrashIcon className="size-3 opacity-60" />
+              </Button>
+            )}
           </div>
         </div>
       </>
@@ -496,6 +507,28 @@ export function CardDeck({
           </>
         )}
         {(finished || queue === null) && <div className="flex-1" />}
+        {/* Inline delete lives up here, not beside the grade row: the
+            dashboard's 4/5-column panes are ~220px wide, where a fourth
+            button overflows the row and gets clipped by the pane. Same
+            double-tap arm as the overlay's row button. */}
+        {variant === "inline" && queue !== null && !finished && (
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-label={t("common.delete")}
+            title={confirmDel ? t("cards.deleteConfirm") : t("common.delete")}
+            className={cn(
+              "h-7 w-7 p-0",
+              confirmDel
+                ? "bg-destructive/15 text-destructive hover:bg-destructive/25 hover:text-destructive"
+                : "text-muted-foreground hover:bg-destructive/10 hover:text-destructive",
+            )}
+            disabled={deleting}
+            onClick={handleDelete}
+          >
+            <TrashIcon />
+          </Button>
+        )}
         {variant === "overlay" && (
           <Button
             variant="ghost"
