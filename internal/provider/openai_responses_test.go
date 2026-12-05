@@ -45,9 +45,11 @@ func TestResponsesInputWire(t *testing.T) {
 			{Type: "text", Text: "look"},
 			{Type: "image_url", ImageURL: &ImageURL{URL: "https://x/img.png"}},
 		}},
-		// Responses-shaped RawAssistant: replayed verbatim as items.
-		{Role: "assistant", RawAssistant: json.RawMessage(`[{"type":"reasoning","id":"rs_1","encrypted_content":"ENC"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}]`)},
-		{Role: "tool", ToolCallID: "call_x", Content: "result"},
+		// Responses-shaped RawAssistant: replayed verbatim as items. The
+		// function_call item is what makes the tool reply below it a valid
+		// answer — an output with no call above it is rejected.
+		{Role: "assistant", RawAssistant: json.RawMessage(`[{"type":"reasoning","id":"rs_1","encrypted_content":"ENC"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]},{"type":"function_call","id":"call_a","call_id":"call_a","name":"f","arguments":"{}"}]`)},
+		{Role: "tool", ToolCallID: "call_a", Content: "result"},
 		// Chat-shaped RawAssistant (pre-apiType-switch session):
 		// decomposed into message + function_call items. reasoning_content
 		// (DeepSeek thinking placeholder, e.g. loop_auth's " ") becomes a
@@ -92,8 +94,8 @@ func TestResponsesInputWire(t *testing.T) {
 	}
 
 	input, _ := gotBody["input"].([]any)
-	if len(input) != 12 {
-		t.Fatalf("input len = %d, want 12: %#v", len(input), input)
+	if len(input) != 13 {
+		t.Fatalf("input len = %d, want 13: %#v", len(input), input)
 	}
 	assertJSONEq(t, "input[0]", input[0], map[string]any{"role": "system", "content": "You are helpful."})
 	assertJSONEq(t, "input[1]", input[1], map[string]any{"role": "user", "content": "hi"})
@@ -102,23 +104,25 @@ func TestResponsesInputWire(t *testing.T) {
 		map[string]any{"type": "input_text", "text": "look"},
 		map[string]any{"type": "input_image", "image_url": map[string]any{"url": "https://x/img.png"}},
 	}})
-	// Verbatim items replay: reasoning (encrypted) + message.
+	// Verbatim items replay: reasoning (encrypted) + message + function_call.
 	assertJSONEq(t, "input[3]", input[3], map[string]any{"type": "reasoning", "id": "rs_1", "encrypted_content": "ENC"})
 	assertJSONEq(t, "input[4]", input[4], map[string]any{"type": "message", "role": "assistant", "content": []any{
 		map[string]any{"type": "output_text", "text": "hello"},
 	}})
-	assertJSONEq(t, "input[5]", input[5], map[string]any{"type": "function_call_output", "call_id": "call_x", "output": "result"})
+	assertJSONEq(t, "input[5]", input[5], map[string]any{"type": "function_call", "id": "call_a", "call_id": "call_a", "name": "f", "arguments": "{}"})
+	assertJSONEq(t, "input[6]", input[6], map[string]any{"type": "function_call_output", "call_id": "call_a", "output": "result"})
 	// Chat-shaped decomposition: synthetic reasoning (from
 	// reasoning_content), then message item, then function_call item.
-	assertJSONEq(t, "input[6]", input[6], map[string]any{"type": "reasoning", "content": []any{
+	assertJSONEq(t, "input[7]", input[7], map[string]any{"type": "reasoning", "content": []any{
 		map[string]any{"type": "reasoning_text", "text": " "},
 	}})
-	assertJSONEq(t, "input[7]", input[7], map[string]any{"role": "assistant", "content": "hi there"})
-	assertJSONEq(t, "input[8]", input[8], map[string]any{"type": "function_call", "id": "call_x", "call_id": "call_x", "name": "f", "arguments": "{}"})
-	assertJSONEq(t, "input[9]", input[9], map[string]any{"type": "function_call_output", "call_id": "call_x", "output": "done"})
+	assertJSONEq(t, "input[8]", input[8], map[string]any{"role": "assistant", "content": "hi there"})
+	assertJSONEq(t, "input[9]", input[9], map[string]any{"type": "function_call", "id": "call_x", "call_id": "call_x", "name": "f", "arguments": "{}"})
+	assertJSONEq(t, "input[10]", input[10], map[string]any{"type": "function_call_output", "call_id": "call_x", "output": "done"})
 	// Orphaned tool_calls stripped: the assistant turn survives as an
 	// empty message with no function_call item after it.
-	assertJSONEq(t, "input[10]", input[10], map[string]any{"role": "assistant", "content": ""})
+	assertJSONEq(t, "input[11]", input[11], map[string]any{"role": "assistant", "content": ""})
+	assertJSONEq(t, "input[12]", input[12], map[string]any{"role": "user", "content": "again"})
 	for _, raw := range input {
 		if m, ok := raw.(map[string]any); ok {
 			if _, has := m["call_id"]; has && m["call_id"] == "call_dead" {

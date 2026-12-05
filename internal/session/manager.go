@@ -71,6 +71,14 @@ type Session struct {
 	turnDepth int
 	steerBuf  []provider.Message
 
+	// mutSeq counts local writes to Messages (append, replace, rollback,
+	// undo, repair). getByKey's store reload snapshots it before the read
+	// and compares after: a local write that landed in between means the
+	// copy just read may predate it, so writing that copy back would
+	// erase the write from memory — and the next SaveSession would persist
+	// the hole. Guarded by mu.
+	mutSeq uint64
+
 	// Authorization pending: tool_calls parked awaiting the user's /yes
 	// (ask mode intercepted them as outside-workspace/dangerous), plus
 	// the user-approved batch drainApprovedPending runs at the top of the
@@ -374,7 +382,9 @@ func (m *Manager) resolveOrMintKey(channel, accountID, chatID string) string {
 // Postgres: the first refresh after a cross-pod write returns whichever
 // pod-local snapshot happened to be warm. We deliberately overwrite
 // Messages on the cached Session rather than re-creating the struct so
-// transient fields (snapshot, LastConsolidated) survive.
+// transient fields (snapshot, LastConsolidated) survive. The reload skips
+// the overwrite when a local write landed during its read — see
+// reloadFromStore for the lost-update it prevents.
 //
 // File-backed mode stays cache-first since there's only one process.
 func (m *Manager) Get(channel, accountID, chatID, projectID string) *Session {
@@ -530,11 +540,7 @@ func (m *Manager) getByKey(key, channel, accountID, chatID, projectID string) *S
 
 	if s, ok := m.sessions[key]; ok {
 		if m.store != nil {
-			if msgs, err := m.store.GetSession(m.ctx(), m.agentID, key); err == nil {
-				s.mu.Lock()
-				s.Messages = msgs
-				s.mu.Unlock()
-			}
+			s.reloadFromStore()
 			// Reload parent linkage alongside messages so a forked
 			// session cached before its row was written picks up the
 			// parent prefix once the row lands.
@@ -607,6 +613,13 @@ func (m *Manager) getByKey(key, channel, accountID, chatID, projectID string) *S
 		s.projectID = m.LookupSessionProject(key)
 	}
 
+	// Repair a working set whose tool-call pairing is already broken (see
+	// repairToolPairing). Runs before the crash heal so the heal sees a
+	// well-formed tail; harmless on a clean or empty history.
+	s.mu.Lock()
+	s.repairWorkingSetLocked()
+	s.mu.Unlock()
+
 	// Repair a working set left dangling by a mid-turn daemon death —
 	// see healInterruptedTurn. Fresh loads only: a restart leaves no turn
 	// in flight, so appending here can never race a live one (the cached
@@ -615,6 +628,68 @@ func (m *Manager) getByKey(key, channel, accountID, chatID, projectID string) *S
 
 	m.sessions[key] = s
 	return s
+}
+
+// reloadFromStore refreshes the cached working set from the store so a
+// request served by this process sees writes made by another one (see Get).
+//
+// The read is not atomic with the write-back, and it does not need to be
+// for cross-process writes — but it does for LOCAL ones. Get() also runs
+// mid-turn (history fetch, steer, plan-mode probe), and a turn appends
+// constantly. Sequence that used to lose data: reload reads the row → the
+// turn appends msg N (and saves it) → reload writes its pre-N copy back
+// over Messages → the next append saves the history without N. When N was
+// the assistant(tool_calls) the turn then saved a tool result for, the
+// working set is left with a dangling tool message and every later turn is
+// rejected with 400. mutSeq closes it: a local write that landed during the
+// read means the copy just read may be stale, so the overwrite is skipped —
+// memory already holds that write, and the write saved itself. A cross-
+// process write that landed in the same window is simply picked up by the
+// next reload.
+func (s *Session) reloadFromStore() {
+	s.mu.Lock()
+	seq := s.mutSeq
+	store, agentID, key := s.store, s.agentID, s.sessionKey
+	s.mu.Unlock()
+	if store == nil {
+		return
+	}
+	msgs, err := store.GetSession(s.ctx(), agentID, key)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.mutSeq != seq {
+		return
+	}
+	s.Messages = msgs
+	s.repairWorkingSetLocked()
+}
+
+// repairWorkingSetLocked heals a broken assistant(tool_calls)/tool structure
+// in the loaded working set and, when it had to, saves the repaired set so
+// the next load (restart, another replica) does not start from the broken
+// one. Callers hold mu. A failed save is logged and left alone: memory is
+// repaired, the provider still sanitizes the wire, and the next append
+// saves the repaired set anyway.
+func (s *Session) repairWorkingSetLocked() {
+	repaired, changed := repairToolPairing(s.Messages)
+	if !changed {
+		return
+	}
+	slog.Warn("repaired malformed tool-call pairing in session working set",
+		"session", s.sessionKey, "before", len(s.Messages), "after", len(repaired))
+	s.Messages = repaired
+	s.mutSeq++
+	if s.store != nil {
+		if err := s.store.SaveSession(s.ctx(), s.agentID, s.sessionKey, s.channel, s.accountID, s.chatID, s.projectID, s.Messages); err != nil {
+			slog.Warn("persisting repaired session working set failed",
+				"session", s.sessionKey, "error", err)
+		}
+	} else {
+		s.rewriteFile()
+	}
 }
 
 // Append adds a message to the session and persists it.
@@ -668,6 +743,10 @@ func (s *Session) appendLocked(msg provider.Message) {
 	} else {
 		s.appendToFile(msg)
 	}
+	// Bumped last, still under the lock: a reload whose snapshot of mutSeq
+	// was taken after this point is guaranteed to read the row this append
+	// just wrote.
+	s.mutSeq++
 }
 
 // AppendClaimOnce appends msg only when no message in the working set
@@ -730,6 +809,7 @@ func (s *Session) RollbackLastUser() int {
 	}
 	n := m + 1
 	s.Messages = s.Messages[:len(s.Messages)-n]
+	s.mutSeq++
 	if s.store != nil {
 		s.store.SaveSession(s.ctx(), s.agentID, s.sessionKey, s.channel, s.accountID, s.chatID, s.projectID, s.Messages)
 	} else {
@@ -945,6 +1025,7 @@ func (s *Session) ReplaceMessages(msgs []provider.Message) {
 	s.Messages = make([]provider.Message, len(msgs))
 	copy(s.Messages, msgs)
 	s.LastConsolidated = 0
+	s.mutSeq++
 
 	if s.store != nil {
 		s.store.SaveSession(s.ctx(), s.agentID, s.sessionKey, s.channel, s.accountID, s.chatID, s.projectID, s.Messages)
@@ -959,6 +1040,7 @@ func (s *Session) Clear() {
 	defer s.mu.Unlock()
 	s.Messages = nil
 	s.LastConsolidated = 0
+	s.mutSeq++
 	if s.store != nil {
 		s.store.DeleteSession(s.ctx(), s.agentID, s.sessionKey)
 	} else {
@@ -1493,6 +1575,7 @@ func (s *Session) Undo() bool {
 	copy(s.Messages, s.snapshot)
 	s.snapshot = nil
 	s.LastConsolidated = 0
+	s.mutSeq++
 	s.rewriteFile()
 	return true
 }

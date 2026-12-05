@@ -93,6 +93,9 @@ func RestoreStreamReader(sr *provider.StreamReader) *provider.StreamReader {
 	}
 	out := make(chan provider.StreamChunk)
 	wrapped := provider.NewStreamReader(out)
+	// 静默的生成事件(思考/工具参数增量)不经过这里,首 token 看门狗要
+	// 透过包装读到源流的活动,否则思考中的模型会被当成卡死。
+	wrapped.ForwardActivityFrom(sr)
 	go func() {
 		defer close(out)
 		for {

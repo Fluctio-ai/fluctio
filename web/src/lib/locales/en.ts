@@ -1349,6 +1349,8 @@ const en: Record<string, string> = {
   "chat.unknownError": "Unknown error",
   "chat.skillPending": "📝 {count} skill(s) pending approval: {names}. Run `fluctio skill approve <name>` to activate.",
   "chat.reconnecting": "📡 Network hiccup, reconnecting… (attempt {attempt})",
+  "chat.rateLimited": "⏳ Model is rate-limited, retrying automatically… (attempt {attempt})",
+  "chat.todoClearHint": "Archive and clear the checklist (hide the progress panel)",
   "chat.clearHistory": "Clear session history",
   "chat.undoTurn": "Undo last turn",
   "chat.greeting": "What can I help with?",

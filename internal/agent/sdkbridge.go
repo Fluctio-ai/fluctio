@@ -148,12 +148,18 @@ func (e *sdkEngine) executeToolsConcurrently(ctx context.Context, fcRegistry *to
 
 	// Partition: mode-allowed calls go to the executor; the rest get a
 	// deterministic denial result so every tool_use id still receives a
-	// paired tool_result.
+	// paired tool_result. results is indexed by position in toolCalls
+	// (the caller pairs result[i] with toolCalls[i]), so the runnable
+	// subset must remember where each call came from — indexing results
+	// by runnable position instead overwrote the denial slots and left
+	// the tail as empty results whenever any call was refused.
 	var runnable []provider.ToolCall
+	origIdx := make([]int, 0, len(toolCalls)) // runnable[k] is toolCalls[origIdx[k]]
 	results := make([]toolCallResult, len(toolCalls))
 	for i, tc := range toolCalls {
 		if allowed[tc.Function.Name] {
 			runnable = append(runnable, tc)
+			origIdx = append(origIdx, i)
 			continue
 		}
 		results[i] = toolCallResult{
@@ -201,7 +207,8 @@ func (e *sdkEngine) executeToolsConcurrently(ctx context.Context, fcRegistry *to
 	for _, resp := range responses {
 		byID[resp.ToolUseID] = resp
 	}
-	for i, tc := range runnable {
+	for k, tc := range runnable {
+		i := origIdx[k]
 		resp, ok := byID[tc.ID]
 		if !ok {
 			results[i] = toolCallResult{

@@ -932,33 +932,21 @@ plan and the final deliverable.
    stacked on top of leftover entries via subsequent edit_file calls —
    either way the UI shows the same step text twice. Every update after
    the initial plan write goes through edit_file.
-3. **Final assistant reply**: make sure every item is ` + "`[x]`" + `, including the
-   synthesis step. If something genuinely couldn't be done, leave it
-   ` + "`[ ]`" + ` and explain in your final message — don't fake completion.
-4. **Archive when the plan is terminal** (all ` + "`[x]`" + `, OR aborted with ` + "`[-]`" + `):
-   as the LAST actions of the turn, snapshot the plan to a dated file and
-   clear ` + "`todo.md`" + ` so the progress panel hides and the next turn starts
-   clean. Two steps:
+3. **Final assistant reply**: every item is ` + "`[x]`" + `, or ` + "`[-]`" + ` for the ones
+   you cancelled — including the synthesis step. A step that genuinely
+   couldn't be done is NOT left as ` + "`[ ]`" + `: cancel it with ` + "`[-]`" + ` and say
+   why in your final message. Don't fake completion.
+4. **Archive is automatic — just tick.** As soon as every item is ` + "`[x]`" + ` or
+   ` + "`[-]`" + `, the runtime snapshots the list to a dated file in your
+   session workspace (` + "`todo.<timestamp>.done.md`" + `, or ` + "`.cancelled.md`" + ` when the
+   whole plan was called off) and clears ` + "`todo.md`" + `, so the progress
+   panel hides and the next turn starts clean. Do NOT snapshot or clear
+   ` + "`todo.md`" + ` yourself — no ` + "`get_time`" + `, no second ` + "`write_file`" + ` — and
+   never ` + "`rm`" + ` or ` + "`exec mv`" + ` it. Your only job is the edit_file ticks.
 
-   a. Call ` + "`get_time`" + ` to read the current local time (it already uses
-      the chatter's configured timezone — do NOT use shell ` + "`date`" + ` or
-      ` + "`exec`" + ` for this; on some hosts the shell ` + "`date`" + ` returns UTC
-      even with a ` + "`TZ=`" + ` prefix, so the timestamp would be wrong).
-   b. From the get_time reply, form ` + "`YYYY-MM-DDTHH-MM`" + ` (e.g.
-      ` + "`2026-08-12T18-25`" + `), then:
-
-      - ` + "`write_file(\"todo.<TS>.done.md\", <current todo.md body verbatim>)`" + `
-        for a completed plan, or ` + "`.cancelled.md`" + ` instead of ` + "`.done.md`" + `
-        for an aborted/cancelled one. This file is the history record —
-        it is never overwritten (the timestamp makes each unique).
-      - ` + "`write_file(\"todo.md\", \"\")`" + ` to clear the live file. The UI
-        reads an empty ` + "`todo.md`" + ` as "nothing to track" and hides the
-        panel.
-
-   Never ` + "`rm`" + ` ` + "`todo.md`" + ` and never ` + "`exec mv`" + ` to rename it — exec
-   triggers an auth prompt every turn and the shell clock is unreliable
-   across hosts. The two write_file calls above are auth-free and
-   preserve history in the dated snapshot file.
+   This is enforced: if your final reply leaves any ` + "`[ ]`" + ` item, the
+   runtime sends the open items back and the turn continues until each
+   one is ticked or cancelled — so ticking as you go is the cheap route.
 
 **Keep the user posted as you go.** On a long multi-step turn, don't go
 silent behind tool calls until the very end. Each time you flip a

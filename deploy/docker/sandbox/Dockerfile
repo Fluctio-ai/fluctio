@@ -30,7 +30,22 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # the whole print chain is dead.
 # `poppler-utils` for PDF → image / text extraction (pdftoppm et al.) —
 # backup path for the print skill's image chain.
-RUN apt-get update \
+# `cups` + `cups-filters` complete the IPP print chain (pyipp below speaks
+# IPP; these do the format conversion): cupsfilter (/usr/sbin/cupsfilter)
+# runs a PDF/PWG job through the CUPS filter chain, and cups-filters ships
+# the raster filters printers actually take — gstoraster itself, and
+# pdftoraster via its cups-filters-core-drivers dependency (all under
+# /usr/lib/cups/filter). `cups` already depends on cups-filters, ghostscript
+# and poppler-utils on bookworm; they are listed anyway so the print chain
+# stays intact if that ever changes. Only the CLI and filter binaries are
+# used — no printing daemon runs in the sandbox.
+# policy-rc.d exists for this one layer so cups-daemon's postinst does not
+# try to start cupsd inside the build container (invoke-rc.d treats the
+# policy's exit 101 as "not allowed" and returns success); it is removed
+# again at the end of the layer.
+RUN printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d \
+ && chmod +x /usr/sbin/policy-rc.d \
+ && apt-get update \
  && apt-get install -y --no-install-recommends \
         python3 \
         python3-pip \
@@ -42,8 +57,11 @@ RUN apt-get update \
         ffmpeg \
         ghostscript \
         poppler-utils \
+        cups \
+        cups-filters \
         fonts-noto-cjk \
         fonts-noto-color-emoji \
+ && rm -f /usr/sbin/policy-rc.d \
  && ln -sf /usr/bin/python3 /usr/local/bin/python
 
 # camoufox-cli + uv (provides `uv` and `uvx`) + common Python utilities.

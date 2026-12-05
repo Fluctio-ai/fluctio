@@ -407,6 +407,18 @@ type responsesStreamAg struct {
 	args      map[string]*strings.Builder // item id → incremental argument builder
 	usage     Usage
 	output    []json.RawMessage // final items from response.completed
+	// onSilent, when set, is called for a generation event that forwards
+	// no text delta (reasoning, tool-call argument deltas). Only the
+	// streaming caller listens: it tells the agent's first-token watchdog
+	// the stream is alive while no chunk is moving.
+	onSilent func()
+}
+
+// silent reports a generation event that yields no forwarded delta.
+func (a *responsesStreamAg) silent() {
+	if a.onSilent != nil {
+		a.onSilent()
+	}
 }
 
 func (a *responsesStreamAg) openCall(item responsesOutputItem) {
@@ -473,6 +485,7 @@ func (a *responsesStreamAg) handleEvent(ev *responsesStreamEvent) (delta string,
 	// reasoning.
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 		a.reasoning.WriteString(ev.Delta)
+		a.silent()
 		return "", false, nil
 
 	case "response.output_item.added":
@@ -490,6 +503,7 @@ func (a *responsesStreamAg) handleEvent(ev *responsesStreamEvent) (delta string,
 		if b := a.args[ev.ItemID]; b != nil {
 			b.WriteString(ev.Delta)
 		}
+		a.silent()
 		return "", false, nil
 
 	case "response.function_call_arguments.done":
@@ -736,7 +750,7 @@ func (p *OpenAIResponsesProvider) ChatStream(ctx context.Context, messages []Mes
 		defer resp.Body.Close()
 		defer close(ch)
 
-		agg := &responsesStreamAg{}
+		agg := &responsesStreamAg{onSilent: reader.Touch}
 		terminal, err := agg.scan(resp.Body, func(delta string) {
 			select {
 			case ch <- StreamChunk{Content: delta}:

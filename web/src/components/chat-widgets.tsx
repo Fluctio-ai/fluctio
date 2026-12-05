@@ -9,7 +9,7 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { Check, ChevronDown, ChevronRight, Minus, Puzzle, SlidersHorizontal, Terminal } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Minus, Puzzle, SlidersHorizontal, Terminal, X } from "lucide-react";
 
 import { type SkillInfo, type TodoItem } from "@/lib/api";
 import { useT } from "@/lib/i18n";
@@ -114,9 +114,19 @@ export function SlashMenu({
 // the first unchecked item — we surface it as a single line with a
 // "<n>/<total>" counter, and the full list expands on click. Hidden
 // entirely when no items exist (caller's responsibility — keeps this
-// dumb-component pure).
-export function TodoPanel({ items, active }: { items: TodoItem[]; active: boolean }) {
+// dumb-component pure). onClear, when passed, adds the dismiss action for
+// a checklist the agent left with open items.
+export function TodoPanel({
+  items,
+  active,
+  onClear,
+}: {
+  items: TodoItem[];
+  active: boolean;
+  onClear?: () => void;
+}) {
   const [open, setOpen] = useState(true);
+  const t = useT();
   const total = items.length;
   const doneCount = items.filter((i) => i.done).length;
   const cancelledCount = items.filter((i) => i.cancelled).length;
@@ -133,39 +143,55 @@ export function TodoPanel({ items, active }: { items: TodoItem[]; active: boolea
   return (
     // Wrapper keeps the panel aligned with the composer's max-w-2xl
     // column. Only the inner div carries border/background, so the
-    // surrounding chat area stays clean — no full-width strip across
-    // the page.
+    // surrounding chat area stays clean — no full-width strip across the
+    // page.
     <div className="shrink-0 px-4 pt-2">
       <div className="mx-auto max-w-2xl">
         <div className="rounded-lg border border-border bg-muted/40 px-3 py-2 shadow-sm">
-          <button
-            type="button"
-            onClick={() => setOpen((v) => !v)}
-            className="flex w-full items-center gap-2 text-left text-sm"
-            aria-expanded={open}
-          >
-            {allDone ? (
-              <Check className="size-4 shrink-0 text-success" />
-            ) : active ? (
-              <div className="size-4 shrink-0 rounded-full border-2 border-warning border-t-transparent animate-spin" />
-            ) : (
-              // Paused: agent isn't streaming. Show a static amber ring
-              // so the "where we are" cue is visible without implying
-              // ongoing work.
-              <div className="size-4 shrink-0 rounded-full border-2 border-warning/70" />
+          {/* Siblings, not nested: a <button> may not contain another one. */}
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setOpen((v) => !v)}
+              className="flex min-w-0 flex-1 items-center gap-2 text-left text-sm"
+              aria-expanded={open}
+            >
+              {allDone ? (
+                <Check className="size-4 shrink-0 text-success" />
+              ) : active ? (
+                <div className="size-4 shrink-0 rounded-full border-2 border-warning border-t-transparent animate-spin" />
+              ) : (
+                // Paused: agent isn't streaming. Show a static amber ring
+                // so the "where we are" cue is visible without implying
+                // ongoing work.
+                <div className="size-4 shrink-0 rounded-full border-2 border-warning/70" />
+              )}
+              <span className="font-medium tabular-nums text-muted-foreground">
+                {doneCount}/{total}
+              </span>
+              <span className="truncate flex-1">
+                {current ? current.text : "Plan checklist"}
+              </span>
+              {open ? (
+                <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
+              ) : (
+                <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
+              )}
+            </button>
+            {onClear && (
+              // Dismiss: the server archives todo.md and clears it, so a
+              // checklist the agent never ticked stops pinning the panel.
+              <button
+                type="button"
+                onClick={onClear}
+                title={t("chat.todoClearHint")}
+                aria-label={t("chat.todoClearHint")}
+                className="shrink-0 rounded p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              >
+                <X className="size-4" />
+              </button>
             )}
-            <span className="font-medium tabular-nums text-muted-foreground">
-              {doneCount}/{total}
-            </span>
-            <span className="truncate flex-1">
-              {current ? current.text : "Plan checklist"}
-            </span>
-            {open ? (
-              <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
-            ) : (
-              <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
-            )}
-          </button>
+          </div>
           {open && (
             <ol className="mt-2 space-y-1 border-t border-border/60 pt-2 text-sm">
               {items.map((it, i) => {

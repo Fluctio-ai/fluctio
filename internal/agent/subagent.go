@@ -329,12 +329,16 @@ func (a *Agent) runSubagentLoop(ctx context.Context, task string, maxIterations 
 // accumulated RAW content after a chunk that contains a fence marker (the
 // early summary lives in a fenced block) — other chunks skip the callback,
 // avoiding a whole-answer scan per token. The final content is restored
-// once below.
+// once below. The call is under the first-token watchdog: a dead stream
+// used to park here until the subagent's whole wall-time budget ran out
+// and got reported as "task was too large".
 func (a *Agent) chatStreamToResponse(ctx context.Context, messages []provider.Message, tools []provider.Tool, onText func(string)) (*provider.Response, error) {
-	sr, err := a.bgProvider().ChatStream(ctx, messages, tools, a.model, a.maxTokens, a.temperature)
+	sr, watchdog, cancelStream, err := a.openWatchedStream(ctx, a.bgProvider(), messages, tools)
 	if err != nil {
 		return nil, err
 	}
+	defer cancelStream()
+	defer watchdog.stop()
 	var content strings.Builder
 	out := &provider.Response{}
 	for {
@@ -342,6 +346,7 @@ func (a *Agent) chatStreamToResponse(ctx context.Context, messages []provider.Me
 		if !ok {
 			break
 		}
+		watchdog.mark()
 		if chunk.Content != "" {
 			content.WriteString(chunk.Content)
 			if strings.Contains(chunk.Content, "`") {
@@ -356,6 +361,9 @@ func (a *Agent) chatStreamToResponse(ctx context.Context, messages []provider.Me
 				out.RawAssistant = chunk.RawAssistant
 			}
 		}
+	}
+	if err := watchdog.stallErr(); err != nil {
+		return nil, err
 	}
 	if err := sr.Err(); err != nil {
 		return nil, err

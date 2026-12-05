@@ -108,18 +108,21 @@ type sseUsage struct {
 //
 // Defensive sanitization: OpenAI/DeepSeek reject any request where an
 // assistant message with `tool_calls` is not immediately followed by a
-// `tool` message answering each tool_call_id. Dirty sessions can land
-// us in that state — e.g. the agent's tool-loop detector at
-// loop.go:1218 appends the assistant's tool_calls then breaks out
-// without executing the tools, leaving orphans behind. Old sessions
-// from before the streamed-RawAssistant fix can also carry orphan
-// tool_calls inside the persisted RawAssistant. Either case used to
-// surface as `An assistant message with 'tool_calls' must be followed
-// by tool messages`. We strip the offending tool_calls (and any
-// orphan tool replies) at wire-build time so the request goes through
-// — the session keeps its historical record untouched.
+// `tool` message answering each tool_call_id — and, the other way round,
+// any `tool` message that does not answer the tool_calls directly above
+// it ("Messages with role 'tool' must be a response to a preceding
+// message with 'tool_calls'"). Dirty sessions can land us in either
+// state — see findOrphanToolCalls for the shapes. We strip the offending
+// tool_calls (and the tool replies that would dangle) at wire-build time
+// so the request goes through — the session keeps its historical record
+// untouched.
 func toAPIMessages(msgs []Message) []json.RawMessage {
 	orphanAssistant, orphanTool := findOrphanToolCalls(msgs)
+	if len(orphanAssistant) > 0 || len(orphanTool) > 0 {
+		slog.Warn("sanitized malformed tool-call history for wire",
+			"stripped_assistant_tool_calls", len(orphanAssistant),
+			"dropped_tool_results", len(orphanTool))
+	}
 	out := make([]json.RawMessage, 0, len(msgs))
 	for i, m := range msgs {
 		if orphanTool[i] {
@@ -127,10 +130,10 @@ func toAPIMessages(msgs []Message) []json.RawMessage {
 		}
 
 		// For assistant messages with cached raw JSON, use it directly
-		// to guarantee prompt cache hits (byte-identical prefix) —
-		// unless the cached message has orphan tool_calls, in which
-		// case rebuild it without them.
-		if m.Role == "assistant" && len(m.RawAssistant) > 0 && !orphanAssistant[i] && rawAssistantHasRole(m.RawAssistant) {
+		// to guarantee prompt cache hits (byte-identical prefix) — unless
+		// the cached message has orphan tool_calls or no longer matches
+		// the parsed fields, in which case rebuild it below.
+		if m.Role == "assistant" && !orphanAssistant[i] && rawAssistantReplayable(m) {
 			out = append(out, m.RawAssistant)
 			continue
 		}
@@ -151,7 +154,9 @@ func toAPIMessages(msgs []Message) []json.RawMessage {
 			Name:       m.Name,
 		}
 		if !orphanAssistant[i] {
-			am.ToolCalls = m.ToolCalls
+			// Id-less calls are dropped with their replies (nothing can
+			// answer them); see findOrphanToolCalls.
+			am.ToolCalls = toolCallsWithIDs(m.ToolCalls)
 		}
 		if len(m.ContentParts) > 0 {
 			am.Content, _ = json.Marshal(m.ContentParts)
@@ -164,15 +169,55 @@ func toAPIMessages(msgs []Message) []json.RawMessage {
 	return out
 }
 
+// rawAssistantReplayable reports whether m's cached RawAssistant can go on
+// the wire verbatim. It must be a complete OpenAI-shaped message — one
+// with a non-empty "role". Anthropic thinking blocks cached as RawAssistant
+// look like {"signature","thinking","type":"thinking"} with NO role;
+// replaying those verbatim sends a role-less message that strict
+// OpenAI-compatible APIs reject (Zhipu GLM returns code 1214 "Role
+// information cannot be empty"), so they fall through to normal
+// construction instead (the thinking itself is dropped — OpenAI doesn't
+// model it). The cache's tool_calls must also agree with the parsed
+// ToolCalls: a cache written before calls were recovered or re-synthesized
+// would otherwise put tool_calls on the wire that the tool replies below
+// it do not match. Id-less calls are never replayable either — nothing can
+// answer them.
+func rawAssistantReplayable(m Message) bool {
+	if len(m.RawAssistant) == 0 || !rawAssistantHasRole(m.RawAssistant) {
+		return false
+	}
+	var raw struct {
+		ToolCalls []struct {
+			ID string `json:"id"`
+		} `json:"tool_calls"`
+	}
+	if err := json.Unmarshal(m.RawAssistant, &raw); err != nil {
+		return false
+	}
+	rawIDs := make([]string, 0, len(raw.ToolCalls))
+	for _, tc := range raw.ToolCalls {
+		if tc.ID == "" {
+			return false
+		}
+		rawIDs = append(rawIDs, tc.ID)
+	}
+	if len(m.ToolCalls) == 0 {
+		return true // legacy: only the cache carries the calls
+	}
+	parsed := toolCallIDs(m.ToolCalls)
+	if len(rawIDs) != len(parsed) {
+		return false
+	}
+	for i := range parsed {
+		if rawIDs[i] != parsed[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // rawAssistantHasRole reports whether the cached RawAssistant JSON is a
 // complete OpenAI-shaped message — i.e. it carries a non-empty "role".
-// Anthropic thinking blocks cached as RawAssistant look like
-// {"signature","thinking","type":"thinking"} with NO role; replaying those
-// verbatim sends a role-less message that strict OpenAI-compatible APIs
-// reject (Zhipu GLM returns code 1214 "Role information cannot be empty").
-// Such messages fall through to normal construction so the assistant turn
-// replays via Role+Content (the thinking itself is dropped — OpenAI
-// doesn't model it).
 func rawAssistantHasRole(raw json.RawMessage) bool {
 	var probe struct {
 		Role string `json:"role"`
@@ -183,12 +228,30 @@ func rawAssistantHasRole(raw json.RawMessage) bool {
 	return probe.Role != ""
 }
 
-// findOrphanToolCalls walks msgs and flags assistant messages whose
-// declared tool_calls are not fully answered by immediately-following
-// tool messages, plus the tool messages that would dangle after the
-// strip. Both `m.ToolCalls` and tool_calls embedded in
-// `m.RawAssistant` are considered, since old sessions only stored
-// them in the raw JSON.
+// findOrphanToolCalls walks msgs and flags everything that makes a strict
+// chat API reject the assistant(tool_calls)/tool structure:
+//
+//   - orphanAssistant: an assistant message whose declared tool_calls are
+//     not fully answered by the run of tool messages immediately after it
+//     (the loop detector breaking out before the tools ran, a cut-off
+//     turn, a system message wedged in between, old sessions with orphan
+//     tool_calls inside the persisted RawAssistant). Its tool_calls are
+//     dropped at wire-build time.
+//   - orphanTool: every tool message that is not a valid reply — one with
+//     no assistant tool_calls directly above it, one answering an id that
+//     was never declared or was already answered, or one with an empty
+//     tool_call_id.
+//
+// Both `m.ToolCalls` and tool_calls embedded in `m.RawAssistant` are
+// considered, since old sessions only stored them in the raw JSON.
+//
+// Only the first kind used to be handled, and only for replies whose id
+// matched a dropped call. The unhandled shape is what a working set looks
+// like after its assistant(tool_calls) message was lost while the tool
+// result stayed: the result dangles and every later turn fails with
+// "Messages with role 'tool' must be a response to a preceding message
+// with 'tool_calls'". Dropping the dangling replies is the one repair that
+// needs no data we do not have.
 func findOrphanToolCalls(msgs []Message) (orphanAssistant, orphanTool map[int]bool) {
 	orphanAssistant = map[int]bool{}
 	orphanTool = map[int]bool{}
@@ -209,61 +272,107 @@ func findOrphanToolCalls(msgs []Message) (orphanAssistant, orphanTool map[int]bo
 			}
 			j++
 		}
-		missing := false
 		for _, id := range want {
 			if !got[id] {
-				missing = true
+				orphanAssistant[i] = true
 				break
 			}
 		}
-		if !missing {
-			continue
-		}
-		orphanAssistant[i] = true
-		// Drop any tool messages that referenced this assistant's
-		// (now-removed) tool_calls so the API doesn't reject them as
-		// dangling tool replies.
-		wantSet := map[string]bool{}
-		for _, id := range want {
-			wantSet[id] = true
-		}
-		for k := i + 1; k < j; k++ {
-			if wantSet[msgs[k].ToolCallID] {
-				orphanTool[k] = true
+	}
+
+	// Validate every tool message against the group directly above it.
+	// pending holds the ids that group is still waiting on; inGroup turns
+	// false at the first non-tool message, so nothing can answer across a
+	// user/system/assistant boundary. A flagged assistant opens no group,
+	// which drops the replies it did get along with its tool_calls.
+	inGroup := false
+	pending := map[string]bool{}
+	for i, m := range msgs {
+		switch m.Role {
+		case "assistant":
+			inGroup = !orphanAssistant[i]
+			clear(pending)
+			for _, id := range assistantToolCallIDs(m) {
+				pending[id] = true
 			}
+		case "tool":
+			if !inGroup || !pending[m.ToolCallID] {
+				orphanTool[i] = true
+				continue
+			}
+			delete(pending, m.ToolCallID)
+		default:
+			inGroup = false
 		}
 	}
 	return
 }
 
-// assistantToolCallIDs extracts tool_call IDs from a stored assistant
-// Message, checking both the parsed ToolCalls field and tool_calls
-// embedded in the raw JSON (older sessions that streamed the message
-// only carry the IDs inside RawAssistant).
+// assistantToolCallIDs lists the tool_call IDs an assistant message
+// declares, checking the parsed ToolCalls field first and falling back to
+// the ones embedded in the raw JSON cache — chat-shaped
+// ({"tool_calls":[{"id":…}]}) or Responses-shaped
+// ([{"type":"function_call","call_id":…}]). Older sessions that streamed
+// the message only carry the IDs inside RawAssistant. Id-less calls are
+// skipped: no tool message can ever answer one.
 func assistantToolCallIDs(m Message) []string {
 	if len(m.ToolCalls) > 0 {
-		ids := make([]string, 0, len(m.ToolCalls))
-		for _, tc := range m.ToolCalls {
-			ids = append(ids, tc.ID)
-		}
-		return ids
+		return toolCallIDs(m.ToolCalls)
 	}
 	if len(m.RawAssistant) == 0 {
 		return nil
 	}
-	var raw struct {
+	var chat struct {
 		ToolCalls []struct {
 			ID string `json:"id"`
 		} `json:"tool_calls"`
 	}
-	if err := json.Unmarshal(m.RawAssistant, &raw); err != nil || len(raw.ToolCalls) == 0 {
+	if json.Unmarshal(m.RawAssistant, &chat) == nil && len(chat.ToolCalls) > 0 {
+		var ids []string
+		for _, tc := range chat.ToolCalls {
+			if tc.ID != "" {
+				ids = append(ids, tc.ID)
+			}
+		}
+		return ids
+	}
+	var items []struct {
+		Type   string `json:"type"`
+		CallID string `json:"call_id"`
+	}
+	if json.Unmarshal(m.RawAssistant, &items) != nil {
 		return nil
 	}
-	ids := make([]string, 0, len(raw.ToolCalls))
-	for _, tc := range raw.ToolCalls {
-		ids = append(ids, tc.ID)
+	var ids []string
+	for _, it := range items {
+		if it.Type == "function_call" && it.CallID != "" {
+			ids = append(ids, it.CallID)
+		}
 	}
 	return ids
+}
+
+// toolCallIDs returns the non-empty IDs of calls, in order.
+func toolCallIDs(calls []ToolCall) []string {
+	var ids []string
+	for _, tc := range calls {
+		if tc.ID != "" {
+			ids = append(ids, tc.ID)
+		}
+	}
+	return ids
+}
+
+// toolCallsWithIDs drops the calls that carry no ID. Nothing can answer an
+// id-less call, and strict APIs reject one outright.
+func toolCallsWithIDs(calls []ToolCall) []ToolCall {
+	var out []ToolCall
+	for _, tc := range calls {
+		if tc.ID != "" {
+			out = append(out, tc)
+		}
+	}
+	return out
 }
 
 // sseDelta mirrors the OpenAI streaming delta structure including tool call index.
@@ -541,9 +650,16 @@ func (p *OpenAIProvider) ChatStream(ctx context.Context, messages []Message, too
 					existing.Function.Arguments += tc.Function.Arguments
 				}
 			}
+			// Argument deltas and reasoning stream for a long time before
+			// the first content chunk (a large write_file, a thinking
+			// model): visible to the first-token watchdog as activity.
+			if len(delta.ToolCalls) > 0 {
+				reader.Touch()
+			}
 
 			if delta.ReasoningContent != "" {
 				reasoningBuilder.WriteString(delta.ReasoningContent)
+				reader.Touch()
 			}
 
 			// Yield content chunks

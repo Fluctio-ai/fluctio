@@ -1739,26 +1739,8 @@ func (s *Server) handleChatTodo(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusNotFound, map[string]any{"error": "agent not found"})
 		return
 	}
-	if sessionID == "" {
-		jsonResponse(w, http.StatusOK, map[string]any{"items": []any{}, "raw": ""})
-		return
-	}
-
-	// Build the agent-relative path. Project chats live under
-	// projects/<pid>/<chat>/, plain chats under sessions/<chat>/. The
-	// agent's workdir resolves bare filenames to its session subdir, so
-	// a `write_file("todo.md", ...)` from the agent lands at one of
-	// these two paths — same shape that handleAgentFileList already
-	// surfaces.
-	chatID := s.workspaceSessionScope(r.Context(), ag.Name(), sessionID)
-	projectID := s.resolveSessionProject(r.Context(), r, ag.Name(), sessionID)
-	var relPath string
-	switch {
-	case projectID != "" && chatID != "":
-		relPath = "projects/" + projectID + "/" + chatID + "/todo.md"
-	case chatID != "":
-		relPath = "sessions/" + chatID + "/todo.md"
-	default:
+	relPath, ok := s.todoRelPath(r, ag, sessionID)
+	if !ok {
 		jsonResponse(w, http.StatusOK, map[string]any{"items": []any{}, "raw": ""})
 		return
 	}
@@ -1776,6 +1758,110 @@ func (s *Server) handleChatTodo(w http.ResponseWriter, r *http.Request) {
 		"items": items,
 		"raw":   string(raw),
 	})
+}
+
+// handleChatTodoClear is the panel's dismiss action. A checklist whose
+// steps the agent never ticked used to pin the progress panel over the
+// chat with no way out but deleting the file by hand; this archives the
+// list to a dated snapshot (todo.<TS>.cancelled.md — the record is kept)
+// and clears the live todo.md so the panel hides. Idempotent: an already
+// empty or missing todo.md is a plain ok.
+func (s *Server) handleChatTodoClear(w http.ResponseWriter, r *http.Request) {
+	agentID := r.URL.Query().Get("agentId")
+	sessionID := r.URL.Query().Get("sessionId")
+	ag := s.resolveAgent(r, agentID)
+	if ag == nil {
+		jsonResponse(w, http.StatusNotFound, map[string]any{"error": "agent not found"})
+		return
+	}
+	relPath, ok := s.todoRelPath(r, ag, sessionID)
+	if !ok {
+		jsonResponse(w, http.StatusOK, map[string]any{"ok": true, "archived": false})
+		return
+	}
+	archived, err := s.clearWorkspaceTodo(r.Context(), ag.Name(), relPath)
+	if err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	if archived {
+		slog.Info("chat todo cleared by user", "agent", ag.Name(), "session", sessionID)
+	}
+	jsonResponse(w, http.StatusOK, map[string]any{"ok": true, "archived": archived})
+}
+
+// clearWorkspaceTodo is the dismiss action's core, without the HTTP/agent
+// resolution around it: archive the checklist at relPath to a dated
+// snapshot and clear the live file. Reports false when there was nothing
+// to clear (missing or empty file) so a repeat dismiss is a plain no-op.
+func (s *Server) clearWorkspaceTodo(ctx context.Context, agentName, relPath string) (bool, error) {
+	raw, err := s.readWorkspaceFileBytes(ctx, agentName, relPath)
+	if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
+		return false, nil
+	}
+	if _, err := archiveAndClearTodo(relPath, string(raw), time.Now(), func(path, content string) error {
+		return s.writeWorkspaceFileBytes(ctx, agentName, path, content)
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// archiveAndClearTodo snapshots a todo.md body to a dated
+// todo.<TS>.cancelled.md next to it, then empties the live file. The
+// snapshot is written first and the live file only cleared once it is
+// safely stored — losing the record is worse than a panel that stays up.
+// Returns the snapshot's path.
+func archiveAndClearTodo(liveRelPath, body string, now time.Time, write func(relPath, content string) error) (string, error) {
+	snapshot := filepath.ToSlash(filepath.Join(filepath.Dir(liveRelPath), "todo."+now.Format("2006-01-02T15-04-05")+".cancelled.md"))
+	if err := write(snapshot, body); err != nil {
+		return "", err
+	}
+	if err := write(liveRelPath, ""); err != nil {
+		return snapshot, err
+	}
+	return snapshot, nil
+}
+
+// todoRelPath resolves the agent-relative path of a chat's todo.md and
+// reports false when the session has no workspace scope (nothing to read
+// or clear). See handleChatTodo for the layout.
+func (s *Server) todoRelPath(r *http.Request, ag AgentHandle, sessionID string) (string, bool) {
+	if sessionID == "" {
+		return "", false
+	}
+	chatID := s.workspaceSessionScope(r.Context(), ag.Name(), sessionID)
+	projectID := s.resolveSessionProject(r.Context(), r, ag.Name(), sessionID)
+	switch {
+	case projectID != "" && chatID != "":
+		return "projects/" + projectID + "/" + chatID + "/todo.md", true
+	case chatID != "":
+		return "sessions/" + chatID + "/todo.md", true
+	}
+	return "", false
+}
+
+// writeWorkspaceFileBytes is readWorkspaceFileBytes's inverse, for the
+// same bare path-string interface: the workspace store when one is wired
+// (same (agent, "", "", path) tuple the read side uses), else the local FS
+// layout.
+func (s *Server) writeWorkspaceFileBytes(ctx context.Context, agentID, relPath, content string) error {
+	if s.workspaceStore != nil {
+		return s.workspaceStore.Put(ctx, agentID, "", "", relPath, strings.NewReader(content), int64(len(content)), "")
+	}
+	home, err := config.HomeDir()
+	if err != nil {
+		return err
+	}
+	root := filepath.Join(home, "workspaces", agentID)
+	abs := filepath.Join(root, filepath.Clean("/"+relPath))
+	if !strings.HasPrefix(abs, root+string(os.PathSeparator)) {
+		return fmt.Errorf("path escape")
+	}
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(abs, []byte(content), 0o644)
 }
 
 // readWorkspaceFileBytes reads a single agent-relative file via the
@@ -1805,58 +1891,20 @@ func (s *Server) readWorkspaceFileBytes(ctx context.Context, agentID, relPath st
 }
 
 // parseTodoMarkdown extracts checkbox lines from a todo.md body and
-// returns them as structured items. Conventions:
-//
-//   - [ ] text   → pending
-//   - [x] text   → completed
-//   - [X] text   → completed (case-insensitive)
-//   - [-] text   → cancelled / skipped (also [~])
-//
-// Anything else (heading lines, blank lines, non-checkbox bullets) is
-// ignored — todo.md doubles as a human-readable plan document, so we
-// don't force a rigid schema. Indented checkboxes are NOT supported
-// in v1 (no sub-tasks); flatten them in the model's nudge if needed.
-//
-// Duplicate-text entries get merged: first occurrence wins the slot,
-// `done` is OR'd across all occurrences. This is defensive — the
-// convention says use edit_file to flip a single item, but if the
-// model accidentally re-runs write_file and stacks old + new lists,
-// we'd otherwise show the same step twice. Progress (done=true) is
-// sticky on merge so a later pending duplicate can't regress an
-// already-checked item.
+// returns them as structured items. The grammar lives in
+// agent.ParseTodoItems so the progress panel and the runtime's end-of-turn
+// todo.md gate always agree on what is still open; see that function for
+// the conventions (- [ ] pending, - [x] done, - [-] cancelled, duplicate
+// text merged with progress kept).
 func parseTodoMarkdown(s string) []map[string]any {
-	out := []map[string]any{}
-	idx := map[string]int{}
-	for _, line := range strings.Split(s, "\n") {
-		trim := strings.TrimLeft(line, " \t")
-		if !strings.HasPrefix(trim, "- [") && !strings.HasPrefix(trim, "* [") {
-			continue
-		}
-		if len(trim) < 6 {
-			continue
-		}
-		box := trim[3]
-		rest := strings.TrimSpace(trim[5:])
-		if rest == "" {
-			continue
-		}
-		done := box == 'x' || box == 'X'
-		cancelled := box == '-' || box == '~' // [-] / [~] → cancelled or skipped
-		if i, ok := idx[rest]; ok {
-			if done {
-				out[i]["done"] = true
-			}
-			if cancelled {
-				out[i]["cancelled"] = true
-			}
-			continue
-		}
-		idx[rest] = len(out)
+	items := agent.ParseTodoItems(s)
+	out := make([]map[string]any, 0, len(items))
+	for _, it := range items {
 		item := map[string]any{
-			"text": rest,
-			"done": done,
+			"text": it.Text,
+			"done": it.Done,
 		}
-		if cancelled {
+		if it.Cancelled {
 			item["cancelled"] = true
 		}
 		out = append(out, item)

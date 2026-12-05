@@ -1349,6 +1349,8 @@ const zhCN: Record<string, string> = {
   "chat.unknownError": "未知错误",
   "chat.skillPending": "📝 {count} 个技能待审批：{names}。运行 `fluctio skill approve <名称>` 以激活。",
   "chat.reconnecting": "📡 网络波动，正在重连…（第 {attempt} 次）",
+  "chat.rateLimited": "⏳ 模型被限流，等待后自动重试…（第 {attempt} 次）",
+  "chat.todoClearHint": "归档并清除清单（隐藏进度面板）",
   "chat.clearHistory": "清除对话历史",
   "chat.undoTurn": "撤销上一轮",
   "chat.greeting": "有什么可以帮助你的？",

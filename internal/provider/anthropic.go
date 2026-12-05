@@ -732,14 +732,21 @@ func (p *AnthropicProvider) ChatStream(ctx context.Context, messages []Message, 
 							}
 						}
 					case "input_json_delta":
+						// Argument deltas and thinking stream before the
+						// first content chunk (a large tool call, an
+						// extended-thinking model): reported to the agent's
+						// first-token watchdog as activity, not a stall.
+						reader.Touch()
 						if bs, ok := blocks[cbd.Index]; ok {
 							bs.argsJSON.WriteString(cbd.Delta.PartialJSON)
 						}
 					case "thinking_delta":
+						reader.Touch()
 						if bs, ok := blocks[cbd.Index]; ok {
 							bs.thinking.WriteString(cbd.Delta.Thinking)
 						}
 					case "signature_delta":
+						reader.Touch()
 						if bs, ok := blocks[cbd.Index]; ok {
 							bs.signature = cbd.Delta.Signature
 						}

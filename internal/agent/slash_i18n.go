@@ -100,6 +100,12 @@ var slashTexts = map[string]slashEntry{
 		"⚠️ Model %s unreachable after %d attempts: %s. Diagnostics recorded; auto-retry may still recover this message.",
 		"⚠️ 模型 %s 连续 %d 次调用失败：%s。已记录诊断，自动重试仍可能恢复这条消息。",
 	},
+	"error.rate_limited": {
+		// %d is the number of CALLS (first + backoff retries), matching the
+		// "N calls failed" wording of error.unavailable — not the retry count.
+		"⚠️ Model %s is rate-limited (HTTP 429): %d calls in a row were throttled despite backoff. This is usually temporary — resend in a moment, or switch models to continue now.",
+		"⚠️ 模型 %s 被限流（HTTP 429）：退避后连续 %d 次调用仍被限流。通常是临时限制——稍后重新发送即可，或先切换模型继续。",
+	},
 	"error.plan_failed": {
 		"Sorry, I couldn't draft the plan — the model call failed.",
 		"抱歉，起草计划时失败了——模型调用出错。",

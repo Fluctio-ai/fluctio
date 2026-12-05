@@ -17,9 +17,9 @@ import (
 
 func TestClassifyToolError(t *testing.T) {
 	cases := []struct{ in, wantCat, wantHintSub string }{
-		{"exec: bash: executable file not found in %PATH%\n[Analyze...]", "env_missing", "替代"},
-		{"open /x/y: no such file or directory", "env_missing", "替代"},
-		{"'/bin/sh: foo: command not found'", "env_missing", "替代"},
+		{"exec: bash: executable file not found in %PATH%\n[Analyze...]", "env_missing", "pip install"},
+		{"open /x/y: no such file or directory", "env_missing", "核对路径"},
+		{"'/bin/sh: foo: command not found'", "env_missing", "替代命令"},
 		{"open /etc/shadow: permission denied", "permission", ""},
 		{"createfile access is denied", "permission", ""},
 		{"upstream_error: 503 Service busy", "external", "重试"},
@@ -580,7 +580,7 @@ func TestFirstTokenWatchdog(t *testing.T) {
 	t.Run("fires without first chunk", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		w := newFirstTokenWatchdog(5*time.Millisecond, cancel)
+		w := newFirstTokenWatchdog(5*time.Millisecond, cancel, nil)
 		defer w.stop()
 		<-ctx.Done()
 		if !w.fired.Load() {
@@ -590,7 +590,7 @@ func TestFirstTokenWatchdog(t *testing.T) {
 	t.Run("disarmed by first chunk", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		w := newFirstTokenWatchdog(20*time.Millisecond, cancel)
+		w := newFirstTokenWatchdog(20*time.Millisecond, cancel, nil)
 		w.mark()
 		time.Sleep(40 * time.Millisecond)
 		select {
@@ -605,7 +605,7 @@ func TestFirstTokenWatchdog(t *testing.T) {
 	t.Run("stop without chunk never fires", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		w := newFirstTokenWatchdog(10*time.Millisecond, cancel)
+		w := newFirstTokenWatchdog(10*time.Millisecond, cancel, nil)
 		w.stop()
 		time.Sleep(25 * time.Millisecond)
 		select {

@@ -1097,41 +1097,96 @@ func resolveFirstTokenStallDeadline() time.Duration {
 // body read errors out, the chunk channel closes, and the consumer's
 // stallFired check surfaces firstTokenStallError instead of the
 // context.Canceled the cancel would otherwise masquerade as.
+//
+// lastEvent (nil = unknown) reports when the provider last sent a
+// generation event that yields no chunk — thinking and tool-call argument
+// deltas are accumulated until Done. A thinking model or a large
+// write_file streams silently for minutes before the first content chunk;
+// killing that threw away work in progress and the retry ran into the
+// same wall. While such events keep coming the deadline is counted from
+// the latest one; a stream that never started generating still fires on
+// schedule.
 type firstTokenWatchdog struct {
-	got   atomic.Bool
-	fired atomic.Bool
-	timer *time.Timer
+	got       atomic.Bool
+	fired     atomic.Bool
+	stopped   atomic.Bool
+	deadline  time.Duration
+	cancel    context.CancelFunc
+	lastEvent func() time.Time
+	timer     *time.Timer
 }
 
-func newFirstTokenWatchdog(deadline time.Duration, cancel context.CancelFunc) *firstTokenWatchdog {
-	w := &firstTokenWatchdog{}
-	w.timer = time.AfterFunc(deadline, func() {
-		if !w.got.Load() {
-			w.fired.Store(true)
-			cancel()
-		}
-	})
+func newFirstTokenWatchdog(deadline time.Duration, cancel context.CancelFunc, lastEvent func() time.Time) *firstTokenWatchdog {
+	w := &firstTokenWatchdog{deadline: deadline, cancel: cancel, lastEvent: lastEvent}
+	w.timer = time.AfterFunc(deadline, w.check)
 	return w
+}
+
+// check runs whenever the timer expires: a stream with no generation for a
+// full deadline is dead; one still generating gets the timer re-armed from
+// its last event.
+func (w *firstTokenWatchdog) check() {
+	if w.stopped.Load() {
+		return
+	}
+	if w.lastEvent != nil {
+		if last := w.lastEvent(); !last.IsZero() {
+			if remaining := w.deadline - time.Since(last); remaining > 0 {
+				w.timer.Reset(remaining)
+				return
+			}
+		}
+	}
+	w.fired.Store(true)
+	w.cancel()
 }
 
 // mark records the first chunk and disarms the timer. Safe to call on
 // every chunk (only the first transition matters).
 func (w *firstTokenWatchdog) mark() {
+	w.stopped.Store(true)
 	w.got.Store(true)
 	w.timer.Stop()
 }
 
-func (w *firstTokenWatchdog) stop() { w.timer.Stop() }
+func (w *firstTokenWatchdog) stop() {
+	w.stopped.Store(true)
+	w.timer.Stop()
+}
+
+// stallErr is the error to return once the stream has closed and the
+// watchdog fired; nil otherwise. Read it BEFORE sr.Err(): the watchdog's
+// cancel makes the stream error read as context.Canceled, which the loop's
+// error path would swallow as a user Stop.
+func (w *firstTokenWatchdog) stallErr() error {
+	if !w.fired.Load() {
+		return nil
+	}
+	return &firstTokenStallError{waited: w.deadline}
+}
+
+// openWatchedStream opens one streaming call on a stream-scoped context
+// with the first-token watchdog armed, so every consumer that drains a
+// StreamReader directly gets the same stall protection — an unwatched
+// call parked a dead stream on its caller until the turn was cancelled.
+// The returned cancel ends only the stream; the caller defers it.
+func (a *Agent) openWatchedStream(ctx context.Context, prov provider.Provider, messages []provider.Message, tools []provider.Tool) (*provider.StreamReader, *firstTokenWatchdog, context.CancelFunc, error) {
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	sr, err := prov.ChatStream(streamCtx, messages, tools, a.model, a.maxTokens, a.temperature)
+	if err != nil {
+		cancelStream()
+		return nil, nil, nil, err
+	}
+	return sr, newFirstTokenWatchdog(firstTokenStallDeadline, cancelStream, sr.LastEvent), cancelStream, nil
+}
 
 func (a *Agent) streamChatToResponseWithOptions(ctx context.Context, messages []provider.Message, tools []provider.Tool, emitDeltas bool) (*provider.Response, error) {
 	start := time.Now()
 	msgCount := len(messages)
 	hasImg := requestHasImage(messages)
-	// Stream-scoped cancel so the stall watchdog (and only it) can abort
-	// the dead stream without touching the caller's turn ctx.
-	streamCtx, cancelStream := context.WithCancel(ctx)
-	defer cancelStream()
-	sr, err := a.provider.ChatStream(streamCtx, messages, tools, a.model, a.maxTokens, a.temperature)
+	// Stream-scoped cancel + first-token watchdog (see openWatchedStream):
+	// only the dead stream is aborted, never the caller's turn ctx.
+	sr, watchdog, cancelStream, err := a.openWatchedStream(ctx, a.provider, messages, tools)
 	if err != nil {
 		a.recordLLMCallDiag(ctx, time.Since(start), llmDiagInfo{
 			status: classifyCallError(err), httpStatus: extractHTTPStatus(err),
@@ -1139,7 +1194,7 @@ func (a *Agent) streamChatToResponseWithOptions(ctx context.Context, messages []
 		})
 		return nil, err
 	}
-	watchdog := newFirstTokenWatchdog(firstTokenStallDeadline, cancelStream)
+	defer cancelStream()
 	defer watchdog.stop()
 	var (
 		contentBuilder strings.Builder
@@ -1195,7 +1250,7 @@ func (a *Agent) streamChatToResponseWithOptions(ctx context.Context, messages []
 			status: "first_token_stall", errMsg: "no first chunk within " + firstTokenStallDeadline.String(),
 			msgCount: msgCount, hasImage: hasImg,
 		})
-		return nil, &firstTokenStallError{waited: firstTokenStallDeadline}
+		return nil, watchdog.stallErr()
 	}
 	if err := sr.Err(); err != nil {
 		a.recordLLMCallDiag(ctx, time.Since(start), llmDiagInfo{
@@ -3011,6 +3066,14 @@ func turnFailureNotice(lang, model string, err error) (string, string) {
 				return slashTf(lang, "error.auth", he.StatusCode), cat
 			}
 		}
+	case "retryable":
+		// A throttle that outlived its whole ladder reads differently from
+		// a generic failure: it is transient by nature and the count is
+		// the rate-limit tier's (calls, first one included), not the
+		// generic tier's.
+		if isRateLimit(err) {
+			return slashTf(lang, "error.rate_limited", model, rateLimitRetryAttempts, detail), cat
+		}
 	}
 	return slashTf(lang, "error.unavailable", model, llmRetryAttempts, detail), cat
 }
@@ -3084,6 +3147,39 @@ func (a *Agent) failTurn(ctx context.Context, sess *session.Session, lang string
 //
 // The label argument is used for structured logging (typically a.name).
 const llmRetryAttempts = 3
+
+// rateLimitRetryAttempts bounds the plain-429 tier (a per-minute rate
+// limit — quota-shaped 429s return before the ladder, see
+// classifyLLMError). The generic bounded tier gives a 429 three attempts
+// across seven seconds, which all land inside the same limited window:
+// a 2026-12-04 z.ai burst failed 22:36:53 / :55 / :37:00 and the turn
+// died while the limit was still a minute from clearing. Rate limits get
+// more attempts on a longer ladder; the wait only happens while the
+// provider is actively throttling, so a healthy call never pays for it.
+const rateLimitRetryAttempts = 5
+
+// rateLimitBackoff computes the rate-limit tier's delay: 2s doubling per
+// retry (2s, 4s, 8s, 16s) capped at 30s, with up to +50% jitter so the
+// agents parked on one shared limit do not all come back on the same tick
+// and re-trip it. A var so tests can shrink the sleeps.
+var rateLimitBackoff = func(attempt int) time.Duration {
+	d := 2 * time.Second
+	for i := 1; i < attempt; i++ {
+		d *= 2
+		if d >= 30*time.Second {
+			d = 30 * time.Second
+			break
+		}
+	}
+	return d + time.Duration(float64(d)*0.5*retryAfterJitter())
+}
+
+// isRateLimit reports whether err is a plain HTTP 429 (the transient
+// throttle). Quota-shaped 429s are weeded out by the caller first.
+func isRateLimit(err error) bool {
+	var he *provider.HTTPError
+	return errors.As(err, &he) && he.StatusCode == http.StatusTooManyRequests
+}
 
 // connRetryBackoff computes the unbounded tier's delay: 5s doubling,
 // capped at 60s. A var so tests can shrink the sleeps.
@@ -3168,9 +3264,14 @@ func llmRetry(ctx context.Context, label string, fn func(context.Context) (*prov
 		}
 
 		connection := category == "connection"
-		if !connection && attempt >= llmRetryAttempts {
+		rateLimited := !connection && isRateLimit(err)
+		attempts := llmRetryAttempts
+		if rateLimited {
+			attempts = rateLimitRetryAttempts
+		}
+		if !connection && attempt >= attempts {
 			slog.Error("LLM call failed after all retries",
-				"agent", label, "attempts", llmRetryAttempts, "error", err)
+				"agent", label, "attempts", attempts, "error", err)
 			return nil, err
 		}
 
@@ -3199,7 +3300,22 @@ func llmRetry(ctx context.Context, label string, fn func(context.Context) (*prov
 				}})
 			}
 		} else {
-			backoff = time.Duration(attempt*attempt) * time.Second // 1s, 4s, 9s
+			if rateLimited {
+				backoff = rateLimitBackoff(attempt)
+				if attempt >= 2 {
+					// Same pill as the connection tier, tagged with the
+					// cause so the UI can say "rate-limited" rather than
+					// "reconnecting"; the first retry's short wait stays
+					// silent.
+					emitEvent(ctx, ChatEvent{Type: "reconnecting", Data: map[string]any{
+						"attempt":   attempt,
+						"backoffMs": backoff.Milliseconds(),
+						"reason":    "rate_limit",
+					}})
+				}
+			} else {
+				backoff = time.Duration(attempt*attempt) * time.Second // 1s, 4s, 9s
+			}
 		}
 		slog.Warn("LLM call failed, retrying",
 			"agent", label, "attempt", attempt,
@@ -3330,6 +3446,18 @@ func persistPTLCompaction(sess *session.Session, compacted []provider.Message) {
 	}
 	if j == len(sessNow) {
 		return // no overlap — cannot anchor, refuse to guess
+	}
+	// The suffix walk stops at the first content mismatch, which can be a
+	// tool result compaction truncated — i.e. in the middle of a tool-call
+	// group. Keeping sessNow[j:] from there would start the retained tail
+	// with a tool reply whose assistant(tool_calls) sits on the summarized
+	// side, and every later request would be rejected for it. Back the
+	// anchor up to the assistant that heads the group so it stays intact.
+	for j > 0 && sessNow[j].Role == "tool" {
+		j--
+	}
+	if j == 0 {
+		return // the whole session is one tool group — nothing to anchor
 	}
 	merged := make([]provider.Message, 0, 1+len(sessNow)-j)
 	merged = append(merged, compacted[0]) // the [Conversation Summary] message
@@ -3789,6 +3917,12 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	// returning empty responses would burn every remaining iteration on
 	// nudges and the user would still get the error string at the end.
 	emptyRetried := false
+	// todoRounds counts the end-of-turn todo.md reconciliation rounds
+	// spent this turn (see enforceTodoGate).
+	todoRounds := 0
+	// todoCanEdit gates the reconciliation ask on the model actually
+	// holding edit_file this turn — a chat-only turn cannot tick anything.
+	todoCanEdit := !chatOnly && a.registry != nil && a.registry.GetFunc("edit_file") != nil
 
 	// replyParts accumulates every non-empty assistant text segment
 	// emitted across iterations (preamble lines before tool calls + the
@@ -4021,6 +4155,22 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 				messages = a.appendSteer(ctx, sess, messages, steer)
 				continue
 			}
+			// todo.md gate: a terminal checklist is archived by the
+			// runtime; one with open items sends the turn back for a
+			// reconciliation round (see enforceTodoGate). The answer the
+			// model just gave is already delivered and persisted — it rides
+			// along into the next call so the model reconciles on top of it
+			// instead of repeating it. Reconciliation needs edit_file to be
+			// offered on the next call: when this turn dropped tools (failed
+			// rounds, streak breaker) asking would only burn rounds.
+			if reminder := a.enforceTodoGate(ctx, chatterUID, todoRounds, todoCanEdit && toolOffered(callTools, "edit_file")); reminder != nil {
+				todoRounds++
+				if resp.Content != "" {
+					messages = append(messages, asst)
+				}
+				messages = append(messages, *reminder)
+				continue
+			}
 			emitEvent(ctx, ChatEvent{Type: "done"})
 			a.runPostTurn(ctx, msg, messages, messages[turnBase:], totalToolCalls, chatterMem)
 			return joinReplyParts(replyParts)
@@ -4068,20 +4218,12 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 			}
 			if consecutiveCount >= 3 {
 				slog.Warn("tool loop detected", "agent", a.name, "tool", tc.Function.Name)
-				warnMsg := provider.Message{
-					Role:    "system",
-					Content: "Loop detected: you called the same tool with the same arguments 3 times. Please try a different approach.",
-				}
-				sess.Append(warnMsg)
-				messages = append(messages, warnMsg)
 				loopDetected = true
 				break
 			}
 		}
 		if loopDetected {
-			// Pad the orphan tool_use before leaving the loop — see
-			// padLoopBreakOrphans for why the 400 otherwise eats the turn.
-			messages = padLoopBreakOrphans(sess, messages, resp.ToolCalls)
+			messages = breakOnLoopDetection(sess, messages, resp.ToolCalls)
 			break
 		}
 
@@ -4374,6 +4516,22 @@ func padLoopBreakOrphans(sess *session.Session, messages []provider.Message, cal
 	return messages
 }
 
+// breakOnLoopDetection records how a loop-detected round ends: every call
+// of the round gets a not-executed pad (see padLoopBreakOrphans), and only
+// then the loop-detected warning. The order is load-bearing — the warning
+// used to be appended between the assistant's tool_calls and the pads, and
+// strict chat APIs reject a tool reply that does not directly follow the
+// tool_calls it answers. Returns the live message list with both appended.
+func breakOnLoopDetection(sess *session.Session, messages []provider.Message, calls []provider.ToolCall) []provider.Message {
+	messages = padLoopBreakOrphans(sess, messages, calls)
+	warnMsg := provider.Message{
+		Role:    "system",
+		Content: "Loop detected: you called the same tool with the same arguments 3 times. Please try a different approach.",
+	}
+	sess.Append(warnMsg)
+	return append(messages, warnMsg)
+}
+
 // joinReplyParts joins accumulated assistant text segments with
 // channels.SplitMessageMarker so manager.dispatchOutbound can deliver
 // them as separate IM bubbles when AllowSplit is true. Channels
@@ -4434,6 +4592,19 @@ func firstNonEmptyLine(s string) string {
 		return line
 	}
 	return ""
+}
+
+// toolOffered reports whether name is in the tool list handed to the model
+// on one call. Tools can be dropped mid-turn (all-failed kill-switch, per-tool
+// streak breaker, forced final delivery), so "the agent has edit_file" is
+// not the same as "the model can call it now".
+func toolOffered(defs []provider.Tool, name string) bool {
+	for i := range defs {
+		if defs[i].Function.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 // hideTrippedTools removes any tool whose consecutive-failure streak has hit
@@ -4953,6 +5124,14 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 					return
 				}
 				sess.Append(msg)
+				// Runtime half of the todo.md lifecycle, archive only: a
+				// terminal checklist is snapshotted and cleared so the
+				// progress panel hides. No reconciliation round on this
+				// endpoint — its single stream can only carry one answer —
+				// so a list with open items is left as the record of what
+				// is not done. Runs after the chunks are sent so the
+				// caller's stream is not held back by the file writes.
+				a.archiveTodoIfTerminal(ctx, chatterUID)
 				// Fire PostTurn now that the assistant message is
 				// persisted. Auto-persist (memory.go) lives behind
 				// runPostTurn; without this call the streaming path
@@ -4990,20 +5169,12 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 			}
 			if consecutiveCount >= 3 {
 				slog.Warn("tool loop detected", "agent", a.name, "tool", tc.Function.Name)
-				warnMsg := provider.Message{
-					Role:    "system",
-					Content: "Loop detected: you called the same tool with the same arguments 3 times. Please try a different approach.",
-				}
-				sess.Append(warnMsg)
-				messages = append(messages, warnMsg)
 				loopDetected = true
 				break
 			}
 		}
 		if loopDetected {
-			// Pad the orphan tool_use before leaving the loop — see
-			// padLoopBreakOrphans for why the 400 otherwise eats the turn.
-			messages = padLoopBreakOrphans(sess, messages, resp.ToolCalls)
+			messages = breakOnLoopDetection(sess, messages, resp.ToolCalls)
 			break
 		}
 
@@ -5102,7 +5273,13 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 func (a *Agent) streamFinalDeliveryAfterCap(ctx context.Context, inboundMsg bus.InboundMessage, messages, newMsgs []provider.Message, sess *session.Session, toolCallCount int, chatterMem *Memory) *provider.StreamReader {
 	capMeta := iterationCapMetadata(a.maxToolIterations)
 	finalMessages := append(messages, capReachedNudge(a.maxToolIterations))
-	sr, err := a.provider.ChatStream(ctx, finalMessages, nil, a.model, a.maxTokens, a.temperature)
+	// Under the first-token watchdog: a stalled stream used to hold this
+	// final synthesis open until the client went away. It now closes with
+	// no content, and the empty-content fallback in the goroutine below
+	// is delivered instead. The watchdog outlives this function (the
+	// goroutine drains the stream), so it is stopped there, not deferred
+	// here.
+	sr, watchdog, cancelStream, err := a.openWatchedStream(ctx, a.provider, finalMessages, nil)
 	// 隐私恢复通道: 这条路径的 chunk 直发用户, 过恢复
 	// 后再转发。
 	if a.piiScrubEnabled {
@@ -5123,6 +5300,8 @@ func (a *Agent) streamFinalDeliveryAfterCap(ctx context.Context, inboundMsg bus.
 	outReader := provider.NewStreamReader(outCh)
 	go func() {
 		defer close(outCh)
+		defer watchdog.stop()
+		defer cancelStream()
 		var full strings.Builder
 		var thinking, thinkingSig string
 		var rawAssistant json.RawMessage
@@ -5132,6 +5311,7 @@ func (a *Agent) streamFinalDeliveryAfterCap(ctx context.Context, inboundMsg bus.
 			if !ok {
 				break
 			}
+			watchdog.mark()
 			if chunk.Content != "" {
 				full.WriteString(chunk.Content)
 			}
@@ -5217,17 +5397,80 @@ func extractToolMeta(result string) (string, map[string]any) {
 // the capture group is the raw path token.
 var writtenPathRE = regexp.MustCompile(`(?:to|→|->)\s+(\S+)`)
 
+// env_missing 的恢复提示按失败形态分开：缺命令和缺文件的修法不同，
+// 混成一句通用话会把模型引向错误的那条。实例（线上 2026-12-05）：模型用
+// 沙盒脚本把截图写到 /tmp/check.png，再让宿主侧的 vision 按同一路径读，
+// 得到 "no such file or directory"，随后照着"换替代命令"的提示空转。
+const (
+	// 缺命令 / 缺 Python 模块：补装优先。
+	hintMissingCommand = "执行环境里没有这个命令或模块。Python 包用 pip install 补装；系统命令若沙盒镜像未内置，就换已内置的替代命令（如 Windows 用 powershell 替代 bash），并在答复里说明缺的是什么；都不行再跳过该步并告知用户，或调 deliver_file 投递已有产物"
+	// 缺文件，路径不在沙盒临时目录：多半是路径本身不对。
+	hintMissingFile = "这个路径上没有文件。先核对路径是否写错；若文件是沙盒 exec 的脚本写出来的，注意写到 /tmp 等沙盒本地目录的产物，沙盒外的工具（vision、read_file 等）读不到——要让它们可读，请把文件写到 /workspace 下（exec 的当前目录就在其中），再以 /workspace/<相对路径> 引用；确实拿不到再跳过该步并告知用户，或调 deliver_file 投递已有产物"
+	// 缺文件，且路径在沙盒临时目录：文件系统不一致。
+	hintSandboxScratchFile = "找不到的文件在沙盒临时目录（/tmp 等）下：那是沙盒自己的文件系统，沙盒外的工具（vision、read_file 等）按同一路径读不到它。让脚本把产物写到 /workspace 下（exec 的当前目录就在其中），再以 /workspace/<相对路径> 引用后重试；确实拿不到再跳过该步并告知用户，或调 deliver_file 投递已有产物"
+)
+
+// sandboxScratchPathRE matches the scratch directories a sandboxed script
+// typically writes to (/tmp, /var/tmp, /dev/shm). They live in the sandbox's
+// own filesystem — only the workspace mount is shared with the host-side
+// tools. The leading delimiter keeps "/tmpfoo" and Windows drive paths out.
+var sandboxScratchPathRE = regexp.MustCompile(`(?:^|[\s"'(=])(?:/var/tmp|/dev/shm|/tmp)(?:/|\b)`)
+
+// shNotFoundRE matches the dash/ash form of a missing command
+// ("sh: 1: cupsfilter: not found"); bash's "command not found" is a plain
+// substring signal. Anchored on the shell prefix so an "HTTP 404: Not Found"
+// line stays in the external category.
+var shNotFoundRE = regexp.MustCompile(`\b(?:ba)?sh: (?:[^:\n]*: )?[^\s:]+: not found`)
+
+// missingCommand reports whether a lowercased failure text says a command or
+// Python module is not installed.
+func missingCommand(c string) bool {
+	return strings.Contains(c, "command not found") ||
+		strings.Contains(c, "executable file not found") ||
+		strings.Contains(c, "not recognized as an internal or external command") ||
+		strings.Contains(c, "no module named") ||
+		strings.Contains(c, "modulenotfounderror") ||
+		shNotFoundRE.MatchString(c)
+}
+
+// missingFile reports whether a lowercased failure text says a file does not
+// exist at the path it was opened with (Go/os and Python's errno text, plus
+// the two Windows messages os.Stat surfaces there).
+func missingFile(c string) bool {
+	return strings.Contains(c, "no such file") ||
+		strings.Contains(c, "cannot find the file specified") ||
+		strings.Contains(c, "cannot find the path specified")
+}
+
+// envMissingHint picks the recovery sentence(s) for the shapes present in
+// the failure text. A result carrying both (a script whose converter binary
+// is absent, then its output file) gets both, command first.
+func envMissingHint(content string) string {
+	c := strings.ToLower(content)
+	var parts []string
+	if missingCommand(c) {
+		parts = append(parts, hintMissingCommand)
+	}
+	if missingFile(c) {
+		if sandboxScratchPathRE.MatchString(content) {
+			parts = append(parts, hintSandboxScratchFile)
+		} else {
+			parts = append(parts, hintMissingFile)
+		}
+	}
+	if len(parts) < 2 {
+		return parts[0]
+	}
+	return parts[0] + " 另外：" + parts[1]
+}
+
 // classifyToolError 对失败的工具结果文本做分类 + recovery 提示。
 // 非失败文本（无 error 信号）返回 ("", "")。纯函数，便于测试。
 func classifyToolError(content string) (category, hint string) {
 	c := strings.ToLower(content)
 	switch {
-	case strings.Contains(c, "command not found") ||
-		strings.Contains(c, "no such file or directory") ||
-		strings.Contains(c, "executable file not found") ||
-		strings.Contains(c, "not recognized as an internal or external command") ||
-		strings.Contains(c, "no such file"):
-		return "env_missing", "依赖的命令/文件在当前环境缺失；可换替代命令（如 Windows 用 powershell 替代 bash）、跳过该步并告知用户，或调 deliver_file 投递已有产物"
+	case missingCommand(c) || missingFile(c):
+		return "env_missing", envMissingHint(content)
 	case strings.Contains(c, "permission denied") ||
 		strings.Contains(c, "access is denied") ||
 		strings.Contains(c, "access denied"):

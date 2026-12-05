@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState, useRef, useCallback, memo } from "react";
 import { useRouter, usePathname, useSearchParams } from "next/navigation";
 import { useAgentIdFromURL } from "@/hooks/use-agent-id";
 import { Button } from "@/components/ui/button";
-import { fileUrl, getAgent, getAgentSkills, getChatHistoryWithCursor, getChatSessions, getChatTodo, listAgentFiles, listProjects, renameChatSession, setChatSessionChatOnly, forkChatSession, sendChatStream, steerChat, stopChat, uploadAgentFiles, getSkills, type ChatHistoryMessage, type ChatStreamEvent, type SkillInfo, type TodoItem, type KnowledgeSource, type ToolResultMetadata } from "@/lib/api";
+import { clearChatTodo, fileUrl, getAgent, getAgentSkills, getChatHistoryWithCursor, getChatSessions, getChatTodo, listAgentFiles, listProjects, renameChatSession, setChatSessionChatOnly, forkChatSession, sendChatStream, steerChat, stopChat, uploadAgentFiles, getSkills, type ChatHistoryMessage, type ChatStreamEvent, type SkillInfo, type TodoItem, type KnowledgeSource, type ToolResultMetadata } from "@/lib/api";
 import { Bot, Send, Copy, Check, Pencil, Brain, BookOpen, Clock, CreditCard, Globe, Target, Wrench, Zap, ChevronDown, ChevronRight, X, File, FileText, Image as ImageIcon, FileCode, Music, Puzzle, SlidersHorizontal, ShieldCheck, Paperclip, Square, FolderOpen, GitBranch, RefreshCw, Eye, RotateCcw, ListChecks, Terminal, MessageCircle } from "lucide-react";
 import Link from "next/link";
 import { ChatMarkdown, knowledgeSourceLabel } from "@/components/chat-markdown";
@@ -767,7 +767,7 @@ export function ChatScreen() {
   // as a transient pill under the message list. State, not a message:
   // it must never persist into history. Any subsequent progress event
   // (content / tool call / done) clears it.
-  const [reconnecting, setReconnecting] = useState<null | { attempt?: number }>(null);
+  const [reconnecting, setReconnecting] = useState<null | { attempt?: number; reason?: string }>(null);
   // SSE terminal-offline state: EventSource auto-reconnects forever with
   // zero UI feedback, and a persistent 404 (session deleted) or dead
   // proxy just flaps silently. After repeated failed reconnects the
@@ -1195,8 +1195,10 @@ export function ChatScreen() {
           options?: { cmd: string; label_zh: string; label_en: string }[];
           // reconnecting fields — live-only (not persisted), so catch-up
           // never carries this; kept for shape parity with the POST path.
+          // reason is "rate_limit" when the model is being throttled.
           attempt?: number;
           backoffMs?: number;
+          reason?: "rate_limit" | string;
         };
       };
       try {
@@ -1240,12 +1242,12 @@ export function ChatScreen() {
             break;
           }
           case "reconnecting": {
-            // Unbounded connection-retry tier is riding out a network
-            // outage (attempt ≥ 2 — the 1st retry is usually a silent
-            // blip). Not persisted server-side, so this only ever fires
-            // live.
+            // Backend retry tier waiting out a failure (attempt ≥ 2 — the
+            // 1st retry is usually a silent blip): a network outage, or a
+            // model rate limit when reason === "rate_limit". Not persisted
+            // server-side, so this only ever fires live.
             claim();
-            setReconnecting({ attempt: data.data?.attempt });
+            setReconnecting({ attempt: data.data?.attempt, reason: data.data?.reason });
             break;
           }
           case "content": {
@@ -2345,6 +2347,28 @@ export function ChatScreen() {
     }
   }, [input, attachments, selectedAgent, sessionId, sending, isReadOnlyView, isReadOnlySafeSlashCommand, loadSessions, pathname, router, urlProjectId, chatOnly, thinkingEnabled]);
 
+  // Dismiss the progress checklist. The agent is asked to tick and archive
+  // todo.md itself (and the runtime reconciles it at end of turn), but a
+  // list can still be left with open items the user no longer tracks. The
+  // server archives it to a dated snapshot and clears the live file, so
+  // the panel hides without the user having to delete the file by hand.
+  const clearingTodoRef = useRef(false);
+  const handleClearTodo = useCallback(async () => {
+    if (!selectedAgent || !sessionId || clearingTodoRef.current) return;
+    clearingTodoRef.current = true;
+    try {
+      await clearChatTodo(selectedAgent, sessionId);
+      setTodoItems([]);
+    } catch {
+      // Offline or server error: re-read rather than assume it cleared.
+      getChatTodo(selectedAgent, sessionId)
+        .then((todo) => setTodoItems(todo.items))
+        .catch(() => {});
+    } finally {
+      clearingTodoRef.current = false;
+    }
+  }, [selectedAgent, sessionId]);
+
   const handleStop = useCallback(() => {
     // Ask the server to cancel the running turn first — aborting the
     // fetch alone no longer stops it (disconnects now deliberately let
@@ -2884,7 +2908,9 @@ export function ChatScreen() {
                 elements.push(
                   <div key="reconnecting-pill" className="flex justify-center my-3">
                     <span className="text-xs text-muted-foreground bg-muted/40 rounded-full px-3 py-1 animate-pulse">
-                      {t("chat.reconnecting", { attempt: reconnecting.attempt ?? "…" })}
+                      {t(reconnecting.reason === "rate_limit" ? "chat.rateLimited" : "chat.reconnecting", {
+                        attempt: reconnecting.attempt ?? "…",
+                      })}
                     </span>
                   </div>,
                 );
@@ -2940,7 +2966,13 @@ export function ChatScreen() {
             the completion state is seen before dismiss and a follow-up
             step (if any) still has room to appear. */}
         {!isEmpty && todoItems.length > 0 && (!todoItems.every((i) => i.done || i.cancelled) || sending) && (
-          <TodoPanel items={todoItems} active={sending} />
+          <TodoPanel
+            items={todoItems}
+            active={sending}
+            // Only while idle: mid-turn the agent owns todo.md (the
+            // runtime reconciles and archives it when the turn ends).
+            onClear={!sending && !isReadOnlyView ? handleClearTodo : undefined}
+          />
         )}
 
         {/* Input — right inset matches the messages' reserved scrollbar gutter

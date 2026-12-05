@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/fluctio-ai/fluctio/internal/httpclient"
@@ -276,11 +277,52 @@ type StreamChunk struct {
 type StreamReader struct {
 	ch  chan StreamChunk
 	err error
+
+	// lastEvent is when the provider last received a generation event
+	// that yields no chunk (Unix ns; 0 = none yet). Thinking and
+	// tool-call argument deltas are accumulated until Done, so a model
+	// can stream for minutes without one chunk moving — chunk silence
+	// alone cannot tell it from a dead stream, and the agent's
+	// first-token watchdog reads this instead. Written by the producer
+	// goroutine only. Keep-alive frames do NOT count: only evidence
+	// that generation has started does.
+	lastEvent atomic.Int64
+
+	// inner is the source stream when this reader republishes another
+	// reader's chunks (privacy restore wrappers). Activity is read
+	// through to it — the wrapper's own lastEvent only moves when a
+	// chunk passes, which is exactly what is missing while thinking.
+	inner *StreamReader
 }
 
 // NewStreamReader creates a new StreamReader with the given channel.
 func NewStreamReader(ch chan StreamChunk) *StreamReader {
 	return &StreamReader{ch: ch}
+}
+
+// Touch records that the provider sent a generation event (reasoning or
+// tool-call argument delta). Producer goroutine only.
+func (r *StreamReader) Touch() { r.lastEvent.Store(time.Now().UnixNano()) }
+
+// LastEvent reports when the provider last sent a generation event that
+// yielded no chunk; zero time if none has arrived.
+func (r *StreamReader) LastEvent() time.Time {
+	if r.inner != nil {
+		return r.inner.LastEvent()
+	}
+	if ns := r.lastEvent.Load(); ns != 0 {
+		return time.Unix(0, ns)
+	}
+	return time.Time{}
+}
+
+// ForwardActivityFrom makes LastEvent read through to src. For readers
+// that wrap another reader (privacy restore wrappers); call before the
+// first consumer read.
+func (r *StreamReader) ForwardActivityFrom(src *StreamReader) {
+	if src != nil && src != r {
+		r.inner = src
+	}
 }
 
 // Next returns the next chunk and whether more chunks are available.

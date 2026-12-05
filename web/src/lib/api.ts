@@ -957,6 +957,19 @@ export async function getChatTodo(agentId: string, sessionId: string): Promise<T
   };
 }
 
+// clearChatTodo is the progress panel's dismiss action: the server archives
+// the live todo.md to a dated snapshot and clears it, so a checklist the
+// agent never ticked stops pinning the panel without the user having to
+// delete the file by hand. Returns false on a transport/server error.
+export async function clearChatTodo(agentId: string, sessionId: string): Promise<boolean> {
+  if (!agentId || !sessionId) return false;
+  const res = await apiFetch(
+    `/api/chat/todo?agentId=${encodeURIComponent(agentId)}&sessionId=${encodeURIComponent(sessionId)}`,
+    { method: "DELETE" },
+  );
+  return res.ok;
+}
+
 export async function getChatHistory(agentId: string, sessionId: string): Promise<ChatHistoryMessage[]> {
   const res = await apiFetch(`/api/chat/history?agentId=${encodeURIComponent(agentId)}&sessionId=${encodeURIComponent(sessionId)}`);
   if (!res.ok) return [];
@@ -1380,11 +1393,13 @@ export interface ChatStreamEvent {
     count?: number;
     names?: string[];
     // reconnecting payload — only populated when type === "reconnecting".
-    // The backend's unbounded connection-retry tier riding out a network
-    // outage. Transient: these events are NOT persisted to session_events,
-    // so they arrive live-only with seq undefined.
+    // The backend's retry tier waiting out a failure: a network outage (the
+    // unbounded connection tier), or a model rate limit when reason is
+    // "rate_limit". Transient: these events are NOT persisted to
+    // session_events, so they arrive live-only with seq undefined.
     attempt?: number;
     backoffMs?: number;
+    reason?: "rate_limit" | string;
   };
 }
 
