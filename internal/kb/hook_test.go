@@ -96,6 +96,32 @@ func TestSoftClipUTF8BreaksAtPunctuation(t *testing.T) {
 	}
 }
 
+// TestMemoryRecallCarriesFetchPointer pins the pointer contract: an
+// injected [MEM] item and the synthetic memory_search result must both
+// carry the (session_key, segments) pointer the model needs to call
+// fetch_messages for the verbatim conversation.
+func TestMemoryRecallCarriesFetchPointer(t *testing.T) {
+	hits := []MemoryRecallHit{
+		{ID: 1, Topic: "学习计划", Summary: "摘要一", SessionKey: "s-1", Segments: [][2]int{{3, 5}, {9, 9}}},
+		{ID: 2, Topic: "无指针", Summary: "摘要二"},
+	}
+	block := renderMEMBlock(hits)
+	if !strings.Contains(block, "fetch_messages") {
+		t.Fatalf("[MEM] block missing fetch_messages instruction: %q", block)
+	}
+	if !strings.Contains(block, "[session_key=s-1 segments=3-5,9-9]") {
+		t.Fatalf("[MEM] block missing pointer: %q", block)
+	}
+	if strings.Contains(block, "[session_key= segments=") {
+		t.Fatalf("[MEM] block rendered an empty pointer: %q", block)
+	}
+
+	summary := buildMemoryResultSummary(hits)
+	if !strings.Contains(summary, "[session_key=s-1 segments=3-5,9-9]") {
+		t.Fatalf("synthetic memory_search result missing pointer: %q", summary)
+	}
+}
+
 // memLaneRecorder wires a memory lane that records every query it receives.
 type memLaneRecorder struct {
 	queries []string

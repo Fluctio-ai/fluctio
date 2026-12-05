@@ -71,6 +71,11 @@ type MemoryRecallHit struct {
 	ID      int64
 	Topic   string
 	Summary string
+	// SessionKey + Segments are the fetch_messages pointer back to the
+	// verbatim messages behind the summary. Empty → no pointer rendered
+	// (legacy producers / tests that only care about the summary).
+	SessionKey string
+	Segments   [][2]int
 }
 
 // MemoryAutoSearcher recalls conversation summaries for the memory lane.
@@ -534,7 +539,7 @@ func renderMEMBlock(hits []MemoryRecallHit) string {
 	var sb strings.Builder
 	sb.WriteString("[MEM] Memories recalled from past conversations with this user (summaries, not verbatim quotes). " +
 		memoryRecallDirective +
-		" If you need more memories or the full text of one, call memory_search / memory_fetch.\n\n")
+		" To read the exact messages behind an item, call fetch_messages with its session_key/segments pointer. If you need more memories, call memory_search.\n\n")
 	// Total budget on top of the per-item clip: even clipped, a large hit
 	// set can inject several KB into every qualifying turn. Stop at the
 	// budget (always keeping at least one hit) and tell the model how to
@@ -546,7 +551,11 @@ func renderMEMBlock(hits []MemoryRecallHit) string {
 		if len(content) > 300 {
 			content = softClipUTF8(content, 300) + "..."
 		}
-		item := fmt.Sprintf("--- [M%d] %s ---\n%s\n\n", i+1, h.Topic, content)
+		item := fmt.Sprintf("--- [M%d] %s ---\n%s\n", i+1, h.Topic, content)
+		if p := memoryPointer(h); p != "" {
+			item += p + "\n"
+		}
+		item += "\n"
 		if sb.Len()+len(item) > memInjectBudgetBytes && i > 0 {
 			fmt.Fprintf(&sb, "(+%d more memories not shown — call memory_search to see them.)\n", len(hits)-i)
 			break
@@ -554,6 +563,20 @@ func renderMEMBlock(hits []MemoryRecallHit) string {
 		sb.WriteString(item)
 	}
 	return sb.String()
+}
+
+// memoryPointer renders a hit's fetch_messages pointer, or "" when the
+// producer supplied none. Mirrors the (session_key, segments) shape
+// memory_search puts in its tool results.
+func memoryPointer(h MemoryRecallHit) string {
+	if h.SessionKey == "" || len(h.Segments) == 0 {
+		return ""
+	}
+	parts := make([]string, len(h.Segments))
+	for i, s := range h.Segments {
+		parts[i] = fmt.Sprintf("%d-%d", s[0], s[1])
+	}
+	return fmt.Sprintf("[session_key=%s segments=%s]", h.SessionKey, strings.Join(parts, ","))
 }
 
 // injectMEMContext inserts a [MEM]-prefixed context message carrying the
@@ -588,10 +611,14 @@ func buildMemoryResultSummary(hits []MemoryRecallHit) string {
 			content = softClipUTF8(content, 300) + "..."
 		}
 		fmt.Fprintf(&sb, "%d. **%s** — %s", i+1, h.Topic, content)
+		if p := memoryPointer(h); p != "" {
+			sb.WriteString(" " + p)
+		}
 		if i < len(hits)-1 {
 			sb.WriteString("\n")
 		}
 	}
+	sb.WriteString("\n\nTo read the exact messages behind an item, call fetch_messages with its pointer.")
 	return sb.String()
 }
 

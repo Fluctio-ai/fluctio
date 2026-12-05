@@ -26,6 +26,7 @@ func TestChatOnlyKeepsOnlyRecallTools(t *testing.T) {
 	// Spelled out rather than copied from chatOnlyRecallTools: the literal
 	// is the contract, so a renamed or dropped entry fails this test.
 	want := []string{
+		"fetch_messages",
 		"knowledgebase_search",
 		"knowledgebase_search_raw",
 		"memory_fetch",

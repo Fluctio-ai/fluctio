@@ -1023,7 +1023,7 @@ finding is the worst failure mode available to you.
 }
 
 var toolDisciplineContent = `# Tool Use
-Four failure modes that cost rounds:
+Five failure modes that cost rounds:
 
 0. **Check Skills before improvising a multi-tool pipeline.** Any
    request needing 3+ stitched-together tool calls (PDF/doc
@@ -1061,6 +1061,15 @@ Four failure modes that cost rounds:
    year" — emit ONE call this round, wait for the result, then emit
    the dependent call next round. Bundling dependent calls together
    in the same round hurts more than it saves.
+
+4. **Recalled memories are summaries, not quotes.** [MEM] injections and
+   memory_search results are distilled summaries; the verbatim
+   conversation lives behind each item's (session_key, segments)
+   pointer. When exact wording or surrounding detail matters — the user
+   asks "原话/具体怎么说的", or the summary is ambiguous — call
+   fetch_messages with that pointer. When memory_search returns a
+   compact id index, call memory_fetch first to get the pointer. Never
+   present summary phrasing as a verbatim quote.
 
 When a tool result fails (4xx/5xx, empty, error), the runtime appends
 "[Analyze the error above and try a different approach.]" — that

@@ -1608,6 +1608,7 @@ func popThinkingOff(params map[string]any) bool {
 var chatOnlyRecallTools = map[string]bool{
 	"memory_search":            true,
 	"memory_fetch":             true,
+	"fetch_messages":           true,
 	"knowledgebase_search":     true,
 	"knowledgebase_search_raw": true,
 }

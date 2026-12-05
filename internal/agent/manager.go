@@ -380,7 +380,19 @@ func (m *Manager) buildAgentWithSkillsCfg(rc config.ResolvedAgent, prov provider
 				}
 				out := make([]kb.MemoryRecallHit, 0, len(hits))
 				for _, h := range hits {
-					out = append(out, kb.MemoryRecallHit{ID: h.ID, Topic: h.Topic, Summary: h.Summary})
+					// Carry the fetch_messages pointer: the injected [MEM]
+					// block must be able to lead back to the verbatim
+					// conversation, not just the summary. Legacy rows fall
+					// back to the single seq range (same rule as
+					// memory_search's formatter).
+					segs := h.Segments
+					if len(segs) == 0 {
+						segs = [][2]int{{h.SeqStart, h.SeqEnd}}
+					}
+					out = append(out, kb.MemoryRecallHit{
+						ID: h.ID, Topic: h.Topic, Summary: h.Summary,
+						SessionKey: h.SessionKey, Segments: segs,
+					})
 				}
 				return out, nil
 			}
