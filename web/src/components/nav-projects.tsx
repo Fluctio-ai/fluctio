@@ -25,6 +25,35 @@ export const CHAT_DRAG_MIME = "application/x-fluctio-chat";
 // pagination — the trailing "More…" row links there.
 const MAX_SIDEBAR_SESSIONS = 10;
 
+// Background cron runs live on the internal "heartbeat" channel, so they
+// get their own sidebar group (NavHeartbeat) instead of mixing into the
+// user-facing Chats list.
+export function isHeartbeatSession(s: { channel?: string }): boolean {
+  return s.channel === "heartbeat";
+}
+
+// Dedupe rapid double-clicks on the same row — see the matching block in
+// nav-projects-list.tsx for the connection-pool starvation it prevents.
+// Shared by NavSessions and NavHeartbeat.
+function useNavigateOnce(): (target: string) => void {
+  const pathname = usePathname();
+  const router = useRouter();
+  const inFlightTargetRef = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    inFlightTargetRef.current = null;
+  }, [pathname]);
+  return React.useCallback(
+    (target: string) => {
+      const here =
+        pathname === target || pathname === target.replace(/\/$/, "");
+      if (here) return;
+      inFlightTargetRef.current = target;
+      router.push(target);
+    },
+    [pathname, router],
+  );
+}
+
 export interface SessionItem {
   id: string;
   title: string;
@@ -52,7 +81,6 @@ export function NavSessions({
   sessions: SessionItem[];
 }) {
   const pathname = usePathname();
-  const router = useRouter();
   // Drop-zone state for "drag a project chat back out into Chats".
   // The whole group acts as a target — we only highlight when the
   // drag carries a CHAT_DRAG_MIME payload AND the source chat is
@@ -68,25 +96,12 @@ export function NavSessions({
   // Dedupe rapid double-clicks on the same chat row — see the matching
   // block in nav-projects-list.tsx for the connection-pool starvation
   // it prevents. Hooks must come before the early-return.
-  const inFlightTargetRef = React.useRef<string | null>(null);
-  React.useEffect(() => {
-    inFlightTargetRef.current = null;
-  }, [pathname]);
-  const navigateOnce = React.useCallback(
-    (target: string) => {
-      const here =
-        pathname === target || pathname === target.replace(/\/$/, "");
-      if (here) return;
-      if (inFlightTargetRef.current === target) return;
-      inFlightTargetRef.current = target;
-      router.push(target);
-    },
-    [pathname, router],
-  );
+  const navigateOnce = useNavigateOnce();
 
   if (!agentId) return null;
 
   const chatBase = `/agents/${agentId}/chat/`;
+  const loose = sessions.filter((s) => !s.projectId && !isHeartbeatSession(s));
 
   // Any mutation (rename / delete) broadcasts so AppSidebar re-fetches and
   // the chat page (if open) also re-syncs its local sessions list.
@@ -158,8 +173,10 @@ export function NavSessions({
         >
           {/* Skip chats that belong to a project — they render nested
               under their project in NavProjectsList instead, so the flat
-              "Chats" section keeps showing only loose chats. */}
-          {sessions.filter((s) => !s.projectId).slice(0, MAX_SIDEBAR_SESSIONS).map((s) => {
+              "Chats" section keeps showing only loose chats. Background
+              cron chats (heartbeat channel) likewise live in the
+              NavHeartbeat group below. */}
+          {loose.slice(0, MAX_SIDEBAR_SESSIONS).map((s) => {
             const href = `${chatBase}${encodeURIComponent(s.id)}/`;
             // Path form: /agents/<aid>/chat/<sid>/. Match exactly so a
             // sibling chat doesn't light up just because pathname
@@ -176,7 +193,7 @@ export function NavSessions({
               />
             );
           })}
-          {sessions.length > MAX_SIDEBAR_SESSIONS && (
+          {loose.length > MAX_SIDEBAR_SESSIONS && (
             <SidebarMenuItem>
               <SidebarMenuButton
                 onClick={() => navigateOnce(`/agents/${agentId}/chats`)}
@@ -188,7 +205,7 @@ export function NavSessions({
               </SidebarMenuButton>
             </SidebarMenuItem>
           )}
-          {sessions.length === 0 && (
+          {loose.length === 0 && (
             <SidebarMenuItem>
               <div className="pl-4 pr-2 py-1.5 text-xs text-muted-foreground">
                 {t("sidebar.noChats")}
@@ -208,6 +225,92 @@ export function NavSessions({
 // (text/uri-list, Files, etc.) that happen to cross the sidebar.
 export function hasChatPayload(e: React.DragEvent): boolean {
   return Array.from(e.dataTransfer.types).includes(CHAT_DRAG_MIME);
+}
+
+// NavHeartbeat: sidebar group for background cron sessions (the internal
+// "heartbeat" channel). Display-only grouping — sessions keep their own
+// storage and workspace, nothing is shared like a project. Hidden
+// entirely while the agent has none, so the nav stays clean for agents
+// without scheduled jobs.
+export function NavHeartbeat({
+  agentId,
+  sessions,
+}: {
+  agentId: string | null;
+  sessions: SessionItem[];
+}) {
+  const pathname = usePathname();
+  const navigateOnce = useNavigateOnce();
+  const t = useT();
+  const [sectionCollapsed, setSectionCollapsed] = React.useState(false);
+
+  if (!agentId) return null;
+
+  const chatBase = `/agents/${agentId}/chat/`;
+  const hb = sessions.filter(
+    (s) => isHeartbeatSession(s) && !s.projectId,
+  );
+  if (hb.length === 0) return null;
+
+  const broadcastChange = () => {
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("fluctio:sessions-changed", {
+          detail: { agentId },
+        }),
+      );
+    }
+  };
+
+  return (
+    <SidebarGroup className="group-data-[collapsible=icon]:hidden">
+      <SidebarGroupLabel
+        onClick={() => setSectionCollapsed((c) => !c)}
+        className="cursor-pointer select-none hover:text-sidebar-foreground"
+      >
+        <ChevronRightIcon
+          className={
+            "mr-1 transition-transform " +
+            (sectionCollapsed ? "rotate-0" : "rotate-90")
+          }
+        />
+        {t("nav.group.backgroundTasks")}
+      </SidebarGroupLabel>
+      {!sectionCollapsed && (
+        <SidebarMenu>
+          {hb.slice(0, MAX_SIDEBAR_SESSIONS).map((s) => {
+            const href = `${chatBase}${encodeURIComponent(s.id)}/`;
+            const active =
+              pathname === href || pathname === href.replace(/\/$/, "");
+            return (
+              <SessionRow
+                key={s.id}
+                agentId={agentId}
+                session={s}
+                active={active}
+                onOpen={() => navigateOnce(href)}
+                onChanged={broadcastChange}
+              />
+            );
+          })}
+          {hb.length > MAX_SIDEBAR_SESSIONS && (
+            <SidebarMenuItem>
+              <SidebarMenuButton
+                onClick={() =>
+                  navigateOnce(`/agents/${agentId}/chats?tab=background`)
+                }
+                tooltip={t("sidebar.seeAllChats")}
+                className="text-muted-foreground pl-4"
+              >
+                <MoreHorizontal className="size-4" />
+                <span>{t("sidebar.seeAllChats")}</span>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+          )}
+        </SidebarMenu>
+      )}
+    </SidebarGroup>
+  );
 }
 
 function SessionRow({

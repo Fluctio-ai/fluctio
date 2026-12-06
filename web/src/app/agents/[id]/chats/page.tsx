@@ -10,6 +10,7 @@ import {
   Trash2,
   ChevronLeft,
   ChevronRight,
+  HeartPulseIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -49,6 +50,7 @@ import {
   deleteChatSession,
 } from "@/lib/api";
 import { ChannelIcon, channelLabel } from "@/components/channel-icon";
+import { isHeartbeatSession } from "@/components/nav-projects";
 import { useLocale, useT } from "@/lib/i18n";
 import { formatFullTime, formatListTime } from "@/lib/time";
 
@@ -78,6 +80,17 @@ export default function AgentChatsPage() {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [error, setError] = useState("");
   const [page, setPage] = useState(1);
+  // Two lists in one page: user-facing chats vs background cron chats
+  // (the internal "heartbeat" channel). Initial tab from the URL
+  // (?tab=background — the sidebar's "More…" link lands here). Read via
+  // window.location.search instead of useSearchParams so the static
+  // export doesn't demand a Suspense boundary.
+  const [tab, setTab] = useState<"chats" | "background">(() => {
+    if (typeof window === "undefined") return "chats";
+    return new URLSearchParams(window.location.search).get("tab") === "background"
+      ? "background"
+      : "chats";
+  });
   const [editTarget, setEditTarget] = useState<Session | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Session | null>(null);
 
@@ -109,12 +122,24 @@ export default function AgentChatsPage() {
     [sessions],
   );
 
-  const totalPages = Math.max(1, Math.ceil(sorted.length / PAGE_SIZE));
+  // Split the sorted list by the active tab so background cron chats
+  // (heartbeat channel) don't crowd out user conversations. Filter AFTER
+  // the sort — the pinned-first order applies within each tab.
+  const visible = useMemo(
+    () =>
+      sorted.filter((s) =>
+        tab === "background" ? isHeartbeatSession(s) : !isHeartbeatSession(s),
+      ),
+    [sorted, tab],
+  );
+
+  const totalPages = Math.max(1, Math.ceil(visible.length / PAGE_SIZE));
   // Clamp the page when sessions shrink below the previous count (e.g.
-  // after deleting the last row on the current page).
+  // after deleting the last row on the current page, or when the
+  // background tab holds fewer rows than the chats tab).
   const safePage = Math.min(page, totalPages);
   const pageStart = (safePage - 1) * PAGE_SIZE;
-  const pageRows = sorted.slice(pageStart, pageStart + PAGE_SIZE);
+  const pageRows = visible.slice(pageStart, pageStart + PAGE_SIZE);
 
   function broadcastChange() {
     if (typeof window !== "undefined") {
@@ -138,6 +163,30 @@ export default function AgentChatsPage() {
             {tt("agentChats.subtitle", { name: agentName || tt("agentChats.thisAgent") })}
           </p>
         </div>
+        <div className="flex items-center gap-0.5 rounded-md border border-border p-0.5">
+          <Button
+            variant="ghost"
+            size="sm"
+            className={tab === "chats" ? "bg-secondary text-secondary-foreground" : "text-muted-foreground"}
+            onClick={() => {
+              setTab("chats");
+              setPage(1);
+            }}
+          >
+            {tt("nav.chats")}
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            className={tab === "background" ? "bg-secondary text-secondary-foreground" : "text-muted-foreground"}
+            onClick={() => {
+              setTab("background");
+              setPage(1);
+            }}
+          >
+            {tt("nav.group.backgroundTasks")}
+          </Button>
+        </div>
       </div>
 
       {error && (
@@ -148,25 +197,31 @@ export default function AgentChatsPage() {
         </Card>
       )}
 
-      {sorted.length === 0 ? (
+      {visible.length === 0 ? (
         <div className="rounded-lg border border-border bg-card">
           <div className="flex flex-col items-center justify-center py-16">
             <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-primary/10 mb-4">
-              <MessagesSquare className="h-7 w-7 text-primary" />
+              {tab === "background" ? (
+                <HeartPulseIcon className="h-7 w-7 text-primary" />
+              ) : (
+                <MessagesSquare className="h-7 w-7 text-primary" />
+              )}
             </div>
             <p className="text-sm text-muted-foreground mb-1">
-              {tt("agentChats.noChats")}
+              {tab === "background" ? tt("agentChats.noBackground") : tt("agentChats.noChats")}
             </p>
             <p className="text-xs text-muted-foreground/60 mb-4">
-              {tt("agentChats.noChatsDesc")}
+              {tab === "background" ? tt("agentChats.noBackgroundDesc") : tt("agentChats.noChatsDesc")}
             </p>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => router.push(`/agents/${agentId}/chat/`)}
-            >
-              {tt("agentChats.startChat")}
-            </Button>
+            {tab === "chats" && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => router.push(`/agents/${agentId}/chat/`)}
+              >
+                {tt("agentChats.startChat")}
+              </Button>
+            )}
           </div>
         </div>
       ) : (
@@ -279,7 +334,7 @@ export default function AgentChatsPage() {
           {totalPages > 1 && (
             <div className="flex items-center justify-between text-sm">
               <span className="text-muted-foreground">
-                {tt("agentChats.range", { start: pageStart + 1, end: Math.min(pageStart + PAGE_SIZE, sorted.length), total: sorted.length })}
+                               {tt("agentChats.range", { start: pageStart + 1, end: Math.min(pageStart + PAGE_SIZE, visible.length), total: visible.length })}
               </span>
               <div className="flex items-center gap-1">
                 <Button

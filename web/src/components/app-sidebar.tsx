@@ -15,7 +15,7 @@ import {
 } from "@/components/ui/sidebar";
 import { AgentSwitcher, AgentSwitcherItem } from "@/components/team-switcher";
 import { NavMain, NavItem } from "@/components/nav-main";
-import { NavSessions, SessionItem } from "@/components/nav-projects";
+import { NavSessions, NavHeartbeat, SessionItem } from "@/components/nav-projects";
 import { NavKnowledge } from "@/components/nav-knowledge";
 import { NavProjectsList } from "@/components/nav-projects-list";
 import { NavUser } from "@/components/nav-user";
@@ -347,6 +347,7 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
           />
         )}
         <NavSessions agentId={activeAgentId} sessions={sessions} />
+        <NavHeartbeat agentId={activeAgentId} sessions={sessions} />
       </SidebarContent>
       <SidebarFooter>
         <SidebarMenu>
