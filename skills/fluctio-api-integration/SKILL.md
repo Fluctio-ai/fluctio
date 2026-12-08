@@ -101,7 +101,7 @@ Content-Type: application/json
 ## Implementation Checklist
 
 1. Add server-side Fluctio client configuration:
-   - base URL (including the agent: `http://host:18953/v1/{agentID}`)
+   - base URL (including the agent: `http://host:18953/v1/{agentID}`; `http://host:18953/{agentID}/v1` is an equivalent alias for clients that auto-append `/v1`)
    - API key
 2. Map upstream conversation IDs to deterministic `model` strings.
 3. Implement streaming SSE parsing for `/v1/chat/completions`.

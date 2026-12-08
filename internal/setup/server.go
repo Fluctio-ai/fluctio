@@ -764,7 +764,7 @@ func (s *Server) Run(ctx context.Context) error {
 	// IdleTimeout reaps keep-alive connections idle past 2 minutes.
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           perAgentV1Rewrite(mux),
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
@@ -785,6 +785,41 @@ func (s *Server) Run(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// perAgentV1Rewrite maps the ecosystem-conventional base_url form
+// /{agentID}/v1/chat/completions (many OpenAI-compatible clients
+// auto-append "/v1" to a bare base_url) onto the canonical
+// /v1/{agentID}/... routes, so both spellings address the same
+// endpoint. It exists as a pre-mux rewrite because a wildcard FIRST
+// segment cannot live on the same mux as the /api/ catch-all (agentID
+// could be "api" — the pattern sets intersect and ServeMux panics).
+// Only the two exact route shapes are rewritten; /api/*, /v1/*, /f/*,
+// /ws and SPA paths pass through untouched.
+func perAgentV1Rewrite(next http.Handler) http.Handler {
+	rewrite := func(p string) (string, bool) {
+		segs := strings.SplitN(strings.TrimPrefix(p, "/"), "/", 4)
+		if len(segs) < 3 || segs[1] != "v1" {
+			return p, false
+		}
+		switch segs[0] {
+		case "", "api", "v1", "ws", "f":
+			return p, false
+		}
+		if len(segs) == 4 && segs[2] == "chat" && segs[3] == "completions" {
+			return "/v1/" + segs[0] + "/chat/completions", true
+		}
+		if len(segs) == 3 && segs[2] == "models" {
+			return "/v1/" + segs[0] + "/models", true
+		}
+		return p, false
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if np, ok := rewrite(r.URL.Path); ok {
+			r.URL.Path = np
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // spaHandler serves the embedded Next.js UI with SPA-style fallback.
