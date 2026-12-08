@@ -324,10 +324,12 @@ func (s *KBStore) UpdateTodo(ctx context.Context, agentID, sourceID, content, st
 
 // ListTodos returns a todo list scoped to an agent. status="" returns every
 // status; status="active" returns pending+in_progress (the reminders working
-// set); any other value filters to that exact status. dueWithinHours>0 narrows
-// further to todos whose end_at is set and at or before now+window (due soon
-// or overdue), ordered by end_at ascending; otherwise ordered by updated_at
-// descending.
+// set); any other value filters to that exact status. Terminal todos
+// (done/cancelled) always sort behind the active working set regardless of
+// recency — the flat consumers (mobile client, knowledgebase_list_todos)
+// read the list top-down, so finished items must not bury open ones; within
+// a tier the order is end_at ascending when dueWithinHours narrows to a due
+// window (due soon or overdue first), otherwise updated_at descending.
 func (s *KBStore) ListTodos(ctx context.Context, agentID, status string, dueWithinHours int) ([]KBSource, error) {
 	var conditions []string
 	var args []interface{}
@@ -346,13 +348,17 @@ func (s *KBStore) ListTodos(ctx context.Context, agentID, status string, dueWith
 		conditions = append(conditions, fmt.Sprintf("status = %s", s.ph(n)))
 		args = append(args, status)
 	}
-	order := "updated_at DESC"
+	// Two-tier ordering: the working set (pending/in_progress) always comes
+	// before the terminal archive (done/cancelled), whichever secondary
+	// order applies.
+	tier := "CASE WHEN status IN ('pending', 'in_progress') THEN 0 ELSE 1 END"
+	order := tier + ", updated_at DESC"
 	if dueWithinHours > 0 {
 		n++
 		horizon := time.Now().UTC().Add(time.Duration(dueWithinHours) * time.Hour).Format(time.RFC3339)
 		conditions = append(conditions, fmt.Sprintf("end_at != '' AND end_at <= %s", s.ph(n)))
 		args = append(args, horizon)
-		order = "end_at ASC"
+		order = tier + ", end_at ASC"
 	}
 	q := fmt.Sprintf(`SELECT id, agent_id, title, source_type, source_ref, entry_count, total_chars, wiki_generated_at, created_at, updated_at,
 		type, status, start_at, end_at, reminded_at, wiki_dirty_at,

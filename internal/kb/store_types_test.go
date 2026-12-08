@@ -136,6 +136,46 @@ func TestListTodosDueWithin(t *testing.T) {
 	}
 }
 
+// TestListTodosActiveFirst checks the two-tier listing: a done todo sorts
+// behind open ones even when it is the most recently touched row — the old
+// updated_at DESC order floated finished items to the top of the flat list
+// the mobile client and knowledgebase_list_todos read.
+func TestListTodosActiveFirst(t *testing.T) {
+	db := setupKBVectorTestDB(t)
+	store := NewKBStore(db, "sqlite")
+	ctx := context.Background()
+	const agent = "agt_order"
+
+	firstID, err := store.SaveTodo(ctx, agent, "先建的旧任务", "pending", "", "")
+	if err != nil {
+		t.Fatalf("SaveTodo first: %v", err)
+	}
+	secondID, err := store.SaveTodo(ctx, agent, "后建的新任务", "pending", "", "")
+	if err != nil {
+		t.Fatalf("SaveTodo second: %v", err)
+	}
+
+	// Finish the FIRST todo last: it becomes the newest row, so a pure
+	// updated_at DESC would have put it on top.
+	if err := store.UpdateTodo(ctx, agent, firstID, "", "done", "", ""); err != nil {
+		t.Fatalf("UpdateTodo done: %v", err)
+	}
+
+	todos, err := store.ListTodos(ctx, agent, "", 0)
+	if err != nil {
+		t.Fatalf("ListTodos: %v", err)
+	}
+	if len(todos) != 2 {
+		t.Fatalf("ListTodos = %d rows, want 2", len(todos))
+	}
+	if todos[0].ID != secondID || todos[0].Status != "pending" {
+		t.Errorf("todos[0] = %s (%s), want open %s", todos[0].ID, todos[0].Status, secondID)
+	}
+	if todos[1].ID != firstID || todos[1].Status != "done" {
+		t.Errorf("todos[1] = %s (%s), want done %s last", todos[1].ID, todos[1].Status, firstID)
+	}
+}
+
 // TestListDueTodosAndMarkReminded verifies the reminders-sweep working set:
 // a todo due inside the window with empty reminded_at is returned; after
 // MarkTodoReminded it drops out; rescheduling via UpdateTodo resets
