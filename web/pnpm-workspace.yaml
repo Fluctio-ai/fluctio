@@ -12,7 +12,7 @@ ignoredBuiltDependencies:
 overrides:
   mermaid: ^11.16.1
   hono: ^4.13.11
-  dompurify: ^3.4.13
+  dompurify: ^3.5.0
   postcss: ^8.5.23
   fast-uri@3: ^3.1.9
   ip-address@10: 10.7.4
