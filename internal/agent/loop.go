@@ -2281,6 +2281,15 @@ func (a *Agent) ForkSession(sourceSessionKey string, forkSeq int) (string, error
 	return newKey, nil
 }
 
+// SessionExists reports whether a session row exists under the given
+// session_key. Exposed so the OpenAI endpoint can tell an internal
+// session key (pinned directly via InboundMessage.SessionKey) apart
+// from a caller-chosen conversation name (resolved through the api
+// channel triple).
+func (a *Agent) SessionExists(sessionKey string) bool {
+	return a.sessions.SessionExists(sessionKey)
+}
+
 // Rewind sentinels, mapped to HTTP statuses by the setup handler.
 var (
 	ErrRewindNotFound        = errors.New("rewind: session not found")

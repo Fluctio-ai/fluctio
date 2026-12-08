@@ -275,6 +275,14 @@ func (s *Server) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	// An existing session key (e.g. one copied out of the dashboard)
+	// pins the turn to that exact session so it continues instead of
+	// forking; anything else is a caller-chosen conversation name
+	// routed through the (api, "", chatID) triple, minting on first use.
+	sessionPin := ""
+	if ag.SessionExists(sessionKey) {
+		sessionPin = sessionKey
+	}
 
 	// Extract the last user message
 	var userText string
@@ -324,13 +332,14 @@ func (s *Server) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		channel = "api"
 	}
 	msg := bus.InboundMessage{
-		Channel:   channel,
-		ChatID:    sessionKey,
-		UserID:    "api-user",
-		Text:      userText,
-		PeerKind:  "dm",
-		Params:    req.Params,
-		PhotoURLs: req.inlineImageURLs(),
+		Channel:    channel,
+		ChatID:     sessionKey,
+		UserID:     "api-user",
+		Text:       userText,
+		PeerKind:   "dm",
+		Params:     req.Params,
+		PhotoURLs:  req.inlineImageURLs(),
+		SessionKey: sessionPin,
 	}
 
 	slog.Info("chat completion request",
