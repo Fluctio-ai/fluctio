@@ -456,22 +456,26 @@ func (s *Server) fullResponse(w http.ResponseWriter, reply, chatID, model string
 // conversation; everything else follows the lister's order (most
 // recent first). Capped at modelsListCap rows.
 //
-// The caller-facing handle is the ChatID of the api channel triple (the
-// model string the turn was addressed with), not the opaque internal
-// session_key minted per conversation — using the latter in a picker
-// would address a fresh (api, "", s-…) triple on the next turn and fork
-// instead of continuing. Other channels' sessions aren't reachable from
-// this surface, so they are not listed.
+// Channel-agnostic: every session of the agent is listed. The projected
+// id is whatever handle routes back to that exact session — api rows
+// surface their caller-chosen chat_id, every other row its session_key
+// (which the chat handler pins directly via InboundMessage.SessionKey,
+// so web/IM conversations are continuable from this API, not just
+// visible). owned_by carries the source channel for context.
 func buildModelsList(metas []store.SessionMeta) []modelEntry {
 	list := make([]modelEntry, 0, len(metas)+1)
 	list = append(list, modelEntry{ID: defaultSessionKey, Object: "model", OwnedBy: "fluctio"})
 	seen := map[string]bool{defaultSessionKey: true}
 	for _, m := range metas {
-		if m.Channel != "api" || m.ChatID == "" || seen[m.ChatID] {
+		id := m.Key
+		if m.Channel == "api" && m.ChatID != "" {
+			id = m.ChatID
+		}
+		if id == "" || seen[id] {
 			continue
 		}
-		seen[m.ChatID] = true
-		list = append(list, modelEntry{ID: m.ChatID, Object: "model", OwnedBy: "fluctio"})
+		seen[id] = true
+		list = append(list, modelEntry{ID: id, Object: "model", OwnedBy: m.Channel})
 		if len(list) >= modelsListCap {
 			break
 		}

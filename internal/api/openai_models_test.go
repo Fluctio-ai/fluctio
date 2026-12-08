@@ -46,10 +46,11 @@ func TestPerAgentRouteShapes(t *testing.T) {
 	}
 }
 
-// The model list is the OpenAI projection of the agent's sessions:
-// "default" always first, then api-channel conversations keyed by their
-// ChatID (the model string callers address) — internal opaque session
-// keys and other channels' rows are not listed. Capped at modelsListCap.
+// The model list is the OpenAI projection of the agent's sessions,
+// channel-agnostic: "default" always first, api rows surface their
+// caller-chosen chat_id, every other channel surfaces its session_key
+// (which the chat handler pins back to the exact session). Deduped,
+// capped at modelsListCap.
 func TestBuildModelsList(t *testing.T) {
 	mk := func(key, channel, chatID string) store.SessionMeta {
 		return store.SessionMeta{Key: key, Channel: channel, ChatID: chatID}
@@ -58,14 +59,25 @@ func TestBuildModelsList(t *testing.T) {
 	metas := []store.SessionMeta{
 		mk("s-1", "api", "default"), // dedupes with the constant
 		mk("s-2", "api", "app:conv1"),
-		mk("s-3", "web", "web-key"), // other channel → not listed
-		mk("s-4", "api", ""),        // no chatID → not listed
+		mk("s-3", "web", ""),          // web: key is the handle
+		mk("s-4", "qq", ""),           // IM: key is the handle
+		mk("s-5", "api", ""),          // no chatID → falls back to key
 	}
 	list := buildModelsList(metas)
-	if len(list) != 2 || list[0].ID != defaultSessionKey || list[1].ID != "app:conv1" {
-		t.Fatalf("list wrong: %+v", list)
+	if len(list) != 5 {
+		t.Fatalf("len = %d, want 5: %+v", len(list), list)
 	}
-	for _, e := range list {
+	want := []struct{ id, owned string }{
+		{defaultSessionKey, "fluctio"},
+		{"app:conv1", "api"},
+		{"s-3", "web"},
+		{"s-4", "qq"},
+		{"s-5", "api"},
+	}
+	for i, e := range list {
+		if e.ID != want[i].id || e.OwnedBy != want[i].owned {
+			t.Fatalf("row %d: got (%q,%q), want (%q,%q)", i, e.ID, e.OwnedBy, want[i].id, want[i].owned)
+		}
 		if e.Object != "model" {
 			t.Fatalf("entry %q: object = %q, want model", e.ID, e.Object)
 		}
