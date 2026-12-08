@@ -44,15 +44,26 @@ type UserSpaceView struct {
 // caller's key. Second return is false on any lookup failure.
 type UserLookupFn func(ctx context.Context, userID string) (*store.UserRecord, bool)
 
+// SessionListerFn lists an agent's session rows for the models endpoint.
+type SessionListerFn func(ctx context.Context, agentID string) ([]store.SessionMeta, error)
+
 // Server handles the OpenAI-compatible API and WebSocket gateway.
 type Server struct {
-	resolver     UserResolver
-	authResolver *auth.Resolver
-	gatewayCfg   *config.GatewayCfg
-	limiter      *rateLimiter
-	meter        usage.Meter
-	quotaStore   usage.QuotaStore
-	userLookup   UserLookupFn
+	resolver      UserResolver
+	authResolver  *auth.Resolver
+	gatewayCfg    *config.GatewayCfg
+	limiter       *rateLimiter
+	meter         usage.Meter
+	quotaStore    usage.QuotaStore
+	userLookup    UserLookupFn
+	sessionLister SessionListerFn
+}
+
+// SetSessionLister wires the sessions-table listing used by
+// /{agentID}/v1/models. Optional — without it the model list only
+// contains the always-present "default" entry.
+func (s *Server) SetSessionLister(fn SessionListerFn) {
+	s.sessionLister = fn
 }
 
 // SetUserLookup wires the users-table lookup used for app_user ownership
@@ -83,16 +94,25 @@ func NewServer(resolver UserResolver, authResolver *auth.Resolver, gatewayCfg *c
 	}
 }
 
-// RegisterRoutes registers API routes on the given mux.
+// RegisterRoutes registers API routes on the given mux. Chat is
+// per-agent: the agent is pinned by the URL path so a vanilla OpenAI
+// client only needs base_url + api_key (model = session). The agentID
+// sits *under* the literal /v1 prefix (base_url = .../v1/{agentID}) —
+// a wildcard FIRST segment would conflict with the setup mux's /api/
+// catch-all (agentID could be "api"), a literal one never intersects.
 func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/ws", s.HandleWebSocket)
 	mux.HandleFunc("OPTIONS /v1/", s.handleCORS)
 
 	getUserID := func(r *http.Request) string { return config.UserIDFromContext(r.Context()) }
 
+	// Models is the chat surface's conversation picker — it lives and
+	// dies with the chat endpoint, so they share one gate.
 	if s.gatewayCfg == nil || s.gatewayCfg.HTTP.Endpoints.ChatCompletions.Enabled {
-		mux.HandleFunc("POST /v1/chat/completions",
+		mux.HandleFunc("POST /v1/{agentID}/chat/completions",
 			s.authMiddleware(rateLimitMiddleware(s.limiter, getUserID, s.HandleChatCompletions)))
+		mux.HandleFunc("GET /v1/{agentID}/models",
+			s.authMiddleware(rateLimitMiddleware(s.limiter, getUserID, s.HandleListModels)))
 	}
 	if s.gatewayCfg == nil || s.gatewayCfg.HTTP.Endpoints.Agents.Enabled {
 		mux.HandleFunc("GET /v1/agents",
@@ -126,7 +146,7 @@ func (s *Server) RegisterAdminRoutes(mux *http.ServeMux) {}
 func (s *Server) handleCORS(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, x-fluctio-agent-id, x-fluctio-session-key")
+	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, x-fluctio-channel")
 	w.Header().Set("Access-Control-Max-Age", "86400")
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -170,7 +190,7 @@ func buildAgentList(space *UserSpaceView, ident auth.Identity) []map[string]stri
 			model = modelMap[ag.ID()]
 		}
 		agents = append(agents, map[string]string{
-			"id":    ag.Name(),
+			"id":    ag.ID(),
 			"name":  ag.Name(),
 			"model": model,
 		})

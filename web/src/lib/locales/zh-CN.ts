@@ -200,7 +200,7 @@ const zhCN: Record<string, string> = {
   "recallTuning.queryUnknown": "（未记录，升级前的事件）",
   "recallTuning.relevanceHint": "该条记忆与查询的余弦相似度",
   "settings.apiKeys": "API 密钥",
-  "apikeys.agentScopedDesc": "为该 agent 生成专属 API 密钥，持有者以 owner 身份调用 /v1/chat/completions。可随时吊销重生成。",
+  "apikeys.agentScopedDesc": "为该 agent 生成专属 API 密钥，持有者以 owner 身份调用 /{agentID}/v1/chat/completions。可随时吊销重生成。",
   "apikeys.create": "生成新密钥",
   "apikeys.copyNow": "复制密钥（仅此一次可见）",
   "apikeys.copyNowWarn": "关闭后不再显示，丢失需重新生成。",

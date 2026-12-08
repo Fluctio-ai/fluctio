@@ -10,9 +10,9 @@ Follow that document over guesses from existing dashboard code.
 
 Use `/v1/*` for upstream applications:
 
-- `POST /v1/chat/completions` for end-user chat.
-- `GET /v1/agents` to list agents accessible to the API key.
-- `POST /v1/users` to provision upstream end-users, or lazy-provision via chat.
+- `POST /v1/{agentID}/chat/completions` for end-user chat.
+- `GET /v1/{agentID}/models` to list an agent's sessions as OpenAI models.
+- `GET /v1/agents` to list agent IDs accessible to the API key.
 - `GET /v1/usage` for billing dashboards.
 - `PUT /v1/quota`, `GET /v1/quota`, `DELETE /v1/quota` for paid-plan limits.
 
@@ -26,9 +26,8 @@ Before writing integration code, identify:
 
 - Fluctio base URL.
 - API key, stored server-side only.
-- Agent ID.
-- Upstream stable user ID field.
-- Upstream conversation/session ID field.
+- Agent ID (`agt_...` — from `GET /v1/agents` or the dashboard).
+- Upstream stable conversation/session ID field.
 - Whether usage/quota billing must be wired.
 - Whether attachments/images must be supported.
 
@@ -37,22 +36,23 @@ through the upstream backend.
 
 ## Chat Contract
 
+Chat is per-agent: the agent is pinned by the URL path, and the OpenAI
+`model` field doubles as the session selector. No custom headers.
+
 Call:
 
 ```http
-POST /v1/chat/completions
+POST /v1/{agentID}/chat/completions
 Authorization: Bearer <FLUCTIO_API_KEY>
 Content-Type: application/json
-X-Fluctio-Session-Key: <deterministic-session-key>
 ```
 
 Body:
 
 ```json
 {
-  "agent_id": "agt_...",
+  "model": "myapp:user-42:conv-7",
   "stream": true,
-  "user": "upstream-user-id",
   "messages": [
     { "role": "user", "content": "..." }
   ],
@@ -62,37 +62,17 @@ Body:
 
 Rules:
 
-- `agent_id` selects the Fluctio agent. Body wins over
-  `X-Fluctio-Agent-ID`.
-- `user` is the upstream stable user ID. Body wins over
-  `X-Fluctio-End-User`.
-- `X-Fluctio-Session-Key` controls conversation history. Use a deterministic
-  key such as `<app>:<user-id>:<conversation-id>`.
+- The `{agentID}` path segment selects the Fluctio agent. Unknown or
+  out-of-scope agents answer `404`; agents are created in the dashboard
+  or via the CLI, not through this API.
+- `model` routes the turn to a persistent server-side session: the same
+  value = the same conversation. Unknown values are created on first
+  use; `""` maps to `default`. Only `[A-Za-z0-9._-]` are accepted.
 - `params` is per-turn structured context. It is shown to the agent but not
   persisted.
 - Use `images` or `imageUrls` for image URLs/data URLs intended for vision
   models.
 - Use `attachments` for general files, with optional `name`.
-
-## User Provisioning
-
-Either explicitly provision:
-
-```http
-POST /v1/users
-Authorization: Bearer <FLUCTIO_API_KEY>
-Content-Type: application/json
-
-{
-  "external_id": "upstream-user-id",
-  "display_name": "Optional Display Name"
-}
-```
-
-Or skip provisioning and pass `user` on every chat call. Fluctio will lazy
-create the app-user for that API key.
-
-Store the returned `user_id` if the upstream app needs usage/quota lookups.
 
 ## Usage And Quota
 
@@ -121,16 +101,13 @@ Content-Type: application/json
 ## Implementation Checklist
 
 1. Add server-side Fluctio client configuration:
-   - base URL
+   - base URL (including the agent: `http://host:18953/v1/{agentID}`)
    - API key
-   - agent ID
-2. Add or reuse upstream conversation IDs.
-3. Map upstream user IDs to Fluctio `user` or `/v1/users`.
-4. Implement streaming SSE parsing for `/v1/chat/completions`.
-5. Persist or derive `X-Fluctio-Session-Key` per conversation.
-6. Add attachment support only if the product UI needs it.
-7. Add `/v1/usage` and `/v1/quota` only if billing/paid limits are required.
-8. Handle OpenAI-style error objects:
+2. Map upstream conversation IDs to deterministic `model` strings.
+3. Implement streaming SSE parsing for `/v1/chat/completions`.
+4. Add attachment support only if the product UI needs it.
+5. Add `/v1/usage` and `/v1/quota` only if billing/paid limits are required.
+6. Handle OpenAI-style error objects:
    - `400` invalid request
    - `401` auth failure
    - `404` inaccessible agent
@@ -142,7 +119,6 @@ Content-Type: application/json
 - Do not call dashboard `/api/chat/stream` for upstream app chat unless you are
   embedding Fluctio's own dashboard semantics.
 - Do not put Fluctio API keys in frontend code.
-- Do not use email/display name as the stable Fluctio `user` value.
-- Do not reuse one session key across unrelated conversations.
+- Do not reuse one `model` (session) value across unrelated conversations.
 - Do not configure agents/providers/skills through `/v1`; use dashboard,
   `/api/*`, or CLI for admin workflows.

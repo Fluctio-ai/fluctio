@@ -200,7 +200,7 @@ const en: Record<string, string> = {
   "recallTuning.queryUnknown": "(not recorded; pre-upgrade event)",
   "recallTuning.relevanceHint": "Cosine similarity between this memory and the query",
   "settings.apiKeys": "API Keys",
-  "apikeys.agentScopedDesc": "Generate an agent-scoped API key. The holder calls /v1/chat/completions as the owner. Revoke anytime.",
+  "apikeys.agentScopedDesc": "Generate an agent-scoped API key. The holder calls /{agentID}/v1/chat/completions as the owner. Revoke anytime.",
   "apikeys.create": "Create new key",
   "apikeys.copyNow": "Copy key (shown once)",
   "apikeys.copyNowWarn": "Won't be shown again. Regenerate if lost.",

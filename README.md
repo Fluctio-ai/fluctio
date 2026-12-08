@@ -178,7 +178,7 @@ table and is edited through the dashboard or `fluctio agents config`.
 - **Web UI error report** (Settings → Diag): generate a deeper, no-PII LLM-layer report for an agent + session + window (default 3 days) — runs the owner's default agent over the same trajectory and renders a downloadable breakdown. Diagnostic data is retained on a separate sweep (`FLUCTIO_LLM_CALL_DIAG_RETENTION_HOURS`, default 72h; `0` disables).
 
 ### API
-- OpenAI-compatible `/v1/chat/completions` (streaming)
+- OpenAI-compatible `/v1/{agentID}/chat/completions` (streaming; `model` = session)
 - HTTP API reference: [`docs/upstream-api.md`](docs/upstream-api.md)
 - Web chat `/api/chat/stream` (SSE)
 - Live agent push via `/api/chat/subscribe` (SSE) — surfaces cron-fired and other async replies into the open chat panel without a refresh

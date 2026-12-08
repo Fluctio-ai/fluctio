@@ -11,26 +11,21 @@ import (
 	"github.com/fluctio-ai/fluctio/internal/agent"
 	"github.com/fluctio-ai/fluctio/internal/auth"
 	"github.com/fluctio-ai/fluctio/internal/bus"
+	"github.com/fluctio-ai/fluctio/internal/store"
 )
 
 // chatCompletionRequest mirrors the OpenAI chat completion request.
 //
-// User is OpenAI's standard "end-user identifier" field. When the
-// request authenticates with an api_key, a non-empty value triggers
-// rebinding the request identity to a fluctio app_user keyed on
-// (apikey_id, user) so sessions and agent_files partition per
-// end-user. Clients that prefer a header-only contract can use
-// X-Fluctio-End-User instead — both arrive at the same code path.
+// The agent (and its configured LLM model) is pinned by the URL path
+// (/{agentID}/v1/chat/completions), so Model is repurposed as the
+// session selector: a vanilla OpenAI client's model string doubles as
+// the conversation id. Unknown values are created on first use; ""
+// maps to the "default" session. The value is echoed back in the
+// response's model field.
 type chatCompletionRequest struct {
 	Model    string        `json:"model"`
 	Messages []chatMessage `json:"messages"`
 	Stream   *bool         `json:"stream,omitempty"`
-	User     string        `json:"user,omitempty"`
-	// AgentID is a fluctio extension: lets the caller pick the agent
-	// in the request body instead of (or in addition to) the
-	// `x-fluctio-agent-id` header. Body wins when both are set —
-	// matches the pattern used for `user`. Optional.
-	AgentID string `json:"agent_id,omitempty"`
 	// Params is a fluctio extension: a freeform structured-parameter
 	// blob the calling app submits alongside the chat. Rendered into
 	// a per-turn system message so the agent's LLM can honor it when
@@ -122,6 +117,11 @@ const maxChatCompletionsBody = 64 << 20 // 64 MiB
 // materialized into the workspace before the turn runs.
 const maxChatCompletionsAttachments = 32
 
+// defaultSessionKey is the session used when the OpenAI model field is
+// empty. It is also always the first entry of the /models list so
+// picker-only clients can always start a conversation.
+const defaultSessionKey = "default"
+
 type chatMessage struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
@@ -169,11 +169,11 @@ type completionUsage struct {
 	TotalTokens      int `json:"total_tokens"`
 }
 
-// safeSessionKey validates the client-supplied x-fluctio-session-key
-// header before it is used as a filesystem path segment (attachments
+// safeSessionKey validates the client-supplied session key (the OpenAI
+// model field) before it is used as a filesystem path segment (attachments
 // land under sessions/<key>/ in the agent workspace). Only
 // [A-Za-z0-9._-] are allowed, and "", ".." and keys longer than 128
-// bytes are rejected, so a crafted header cannot traverse out of the
+// bytes are rejected, so a crafted value cannot traverse out of the
 // workspace root. Local mirror of internal/agent's safeIDPart to avoid
 // cross-package coupling.
 func safeSessionKey(s string) (string, error) {
@@ -198,7 +198,31 @@ func safeSessionKey(s string) (string, error) {
 	return s, nil
 }
 
-// HandleChatCompletions handles POST /v1/chat/completions.
+// resolveAgentFromPath resolves the caller's user space (set by
+// authMiddleware) plus the agent pinned by the URL path — no fallback
+// to a default agent. Shared by the per-agent routes: a missing agent
+// and an agent outside the apikey's ACL answer the same 404 so the
+// response cannot leak the existence of out-of-scope agents (mirrors
+// /v1/agents filtering). It writes the error response itself and
+// returns nil when that happened.
+func (s *Server) resolveAgentFromPath(w http.ResponseWriter, r *http.Request) *agent.Agent {
+	space, err := s.userSpaceFor(r)
+	if err != nil {
+		writeUnauth(w, err.Error())
+		return nil
+	}
+	ag := space.Agents.AgentByID(r.PathValue("agentID"))
+	ident, hasIdent := auth.FromContext(r.Context())
+	if ag == nil || (hasIdent && !ident.CanAccessAgent(ag.ID())) {
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"error": map[string]string{"message": "agent not found", "type": "not_found_error"},
+		})
+		return nil
+	}
+	return ag
+}
+
+// HandleChatCompletions handles POST /v1/{agentID}/chat/completions.
 func (s *Server) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// Bound the request body: a caller (or compromised api_key) could
 	// otherwise stream an unbounded payload into memory.
@@ -231,57 +255,23 @@ func (s *Server) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Resolve the caller's user space (set by authMiddleware) and pick an
-	// agent out of it.
-	space, err := s.userSpaceFor(r)
-	if err != nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{
-			"error": map[string]string{"message": err.Error(), "type": "authentication_error"},
-		})
-		return
-	}
-
-	// Body field beats header — same precedence as `user`. Lets app
-	// callers send everything in one JSON without juggling headers.
-	agentID := r.Header.Get("x-fluctio-agent-id")
-	if req.AgentID != "" {
-		agentID = req.AgentID
-	}
-	ag := resolveAgent(space, agentID)
+	ag := s.resolveAgentFromPath(w, r)
 	if ag == nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{
-			"error": map[string]string{"message": "agent not found", "type": "not_found_error"},
-		})
-		return
-	}
-	// Apikey ACL gate. UserSpaceFor loads every agent the owner has,
-	// regardless of which subset this particular apikey is scoped to.
-	// Without this check a type=agent apikey scoped to one agent
-	// could pass `x-fluctio-agent-id: <sibling>` (or omit it and
-	// fall back to default / all[0]) and talk to any of the owner's
-	// agents. The /v1/agents listing already filters by
-	// CanAccessAgent — mirror that here so apikey scope is enforced
-	// uniformly. Use 404 (not 403) so the response is identical to
-	// the genuine "no such agent" case and the ACL doesn't leak the
-	// existence of out-of-scope agents.
-	if ident, ok := auth.FromContext(r.Context()); ok && !ident.CanAccessAgent(ag.ID()) {
-		writeJSON(w, http.StatusNotFound, map[string]any{
-			"error": map[string]string{"message": "agent not found", "type": "not_found_error"},
-		})
 		return
 	}
 
-	// Build session key from header
-	sessionKey := r.Header.Get("x-fluctio-session-key")
+	// Model doubles as the session selector (see chatCompletionRequest).
+	// The session key becomes a filesystem path segment when attachments
+	// materialize (sessions/<key>/ under the agent workspace), so a
+	// crafted model string like "../.." must never reach the write path
+	// — reject the request instead.
+	sessionKey := req.Model
 	if sessionKey == "" {
-		sessionKey = "api-" + fmt.Sprintf("%d", time.Now().UnixNano())
-	} else if _, err := safeSessionKey(sessionKey); err != nil {
-		// The session key becomes a filesystem path segment when
-		// attachments materialize (sessions/<key>/ under the agent
-		// workspace), so a crafted header like "../.." must never reach
-		// the write path — reject the request instead.
+		sessionKey = defaultSessionKey
+	}
+	if _, err := safeSessionKey(sessionKey); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
-			"error": map[string]string{"message": "invalid x-fluctio-session-key", "type": "invalid_request_error"},
+			"error": map[string]string{"message": fmt.Sprintf("invalid model (session key): %v", err), "type": "invalid_request_error"},
 		})
 		return
 	}
@@ -349,9 +339,12 @@ func (s *Server) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		"stream", req.Stream != nil && *req.Stream,
 	)
 
-	model := ag.Model()
-	if req.Model != "" {
-		model = req.Model
+	// Echo the caller's model string; when it was empty (session fell
+	// back to "default") report the agent's configured model so the
+	// response still names a real model.
+	model := req.Model
+	if model == "" {
+		model = ag.Model()
 	}
 	chatID := fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
 	now := time.Now().Unix()
@@ -449,26 +442,68 @@ func (s *Server) fullResponse(w http.ResponseWriter, reply, chatID, model string
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// resolveAgent picks an agent out of the caller's user space, preferring an
-// explicit agent ID from the x-fluctio-agent-id header and falling back to
-// the default / first agent. The fallback stays for OpenAI-compat clients
-// that pin stale ids — but it is logged, so "why is this hitting the wrong
-// agent" is answerable from the gateway log.
-func resolveAgent(space *UserSpaceView, agentID string) *agent.Agent {
-	mgr := space.Agents
-	if agentID != "" {
-		if ag := mgr.AgentByID(agentID); ag != nil {
-			return ag
+// buildModelsList maps session metadata to OpenAI model rows. "default"
+// is always first so picker-only clients can always start a
+// conversation; everything else follows the lister's order (most
+// recent first). Capped at modelsListCap rows.
+//
+// The caller-facing handle is the ChatID of the api channel triple (the
+// model string the turn was addressed with), not the opaque internal
+// session_key minted per conversation — using the latter in a picker
+// would address a fresh (api, "", s-…) triple on the next turn and fork
+// instead of continuing. Other channels' sessions aren't reachable from
+// this surface, so they are not listed.
+func buildModelsList(metas []store.SessionMeta) []modelEntry {
+	list := make([]modelEntry, 0, len(metas)+1)
+	list = append(list, modelEntry{ID: defaultSessionKey, Object: "model", OwnedBy: "fluctio"})
+	seen := map[string]bool{defaultSessionKey: true}
+	for _, m := range metas {
+		if m.Channel != "api" || m.ChatID == "" || seen[m.ChatID] {
+			continue
 		}
-		slog.Warn("openai endpoint: requested agent id not found, falling back to default",
-			"requested", agentID)
+		seen[m.ChatID] = true
+		list = append(list, modelEntry{ID: m.ChatID, Object: "model", OwnedBy: "fluctio"})
+		if len(list) >= modelsListCap {
+			break
+		}
 	}
-	if def := mgr.DefaultAgent(); def != nil {
-		return def
+	return list
+}
+
+// modelEntry is one row of the OpenAI model list.
+type modelEntry struct {
+	ID      string `json:"id"`
+	Object  string `json:"object"`
+	Created int64  `json:"created"`
+	OwnedBy string `json:"owned_by"`
+}
+
+// modelsListCap bounds the /models payload — sessions accumulate from
+// every channel (web, IM, cron), and a picker does not need history.
+const modelsListCap = 200
+
+// HandleListModels handles GET /v1/{agentID}/models. The "models" are
+// the agent's conversations (api-channel chat IDs, most recent first):
+// a vanilla OpenAI client's model picker doubles as the conversation
+// picker, and chat requests route req.Model back to the same session.
+// Unknown model values create the session on first chat, so the list
+// never blocks a new conversation — "default" is always present.
+func (s *Server) HandleListModels(w http.ResponseWriter, r *http.Request) {
+	ag := s.resolveAgentFromPath(w, r)
+	if ag == nil {
+		return
 	}
-	all := mgr.All()
-	if len(all) > 0 {
-		return all[0]
+	agentID := ag.ID()
+
+	var metas []store.SessionMeta
+	if s.sessionLister != nil {
+		var err error
+		if metas, err = s.sessionLister(r.Context(), agentID); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{
+				"error": map[string]string{"message": "list sessions: " + err.Error(), "type": "server_error"},
+			})
+			return
+		}
 	}
-	return nil
+	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": buildModelsList(metas)})
 }
