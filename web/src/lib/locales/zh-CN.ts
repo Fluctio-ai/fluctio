@@ -297,6 +297,12 @@ const zhCN: Record<string, string> = {
   // Chat screen
   "chat.placeholder": "输入消息…",
   "chat.send": "发送",
+  "chat.btw.button": "侧问",
+  "chat.btw.title": "侧问（不打断主对话）",
+  "chat.btw.placeholder": "趁回答生成时，顺便问点什么…",
+  "chat.btw.ask": "提问",
+  "chat.btw.running": "思考中…",
+  "chat.btw.conflict": "已有侧问在进行中",
   "chat.stop": "停止",
   "chat.regenerate": "重新生成",
   "chat.copy": "复制",

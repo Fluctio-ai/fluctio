@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState, useRef, useCallback, memo } from "react";
 import { useRouter, usePathname, useSearchParams } from "next/navigation";
 import { useAgentIdFromURL } from "@/hooks/use-agent-id";
 import { Button } from "@/components/ui/button";
-import { clearChatTodo, fileUrl, getAgent, getAgentSkills, getChatHistoryWithCursor, getChatSessions, getChatTodo, listAgentFiles, listProjects, renameChatSession, setChatSessionChatOnly, forkChatSession, rewindChatSession, supportsRewind, sendChatStream, steerChat, stopChat, uploadAgentFiles, getSkills, type ChatHistoryMessage, type ChatStreamEvent, type SkillInfo, type TodoItem, type KnowledgeSource, type ToolResultMetadata } from "@/lib/api";
+import { clearChatTodo, fileUrl, getAgent, getAgentSkills, getChatHistoryWithCursor, getChatSessions, getChatTodo, listAgentFiles, listProjects, renameChatSession, setChatSessionChatOnly, forkChatSession, rewindChatSession, supportsRewind, sendChatStream, steerChat, stopChat, btwChat, uploadAgentFiles, getSkills, type ChatHistoryMessage, type ChatStreamEvent, type SkillInfo, type TodoItem, type KnowledgeSource, type ToolResultMetadata } from "@/lib/api";
 import { Bot, Send, Copy, Check, Pencil, Brain, BookOpen, Clock, CreditCard, Globe, Target, Wrench, Zap, ChevronDown, ChevronRight, X, File, FileText, Image as ImageIcon, FileCode, Music, Puzzle, SlidersHorizontal, ShieldCheck, Paperclip, Square, FolderOpen, GitBranch, RefreshCw, Eye, RotateCcw, ListChecks, Terminal, MessageCircle } from "lucide-react";
 import Link from "next/link";
 import { ChatMarkdown, knowledgeSourceLabel } from "@/components/chat-markdown";
@@ -1845,15 +1845,59 @@ export function ChatScreen() {
     };
   }, [selectedAgent, sessionId, urlProjectId]);
 
-  // loadMoreOlder pulls one older page of history when the user scrolls
-  // to the top of the message list — reverse-infinite scroll. Prepends
-  // the rebuilt messages, then restores the scroll position by the
+  // fetchOlderPage pulls one older page of history with the shared
+  // cursor chain (before: earliestSeqRef) and prepends the rebuilt
+  // messages. Single pagination primitive for both consumers — the
+  // scroll-up reverse-infinite scroll and the #seq-N deep-link walk —
+  // so the stale-response guard, cursor advance, and window anchoring
+  // live in exactly one place. Returns true when the page made
+  // progress (messages were prepended).
+  const fetchOlderPage = useCallback(async (): Promise<boolean> => {
+    if (loadingMoreRef.current) return false;
+    if (!hasMoreRef.current) return false;
+    if (!selectedAgent || !sessionId) return false;
+    loadingMoreRef.current = true;
+    setLoadingOlder(true);
+    try {
+      const { history, earliestSeq, hasMore } = await getChatHistoryWithCursor(
+        selectedAgent,
+        sessionId,
+        { before: earliestSeqRef.current, limit: HISTORY_PAGE },
+      );
+      // Stale-response guard: the user may have switched sessions while
+      // this page was in flight — the closure's selectedAgent/sessionId
+      // are the ORIGIN session, and prepending its history into the
+      // newly viewed session's list was the reported cross-session
+      // pollution. Compare against the live refs.
+      if (viewedSessionRef.current !== sessionId || viewedAgentRef.current !== selectedAgent) return false;
+      if (!history || history.length === 0) {
+        hasMoreRef.current = false;
+        return false;
+      }
+      const built = buildChatMessages(history);
+      setMessages((prev) => [...built, ...prev]);
+      // Anchor the render window so the prepended page is actually
+      // visible: in auto-tail mode the window would otherwise slide
+      // forward with the array and the user would never see the
+      // older history they just asked for.
+      setRenderFrom((r) => r ?? autoFromRef.current);
+      earliestSeqRef.current = earliestSeq;
+      hasMoreRef.current = hasMore;
+      return true;
+    } catch {
+      // Leave the page as-is; the caller can retry.
+      return false;
+    } finally {
+      loadingMoreRef.current = false;
+      setLoadingOlder(false);
+    }
+  }, [selectedAgent, sessionId]);
+
+  // loadMoreOlder triggers fetchOlderPage when the user scrolls to the
+  // top of the message list, then restores the scroll position by the
   // height the new page added; without that compensation the viewport
   // snaps to the new top and the user loses their reading place.
   const loadMoreOlder = useCallback(() => {
-    if (loadingMoreRef.current) return;
-    if (!hasMoreRef.current) return;
-    if (!selectedAgent || !sessionId) return;
     const el = messagesScrollRef.current;
     const prevScrollHeight = el ? el.scrollHeight : 0;
     const prevScrollTop = el ? el.scrollTop : 0;
@@ -1861,29 +1905,9 @@ export function ChatScreen() {
     // auto-scroll effect would otherwise fight the position restore.
     const wasStick = stickToBottomRef.current;
     stickToBottomRef.current = false;
-    loadingMoreRef.current = true;
-    setLoadingOlder(true);
-    getChatHistoryWithCursor(selectedAgent, sessionId, { before: earliestSeqRef.current, limit: HISTORY_PAGE })
-      .then(({ history, earliestSeq, hasMore }) => {
-        // Stale-response guard: the user may have switched sessions while
-        // this page was in flight — the closure's selectedAgent/sessionId
-        // are the ORIGIN session, and prepending its history into the
-        // newly viewed session's list was the reported cross-session
-        // pollution. Compare against the live refs.
-        if (viewedSessionRef.current !== sessionId || viewedAgentRef.current !== selectedAgent) return;
-        if (!history || history.length === 0) {
-          hasMoreRef.current = false;
-          return;
-        }
-        const built = buildChatMessages(history);
-        setMessages((prev) => [...built, ...prev]);
-        // Anchor the render window so the prepended page is actually
-        // visible: in auto-tail mode the window would otherwise slide
-        // forward with the array and the user would never see the
-        // older history they just asked for.
-        setRenderFrom((r) => r ?? autoFromRef.current);
-        earliestSeqRef.current = earliestSeq;
-        hasMoreRef.current = hasMore;
+    void fetchOlderPage()
+      .then((madeProgress) => {
+        if (!madeProgress) return;
         // The list grew upward by (newHeight − prevHeight); push
         // scrollTop down by that delta so the same content stays under
         // the cursor. rAF so the DOM has the new height by then.
@@ -1893,13 +1917,10 @@ export function ChatScreen() {
           el2.scrollTop = prevScrollTop + (el2.scrollHeight - prevScrollHeight);
         });
       })
-      .catch(() => { /* leave the page as-is; the user can retry */ })
       .finally(() => {
-        loadingMoreRef.current = false;
-        setLoadingOlder(false);
         stickToBottomRef.current = wasStick;
       });
-  }, [selectedAgent, sessionId]);
+  }, [fetchOlderPage]);
 
   // syncNewer is the bottom-of-list mirror of loadMoreOlder: when the
   // user scrolls back to the bottom after reading history, ask the
@@ -1995,34 +2016,12 @@ export function ChatScreen() {
     // expand it to the full list so the poll below can find the node.
     setRenderFrom(0);
     stickToBottomRef.current = false;
-    const agent = selectedAgent;
-    const sid = sessionId;
     let cancelled = false;
     let tries = 0;
-    // One older page per tick, same cursor chain as loadMoreOlder; the
-    // shared loadingMoreRef serializes against user scroll-up fetches.
+    // One older page per tick, via the shared fetchOlderPage primitive
+    // (cursor chain, stale guard, and prepend live there).
     const fetchTowardTarget = async () => {
-      if (loadingMoreRef.current) return;
-      loadingMoreRef.current = true;
-      setLoadingOlder(true);
-      try {
-        const res = await getChatHistoryWithCursor(agent, sid, { before: earliestSeqRef.current, limit: HISTORY_PAGE });
-        if (cancelled || viewedSessionRef.current !== sid || viewedAgentRef.current !== agent) return;
-        if (!res.history || res.history.length === 0) {
-          hasMoreRef.current = false;
-          return;
-        }
-        const built = buildChatMessages(res.history);
-        setMessages((prev) => [...built, ...prev]);
-        setRenderFrom(0);
-        earliestSeqRef.current = res.earliestSeq;
-        hasMoreRef.current = res.hasMore;
-        tries = 0; // page made progress — restart the give-up countdown
-      } catch { /* the poll retries while tries allow */ }
-      finally {
-        loadingMoreRef.current = false;
-        setLoadingOlder(false);
-      }
+      if (await fetchOlderPage()) tries = 0; // page made progress — restart the give-up countdown
     };
     const iv = setInterval(() => {
       if (cancelled) return;
@@ -2038,11 +2037,10 @@ export function ChatScreen() {
       // ends — the poll then either finds the node or times out quietly.
       if (subscribeSinceRef.current < 0) return;
       if (earliestSeqRef.current <= targetSeq || !hasMoreRef.current) return;
-      if (loadingMoreRef.current) return;
       void fetchTowardTarget();
     }, 200);
     return () => { cancelled = true; clearInterval(iv); };
-  }, [sessionId, selectedAgent]);
+  }, [sessionId, selectedAgent, fetchOlderPage]);
 
   // Watch the scroll container so we know whether to keep auto-scrolling
   // as new content arrives. 64px slack absorbs streaming jitter — without
@@ -3121,6 +3119,15 @@ export function ChatScreen() {
           />
         )}
 
+        {/* Side question (/btw): available only while the main turn is
+            streaming. Keyed by session so switching sessions rebuilds the
+            panel from scratch — a stale answer can never be mistaken for
+            context of the newly opened session. The component owns its
+            own state; no effect syncing needed. */}
+        {sending && !isReadOnlyView && Boolean(sessionId) && (
+          <BtwPanel key={sessionId} agentId={selectedAgent} sessionId={sessionId} />
+        )}
+
         {/* Input — right inset matches the messages' reserved scrollbar gutter
             (6px) so the composer's edges line up with the message rows above. */}
         <div className="shrink-0 pl-4 pr-[calc(1rem+6px)] pb-6 pt-2">
@@ -3547,6 +3554,125 @@ export function ChatScreen() {
           }}
         />
       )}
+    </div>
+  );
+}
+
+interface BtwPanelProps {
+  agentId: string;
+  sessionId: string;
+}
+
+/** Side question (/btw) panel, mounted only while the main turn streams.
+ *  The question is answered against the session's committed history by a
+ *  server-side subagent loop — nothing touches the main conversation, and
+ *  closing the tab cancels the request. Owns all of its state so the
+ *  parent needs no effect syncing; the parent's key={sessionId} rebuilds
+ *  it per session. */
+function BtwPanel({ agentId, sessionId }: BtwPanelProps) {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const [question, setQuestion] = useState("");
+  const [answer, setAnswer] = useState("");
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState("");
+  const ctrlRef = useRef<AbortController | null>(null);
+
+  // Abort the in-flight side question on unmount (session switch / turn
+  // end): the response is attached to the request context server-side, so
+  // dropping the connection is what stops the token burn.
+  useEffect(() => () => { ctrlRef.current?.abort(); }, []);
+
+  const ask = useCallback(async () => {
+    const q = question.trim();
+    if (!q || running) return;
+    const ctrl = new AbortController();
+    ctrlRef.current = ctrl;
+    setQuestion("");
+    setError("");
+    setAnswer("");
+    setRunning(true);
+    try {
+      await btwChat(agentId, sessionId, q, (delta) => {
+        if (ctrl.signal.aborted) return;
+        setAnswer((prev) => prev + delta);
+      }, ctrl.signal);
+    } catch (err) {
+      if (ctrl.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
+      const msg = err instanceof Error ? err.message : "unknown error";
+      setError(msg === "conflict" ? t("chat.btw.conflict") : msg);
+    } finally {
+      if (ctrlRef.current === ctrl) ctrlRef.current = null;
+      if (!ctrl.signal.aborted) setRunning(false);
+    }
+  }, [question, agentId, sessionId, running, t]);
+
+  const close = useCallback(() => {
+    ctrlRef.current?.abort();
+    ctrlRef.current = null;
+    setOpen(false);
+    setError("");
+    setRunning(false);
+  }, []);
+
+  if (!open) {
+    return (
+      <div className="flex justify-center pb-1">
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          className="rounded-full border px-3 py-1 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
+        >
+          {t("chat.btw.button")}
+        </button>
+      </div>
+    );
+  }
+  return (
+    <div className="mb-2 rounded-lg border border-border bg-card/60 p-3">
+      <div className="mb-2 flex items-center justify-between">
+        <span className="text-xs font-medium text-muted-foreground">{t("chat.btw.title")}</span>
+        <button
+          type="button"
+          onClick={close}
+          className="text-xs text-muted-foreground hover:text-foreground"
+          aria-label={t("common.close")}
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+      {answer && (
+        <div className="mb-2 max-h-48 overflow-y-auto whitespace-pre-wrap text-sm">{answer}</div>
+      )}
+      {running && !answer && (
+        <div className="mb-2 text-xs text-muted-foreground">{t("chat.btw.running")}</div>
+      )}
+      {error && (
+        <div className="mb-2 text-xs text-destructive">{error}</div>
+      )}
+      <div className="flex items-center gap-2">
+        <input
+          value={question}
+          onChange={(e) => setQuestion(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              ask();
+            }
+          }}
+          placeholder={t("chat.btw.placeholder")}
+          className="h-8 flex-1 rounded-md border border-border bg-transparent px-2 text-sm outline-none placeholder:text-muted-foreground focus:border-primary/50"
+          disabled={running}
+        />
+        <button
+          type="button"
+          onClick={ask}
+          disabled={running || !question.trim()}
+          className="rounded-md border px-2 py-1 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground disabled:opacity-50"
+        >
+          {t("chat.btw.ask")}
+        </button>
+      </div>
     </div>
   );
 }

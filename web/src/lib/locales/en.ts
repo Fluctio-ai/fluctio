@@ -297,6 +297,12 @@ const en: Record<string, string> = {
   // Chat screen
   "chat.placeholder": "Type a message…",
   "chat.send": "Send",
+  "chat.btw.button": "Side question",
+  "chat.btw.title": "Side question (won't interrupt the main turn)",
+  "chat.btw.placeholder": "Ask something on the side while the answer generates…",
+  "chat.btw.ask": "Ask",
+  "chat.btw.running": "Thinking…",
+  "chat.btw.conflict": "A side question is already running",
   "chat.stop": "Stop",
   "chat.regenerate": "Regenerate",
   "chat.copy": "Copy",

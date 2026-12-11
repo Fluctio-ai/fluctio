@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/fluctio-ai/fluctio/internal/sandbox"
 	"github.com/fluctio-ai/fluctio/internal/skills"
@@ -17,6 +19,11 @@ import (
 
 type readFileArgs struct {
 	Path string `json:"path"`
+	// Offset is the 1-based line number to start reading from (default 1);
+	// Limit caps how many lines one call returns. Both optional — a plain
+	// read of a small file ignores them entirely.
+	Offset int `json:"offset,omitempty"`
+	Limit  int `json:"limit,omitempty"`
 }
 
 type writeFileArgs struct {
@@ -353,20 +360,36 @@ func (r *Registry) rootForPath(path string) string {
 	if !strings.ContainsRune(clean, filepath.Separator) && systemFiles[clean] {
 		return r.systemRoot
 	}
-	return r.userRoot
+	return r.bindState().userRoot
 }
 
-func registerFile(r *Registry) {
-	r.Register("read_file", "Read the contents of a file", map[string]interface{}{
+// readFileToolSchema is the JSON schema for read_file, shared by the host
+// and sandboxed registrations so both advertise the same offset/limit
+// windowing contract (the sandboxed variant must accept offset/limit too,
+// or its executor fallback silently ignores them).
+func readFileToolSchema(pathDesc string) map[string]interface{} {
+	return map[string]interface{}{
 		"type": "object",
 		"properties": map[string]interface{}{
 			"path": map[string]interface{}{
 				"type":        "string",
-				"description": "File path (relative to your working directory or absolute)",
+				"description": pathDesc,
+			},
+			"offset": map[string]interface{}{
+				"type":        "integer",
+				"description": "1-based line number to start from. Use it to continue a large file: the result tells you the offset to pass next.",
+			},
+			"limit": map[string]interface{}{
+				"type":        "integer",
+				"description": "Maximum number of lines to return in this call.",
 			},
 		},
 		"required": []string{"path"},
-	}, makeReadFile(r))
+	}
+}
+
+func registerFile(r *Registry) {
+	r.Register("read_file", "Read the contents of a file", readFileToolSchema("File path (relative to your working directory or absolute)"), makeReadFile(r))
 
 	r.RegisterWithEffect("write_file", "Write content to a file (creates directories as needed)", map[string]interface{}{
 		"type": "object",
@@ -498,18 +521,97 @@ func binaryRefusal(path string, size int) string {
 // transcripts) belongs in exec, not the context window.
 const maxReadFileBytes = 32 * 1024
 
-// truncateReadFileResult returns the file content, capping it to
-// maxReadFileBytes and appending a hint when truncation happened. Used at
-// every read_file return site so neither the host nor the sandbox variant
-// can dump an oversized result into the LLM context.
-func truncateReadFileResult(path string, data []byte) string {
-	if len(data) <= maxReadFileBytes {
+// truncateReadFileResult returns the file content with the caller's line
+// window (offset/limit) applied, capped to maxReadFileBytes, appending a
+// pointer when either cut happened. offset is 1-based; limit caps lines.
+// Used at every read_file return site so neither the host nor the sandbox
+// variant can dump an oversized result into the LLM context.
+func truncateReadFileResult(path string, data []byte, offset, limit int) string {
+	if len(data) <= maxReadFileBytes && offset <= 1 && limit <= 0 {
 		return string(data)
 	}
-	return string(data[:maxReadFileBytes]) + fmt.Sprintf(
-		"\n\n[... file truncated: showing the first %d bytes of %d total. Reading the rest via read_file would overflow the model's context and yield an empty response. Process the full file with `exec` instead — e.g. `head -c 65536 %s`, `wc -l %s`, or a python/node script that streams it.]",
-		maxReadFileBytes, len(data), path, path,
-	)
+	// Line accounting without materializing the whole file as a []string:
+	// a trailing single "\n" is not a line of its own (matching the old
+	// strings.TrimSuffix+Split behavior), and an empty payload counts as
+	// one (empty) line.
+	trimmed := bytes.TrimSuffix(data, []byte("\n"))
+	total := bytes.Count(trimmed, []byte("\n")) + 1
+	start := offset
+	if start < 1 {
+		start = 1
+	}
+	if start > total {
+		return fmt.Sprintf("[read_file: offset %d is past the last line (%d total) of %s]", offset, total, path)
+	}
+	// Overflow-safe window end: total-(start-1) can never exceed total, so
+	// a limit of math.MaxInt simply fails the comparison and leaves
+	// end=total instead of overflowing start-1+limit.
+	end := total
+	if limit > 0 && limit < total-(start-1) {
+		end = start - 1 + limit
+	}
+	// Single pass locates the start line's first byte and the end line's
+	// terminating newline (or EOF for the last line). No per-line slicing
+	// of the full file is retained — window is a subslice of trimmed.
+	startByte := 0
+	endByte := len(trimmed)
+	nl := 0
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] != '\n' {
+			continue
+		}
+		nl++
+		if nl == start-1 {
+			startByte = i + 1
+		}
+		if nl == end {
+			endByte = i
+			break
+		}
+	}
+	window := trimmed[startByte:endByte]
+	capped := false
+	if len(window) > maxReadFileBytes {
+		window = cutAtRuneBoundary(window, maxReadFileBytes)
+		capped = true
+	}
+	body := string(window)
+	var note string
+	switch {
+	case capped:
+		note = fmt.Sprintf(
+			"\n\n[... file truncated: the %d-byte read cap was hit inside lines %d-%d of %d total. Re-call read_file on %s with a narrower offset/limit window, or process the full file with `exec` — e.g. `head -c 65536 %s`, `wc -l %s`, or a script that streams it.]",
+			maxReadFileBytes, start, end, total, path, path, path)
+	case end < total:
+		note = fmt.Sprintf(
+			"\n\n[... showing lines %d-%d of %d total. Re-call read_file on %s with offset=%d to continue.]",
+			start, end, total, path, end+1)
+	case start > 1:
+		note = fmt.Sprintf(
+			"\n\n[... showing lines %d-%d of %d total (end of file).]",
+			start, end, total)
+	}
+	return body + note
+}
+
+// cutAtRuneBoundary caps b to max bytes without splitting a UTF-8 rune:
+// the cut backs off until the tail decodes as a complete rune. A literal
+// U+FFFD sitting exactly at the boundary is misread as a broken encoding
+// and dropped (harmless — one replacement character).
+func cutAtRuneBoundary(b []byte, max int) []byte {
+	if len(b) <= max {
+		return b
+	}
+	cut := b[:max]
+	for len(cut) > 0 {
+		if r, _ := utf8.DecodeLastRune(cut); r != utf8.RuneError {
+			break
+		}
+		// The tail is a truncated multi-byte rune or a dangling lead
+		// byte: back off one byte and re-decode.
+		cut = cut[:len(cut)-1]
+	}
+	return cut
 }
 
 func makeReadFile(r *Registry) ToolFunc {
@@ -549,7 +651,7 @@ func makeReadFile(r *Registry) ToolFunc {
 			if looksBinary(data) {
 				return binaryRefusal(args.Path, len(data)), nil
 			}
-			return truncateReadFileResult(args.Path, data), nil
+			return truncateReadFileResult(args.Path, data, args.Offset, args.Limit), nil
 		}
 
 		// Identity file reads always go through the durable store first
@@ -562,7 +664,7 @@ func makeReadFile(r *Registry) ToolFunc {
 		if r.systemFileStore != nil && r.agentID != "" && basenameIsSystemFile(args.Path) {
 			name := filepath.Base(filepath.Clean(args.Path))
 			if data, err := r.readSystemFileForUser(ctx, r.systemFileUserID(name), name); err == nil {
-				return truncateReadFileResult(args.Path, data), nil
+				return truncateReadFileResult(args.Path, data, args.Offset, args.Limit), nil
 			}
 			// Store miss: try the agent's systemRoot on disk directly,
 			// bypassing resolvePathSandboxed. systemRoot is the agent
@@ -577,7 +679,7 @@ func makeReadFile(r *Registry) ToolFunc {
 			// system prompt.
 			if r.systemRoot != "" {
 				if data, err := os.ReadFile(filepath.Join(r.systemRoot, name)); err == nil {
-					return truncateReadFileResult(args.Path, data), nil
+					return truncateReadFileResult(args.Path, data, args.Offset, args.Limit), nil
 				}
 			}
 			return "", nil
@@ -605,7 +707,7 @@ func makeReadFile(r *Registry) ToolFunc {
 		if looksBinary(data) {
 			return binaryRefusal(args.Path, len(data)), nil
 		}
-		return truncateReadFileResult(args.Path, data), nil
+		return truncateReadFileResult(args.Path, data, args.Offset, args.Limit), nil
 	}
 }
 
@@ -865,13 +967,14 @@ func makeListDir(r *Registry) ToolFunc {
 		// path sits under args.Path's prefix. "." lists the chat's own
 		// workspace; ".." (project chats) lists the project-shared root.
 		if r.workspaceStore != nil && r.agentID != "" && r.isWorkspacePath(args.Path) {
-			lp, lid := r.projectID, r.scopeSessionID()
+			st := r.bindState()
+			lp, lid := st.projectID, st.scopeSessionID()
 			prefix := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(args.Path)), "./")
 			switch {
 			case prefix == "" || prefix == ".":
 				prefix = ""
-			case prefix == ".." && r.projectID != "" && r.scopeSessionID() != "" && !r.codingRootScope:
-				lp, lid, prefix = r.projectID, "", ""
+			case prefix == ".." && st.projectID != "" && st.scopeSessionID() != "" && !st.codingRootScope:
+				lp, lid, prefix = st.projectID, "", ""
 			default:
 				sp, spErr := r.wsScope(args.Path)
 				if spErr != nil {
@@ -957,29 +1060,21 @@ func makeListDir(r *Registry) ToolFunc {
 // dev server serves the sandbox /workspace root and envd resolves a bare
 // path against $HOME, not /workspace.
 func (r *Registry) mirrorCodingWriteToSandbox(ctx context.Context, path, content string) {
-	if r.codingSubdir == "" || r.executor == nil {
+	st := r.bindState()
+	if st.codingSubdir == "" || st.executor == nil {
 		return
 	}
-	if _, ok := r.executor.(sandbox.RemoteWorkspace); !ok {
+	if _, ok := st.executor.(sandbox.RemoteWorkspace); !ok {
 		return
 	}
 	dest := "/workspace/" + strings.TrimPrefix(filepath.ToSlash(filepath.Clean(path)), "/")
-	if _, err := r.executor.WriteFile(ctx, dest, content); err != nil {
+	if _, err := st.executor.WriteFile(ctx, dest, content); err != nil {
 		slog.Warn("coding preview mirror to sandbox failed", "path", dest, "err", err)
 	}
 }
 
 func registerSandboxedFile(r *Registry, ex sandbox.Executor) {
-	r.Register("read_file", "Read the contents of a file", map[string]interface{}{
-		"type": "object",
-		"properties": map[string]interface{}{
-			"path": map[string]interface{}{
-				"type":        "string",
-				"description": "File path (identity file, workspace-relative, or absolute inside the sandbox)",
-			},
-		},
-		"required": []string{"path"},
-	}, func(ctx context.Context, rawArgs json.RawMessage) (string, error) {
+	r.Register("read_file", "Read the contents of a file", readFileToolSchema("File path (identity file, workspace-relative, or absolute inside the sandbox)"), func(ctx context.Context, rawArgs json.RawMessage) (string, error) {
 		var args readFileArgs
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return "", fmt.Errorf("parse args: %w", err)
@@ -1003,7 +1098,7 @@ func registerSandboxedFile(r *Registry, ex sandbox.Executor) {
 		if r.systemFileStore != nil && r.agentID != "" && basenameIsSystemFile(args.Path) {
 			name := filepath.Base(filepath.Clean(args.Path))
 			if data, err := r.readSystemFileForUser(ctx, r.systemFileUserID(name), name); err == nil {
-				return truncateReadFileResult(args.Path, data), nil
+				return truncateReadFileResult(args.Path, data, args.Offset, args.Limit), nil
 			}
 			return "", nil // miss → treat as unset (fresh agent)
 		}
@@ -1021,7 +1116,7 @@ func registerSandboxedFile(r *Registry, ex sandbox.Executor) {
 					if looksBinary(data) {
 						return binaryRefusal(args.Path, len(data)), nil
 					}
-					return truncateReadFileResult(args.Path, data), nil
+					return truncateReadFileResult(args.Path, data, args.Offset, args.Limit), nil
 				}
 			}
 			// Fall through to sandbox on store miss so a freshly-written
@@ -1030,25 +1125,31 @@ func registerSandboxedFile(r *Registry, ex sandbox.Executor) {
 			// sandboxPath — the sandbox mounts the project root for project
 			// chats, so the chat's own files live under /workspace/<sid>/.
 			out, err := ex.ReadFile(ctx, sp.sandboxPath)
-			if err == nil && looksBinary([]byte(out)) {
+			if err != nil {
+				return MetaSandboxPrefix + out, err
+			}
+			if looksBinary([]byte(out)) {
 				return binaryRefusal(args.Path, len(out)), nil
 			}
-			return MetaSandboxPrefix + out, err
+			return MetaSandboxPrefix + truncateReadFileResult(args.Path, []byte(out), args.Offset, args.Limit), nil
 		case RouteSkillStore:
 			full := filepath.Join(r.skillRoot(), filepath.Clean(args.Path))
 			if data, err := os.ReadFile(full); err == nil {
 				if looksBinary(data) {
 					return binaryRefusal(args.Path, len(data)), nil
 				}
-				return truncateReadFileResult(args.Path, data), nil
+				return truncateReadFileResult(args.Path, data, args.Offset, args.Limit), nil
 			}
 			// Fall through to sandbox so pre-mounted skills under
 			// /skills/<name>/ inside the container are still reachable.
 			out, err := ex.ReadFile(ctx, args.Path)
-			if err == nil && looksBinary([]byte(out)) {
+			if err != nil {
+				return MetaSandboxPrefix + out, err
+			}
+			if looksBinary([]byte(out)) {
 				return binaryRefusal(args.Path, len(out)), nil
 			}
-			return MetaSandboxPrefix + out, err
+			return MetaSandboxPrefix + truncateReadFileResult(args.Path, []byte(out), args.Offset, args.Limit), nil
 		case RouteHostFS:
 			full, ok := hostHomePath(args.Path)
 			if !ok {
@@ -1061,15 +1162,18 @@ func registerSandboxedFile(r *Registry, ex sandbox.Executor) {
 			if looksBinary(data) {
 				return binaryRefusal(args.Path, len(data)), nil
 			}
-			return truncateReadFileResult(args.Path, data), nil
+			return truncateReadFileResult(args.Path, data, args.Offset, args.Limit), nil
 		case RouteRefuseSuggestSandbox:
 			return "", fmt.Errorf("%s", errSandboxRequiredMessage)
 		default: // RouteSandbox (and RouteSystemStore handled above out-of-band)
 			out, err := ex.ReadFile(ctx, args.Path)
-			if err == nil && looksBinary([]byte(out)) {
+			if err != nil {
+				return MetaSandboxPrefix + out, err
+			}
+			if looksBinary([]byte(out)) {
 				return binaryRefusal(args.Path, len(out)), nil
 			}
-			return MetaSandboxPrefix + out, err
+			return MetaSandboxPrefix + truncateReadFileResult(args.Path, []byte(out), args.Offset, args.Limit), nil
 		}
 	})
 
@@ -1164,16 +1268,17 @@ func registerSandboxedFile(r *Registry, ex sandbox.Executor) {
 		}
 		switch r.routeFor(args.Path, OpList) {
 		case RouteWorkspaceStore:
-			lp, lid, fallbackDir := r.projectID, r.scopeSessionID(), "/workspace"
+			st := r.bindState()
+			lp, lid, fallbackDir := st.projectID, st.scopeSessionID(), "/workspace"
 			prefix := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(args.Path)), "./")
 			switch {
 			case prefix == "" || prefix == ".":
 				prefix = ""
-				if lid != "" && r.projectID != "" {
+				if lid != "" && st.projectID != "" {
 					fallbackDir = "/workspace/" + lid // own session dir as mounted
 				}
-			case prefix == ".." && r.projectID != "" && r.scopeSessionID() != "" && !r.codingRootScope:
-				lp, lid, prefix = r.projectID, "", ""
+			case prefix == ".." && st.projectID != "" && st.scopeSessionID() != "" && !st.codingRootScope:
+				lp, lid, prefix = st.projectID, "", ""
 				fallbackDir = "/workspace"
 			default:
 				sp, spErr := r.wsScope(args.Path)

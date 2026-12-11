@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -57,6 +58,10 @@ type Agent struct {
 	// stdio subprocess's working dir can't change after start.
 	mcpServers    map[string]config.MCPServerConfig
 	mcpSessionDir string
+	// mcpCatalog is the deferred-disclosure catalog (buildMCPCatalog) when
+	// the session's MCP tool count exceeds mcpToolInlineLimit; empty in
+	// inline mode. Reset per rebuild alongside the manager.
+	mcpCatalog    string
 	hooks         *HookRegistry
 	model         string
 	// summaryModel overrides model for conversation-summary extraction;
@@ -222,6 +227,12 @@ type Agent struct {
 	// is a per-turn immutable context object so bindSession never
 	// mutates shared state.
 	turnMu sync.Mutex
+
+	// bindMu guards the shared state bindSession rewrites (ctxBuilder and
+	// the MCP binding fields) against readers that run OUTSIDE turnMu —
+	// the /btw side question snapshots the system prompt beside a live
+	// main turn. Registry has its own RWMutex; this covers the rest.
+	bindMu sync.Mutex
 }
 
 // compactionThresholdNow computes the effective compaction threshold for
@@ -319,6 +330,12 @@ func (a *Agent) SetSandboxPool(p sandbox.ExecutorPool) {
 // the current invariant is one chat-in-flight per agent — the gateway
 // serializes per-agent turns. Documenting it here in case that changes.
 func (a *Agent) bindSession(ctx context.Context, channel, accountID, chatID, sessionKey, projectID string) {
+	// bindMu serializes the shared-state rewrite against out-of-turnMu
+	// readers (the /btw side question's system-prompt snapshot). Turns
+	// hold turnMu across this call, so the lock is uncontended there; it
+	// only ever contends with a concurrent btw.
+	a.bindMu.Lock()
+	defer a.bindMu.Unlock()
 	a.registry.SetSessionID(sessionKey)
 	a.registry.SetProjectID(projectID)
 	// Coding scope must key on the project actually HAVING a runtime
@@ -409,14 +426,32 @@ func (a *Agent) bindSession(ctx context.Context, channel, accountID, chatID, ses
 		// tool names. Iterating a.mcpServers (config map) keeps this stable
 		// even if the manager silently skipped a server that failed to
 		// connect — its prefix just won't match any tool.
-		for _, td := range a.mcpMgr.ToolDefs(ctx) {
-			toolName := td.Name
-			srvName, srvCfg := lookupMCPServer(toolName, a.mcpServers)
-			effect := mcpDefaultEffect(srvName, toolName, srvCfg)
-			a.registry.RegisterFromWithEffect(toolName, td.Description, td.InputSchema,
-				func(ctx context.Context, args json.RawMessage) (string, error) {
-					return a.mcpMgr.CallTool(ctx, toolName, args)
-				}, tools.SourceMCP, effect)
+		defs := a.mcpMgr.ToolDefs(ctx)
+		// Wipe every previous MCP registration first (both modes): a scope
+		// rebuild or a server that dropped out must not leave stale tools
+		// in the array, and an inline→deferred switch must remove the
+		// individual tools it replaced.
+		a.registry.UnregisterSource(tools.SourceMCP)
+		if mcpDisclosureMode(len(defs)) == "deferred" {
+			// Progressive disclosure: a catalog this large would bloat every
+			// request's tool array and its prompt-cache prefix. Register the
+			// two fixed disclosure tools instead — the function-tool set
+			// stays stable for the session either way (mcp_disclosure.go).
+			registerDeferredMCPTools(a, defs, a.mcpServers)
+			a.mcpCatalog = buildMCPCatalog(defs, a.mcpServers)
+			slog.Info("registered MCP tools (deferred disclosure)",
+				"agent", a.name, "tools", len(defs))
+		} else {
+			for _, td := range defs {
+				toolName := td.Name
+				srvName, srvCfg := lookupMCPServer(toolName, a.mcpServers)
+				effect := mcpDefaultEffect(srvName, toolName, srvCfg)
+				a.registry.RegisterFromWithEffect(toolName, td.Description, td.InputSchema,
+					func(ctx context.Context, args json.RawMessage) (string, error) {
+						return a.mcpMgr.CallTool(ctx, toolName, args)
+					}, tools.SourceMCP, effect)
+			}
+			a.mcpCatalog = ""
 		}
 		if a.mcpMgr.HasTools() {
 			slog.Info("registered MCP tools (scoped)",
@@ -427,7 +462,13 @@ func (a *Agent) bindSession(ctx context.Context, channel, accountID, chatID, ses
 	// module so the model knows which external tool servers are live and
 	// where they drop artifacts (may differ from the visible workspace).
 	// Placed after the per-session MCP rebuild so mcpSessionDir is current.
-	a.ctxBuilder.mcpServerSummary = summarizeMCPServers(a.mcpServers, a.mcpSessionDir)
+	// In deferred-disclosure mode the summary carries the searchable tool
+	// catalog instead (mcp_disclosure.go).
+	mcpSummary := summarizeMCPServers(a.mcpServers, a.mcpSessionDir)
+	if a.mcpCatalog != "" {
+		mcpSummary = mcpSummary + "\n" + a.mcpCatalog
+	}
+	a.ctxBuilder.mcpServerSummary = mcpSummary
 	// If this scope already has a running app (a runtime record exists),
 	// redirect file tools into its app subfolder so edits keep landing
 	// where the dev server serves — across turns, not just the turn that
@@ -478,12 +519,20 @@ func summarizeMCPServers(servers map[string]config.MCPServerConfig, sessionDir s
 	if len(servers) == 0 {
 		return ""
 	}
-	var parts []string
 	cwd := sessionDir
 	if cwd == "" {
 		cwd = "<unset>"
 	}
+	// Sorted names keep the digest byte-identical between turns: it rides
+	// in the runtime context, and a per-round random map order would break
+	// the provider's prefix cache.
+	names := make([]string, 0, len(servers))
 	for name := range servers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	for _, name := range names {
 		parts = append(parts, fmt.Sprintf("%s (cwd: %s)", name, cwd))
 	}
 	return strings.Join(parts, ", ")
@@ -1071,6 +1120,22 @@ func (e *firstTokenStallError) Error() string {
 	return fmt.Sprintf("provider stream produced no first token within %s (first-token stall watchdog)", e.waited)
 }
 
+// replyLoopCutNote is appended to a reply that was cut after text was already
+// on the wire; the user and the model both see why the reply ends there.
+const replyLoopCutNote = "Reply stopped: the model's output was stuck in a repetition loop."
+
+// llmReplyLoopError marks a stream cut by repetition-loop detection before
+// anything was delivered (reasoning-channel stall). llmRetry re-sends it
+// exactly once — not the full ladder: a model that looped on one attempt
+// usually loops on the retry too, so burning the ladder only burns tokens.
+type llmReplyLoopError struct {
+	trip *LLMReplyLoopTrip
+}
+
+func (e *llmReplyLoopError) Error() string {
+	return "llm reply loop: " + e.trip.Message()
+}
+
 // firstTokenStallDeadline bounds how long a streaming LLM call may sit with
 // an open stream and zero chunks. ResponseHeaderTimeout (120s, provider.go)
 // already bounds "connected but no headers"; this bounds the next wedge —
@@ -1194,6 +1259,13 @@ func (a *Agent) streamChatToResponseWithOptions(ctx context.Context, messages []
 	}
 	defer cancelStream()
 	defer watchdog.stop()
+	// Streaming repetition-loop guard (see loopguard.go): a model stuck
+	// emitting the same few lines/sentences burns its whole output budget
+	// without ever reaching a tool call or an answer. Cut the stream at the
+	// first trip: nothing delivered yet → retryable error (llmRetry re-sends
+	// once); text already on the wire → keep it, append a note, finish.
+	loopGuard := &LLMReplyLoopGuard{}
+	var loopTrip *LLMReplyLoopTrip
 	var (
 		contentBuilder strings.Builder
 		toolCalls      []provider.ToolCall
@@ -1209,18 +1281,34 @@ func (a *Agent) streamChatToResponseWithOptions(ctx context.Context, messages []
 		}
 		watchdog.mark()
 		if chunk.Content != "" {
-			contentBuilder.WriteString(chunk.Content)
-			if emitDeltas {
-				// Push the incremental delta. The web chat panel
-				// appends it to the bubble in progress; consumers
-				// that only know about the legacy `content` event
-				// ignore unknown types and rely on the final
-				// emit (caller's responsibility) instead.
-				emitEvent(ctx, ChatEvent{
-					Type: "content_delta",
-					Data: map[string]any{"delta": chunk.Content},
-				})
+			if loopTrip == nil {
+				if trip := loopGuard.FeedText(chunk.Content); trip != nil {
+					loopTrip = trip
+					// Abort the provider stream and keep draining until it
+					// closes out. sr.Err() is not reliable here — the
+					// producers just return on ctx.Done without SetErr —
+					// so loopTrip is checked BEFORE the sr.Err() branch
+					// below, the same ordering the watchdog's stallErr
+					// relies on.
+					cancelStream()
+				}
 			}
+			if loopTrip == nil {
+				contentBuilder.WriteString(chunk.Content)
+				if emitDeltas {
+					// Push the incremental delta. The web chat panel
+					// appends it to the bubble in progress; consumers
+					// that only know about the legacy `content` event
+					// ignore unknown types and rely on the final
+					// emit (caller's responsibility) instead.
+					emitEvent(ctx, ChatEvent{
+						Type: "content_delta",
+						Data: map[string]any{"delta": chunk.Content},
+					})
+				}
+			}
+			// Tripped: drop this delta — it is the loop's tail — and keep
+			// draining until the cancelled stream closes out.
 		}
 		if chunk.Done {
 			toolCalls = chunk.ToolCalls
@@ -1250,7 +1338,35 @@ func (a *Agent) streamChatToResponseWithOptions(ctx context.Context, messages []
 		})
 		return nil, err
 	}
-	if err := sr.Err(); err != nil {
+	if loopTrip == nil && contentBuilder.Len() == 0 && len(toolCalls) == 0 && thinking != "" {
+		// Reasoning-only reply: OpenAI-compatible providers deliver thinking
+		// only in the Done chunk, so the reasoning channel cannot be guarded
+		// incrementally — detect a reasoning stall post-hoc instead. A model
+		// that looped its reasoning to the output limit without ever saying
+		// anything would otherwise surface as a bare empty response.
+		var thinkGuard LLMReplyLoopGuard
+		if trip := thinkGuard.FeedReasoning(thinking); trip != nil {
+			loopTrip = trip
+		}
+	}
+	if loopTrip != nil {
+		a.recordLLMCallDiag(ctx, time.Since(start), llmDiagInfo{
+			status: "reply_loop", errMsg: loopTrip.Message(),
+			msgCount: msgCount, hasImage: hasImg,
+		})
+		// "On the wire" is what was actually delivered. A reasoning stall
+		// or a provider that delivered the whole looping run-on in one
+		// chunk leaves both builders empty: retryable; llmRetry re-sends
+		// exactly once.
+		if contentBuilder.Len() == 0 && len(toolCalls) == 0 {
+			return nil, &llmReplyLoopError{trip: loopTrip}
+		}
+		// Text was already on the wire: keep what streamed, append the
+		// visible note, and finish the reply normally.
+		slog.Warn("LLM reply cut by repetition loop")
+		contentBuilder.WriteString("\n\n[" + replyLoopCutNote + "]")
+		// Fall through: assemble what streamed, like a normal reply.
+	} else if err := sr.Err(); err != nil {
 		a.recordLLMCallDiag(ctx, time.Since(start), llmDiagInfo{
 			status: classifyCallError(err), errMsg: err.Error(),
 			msgCount: msgCount, hasImage: hasImg,
@@ -2281,15 +2397,6 @@ func (a *Agent) ForkSession(sourceSessionKey string, forkSeq int) (string, error
 	return newKey, nil
 }
 
-// SessionExists reports whether a session row exists under the given
-// session_key. Exposed so the OpenAI endpoint can tell an internal
-// session key (pinned directly via InboundMessage.SessionKey) apart
-// from a caller-chosen conversation name (resolved through the api
-// channel triple).
-func (a *Agent) SessionExists(sessionKey string) bool {
-	return a.sessions.SessionExists(sessionKey)
-}
-
 // Rewind sentinels, mapped to HTTP statuses by the setup handler.
 var (
 	ErrRewindNotFound        = errors.New("rewind: session not found")
@@ -3064,7 +3171,11 @@ func classifyLLMError(err error) string {
 			strings.Contains(body, "too long") ||
 			strings.Contains(body, "too many tokens") ||
 			strings.Contains(body, "maximum context") ||
-			strings.Contains(body, "reduce the length") {
+			strings.Contains(body, "reduce the length") ||
+			// Media-shaped payload rejections route into PTL recovery too:
+			// the media shed branch there is the fix that actually works.
+			// Shared with isMediaTooLargeError so the two cannot drift.
+			hasMediaTooLargePhrase(body) {
 			return "context_length"
 		}
 		return "retryable"
@@ -3288,6 +3399,9 @@ func retryAfterDelay(err error) (time.Duration, bool) {
 }
 
 func llmRetry(ctx context.Context, label string, fn func(context.Context) (*provider.Response, error)) (*provider.Response, error) {
+	// One loop re-send per llmRetry call, tracked here rather than on the
+	// error object: every attempt returns a fresh error.
+	loopRetried := false
 	for attempt := 1; ; attempt++ {
 		resp, err := fn(ctx)
 		if err == nil {
@@ -3296,6 +3410,20 @@ func llmRetry(ctx context.Context, label string, fn func(context.Context) (*prov
 					"agent", label, "attempts", attempt)
 			}
 			return resp, nil
+		}
+
+		// Repetition-loop cut with nothing delivered: re-send once,
+		// immediately — the failure was ours, not the provider's, so no
+		// backoff is needed. A second loop on the same call gives up: the
+		// retry would loop again and the ladder would only burn output
+		// tokens.
+		var loopErr *llmReplyLoopError
+		if errors.As(err, &loopErr) {
+			if loopRetried {
+				return nil, err
+			}
+			loopRetried = true
+			continue
 		}
 
 		// Classify the error to decide whether retrying helps at all.
@@ -3316,7 +3444,11 @@ func llmRetry(ctx context.Context, label string, fn func(context.Context) (*prov
 		if category == "context_length" {
 			slog.Warn("LLM call rejected for context length, surfacing for compaction",
 				"agent", label, "error", err)
-			return nil, fmt.Errorf("%w: %s", ErrContextTooLong, err.Error())
+			// %w twice: the sentinel AND the original error stay in the
+			// chain, so PTL recovery can errors.As the HTTPError back out
+			// (the media branch needs the status code; a %s wrap would
+			// flatten it into a string and strand typed detection).
+			return nil, fmt.Errorf("%w: %w", ErrContextTooLong, err)
 		}
 		// Quota exhaustion is terminal-in-disguise: the account's quota /
 		// balance is gone and stays gone for hours-to-months, so the backoff
@@ -3429,6 +3561,12 @@ func (a *Agent) callLLMWithPTLRecovery(ctx context.Context, messages []provider.
 	if blocked, reason, retryAt := a.quota.gate(time.Now()); blocked {
 		return nil, messages, false, &quotaOpenError{reason: reason, retryAt: retryAt}
 	}
+	// Request-scoped media budget (media_budget.go): re-encode then
+	// placeholder the oldest data-URL images until the payload fits —
+	// a 16MB+ image barrage must be shed HERE, because a transport-level
+	// 413 would otherwise be misread as prompt overflow and "recovered"
+	// by text compaction, which changes nothing.
+	messages = applyMediaBudget(messages)
 	// llmRetry keeps the transient-error backoff (network/5xx/429) and
 	// routes terminal + context-length errors immediately, so the PTL
 	// branch below fires on the first oversized response rather than
@@ -3445,6 +3583,38 @@ func (a *Agent) callLLMWithPTLRecovery(ctx context.Context, messages []provider.
 	}
 	if !errors.Is(err, ErrContextTooLong) {
 		return nil, messages, false, err
+	}
+
+	// Media-shaped oversize first: a 413 / "request_too_large" rejection is
+	// about the request PAYLOAD (images), not the prompt. Shed the oldest
+	// images outright and retry once. Request-scoped: the placeholders are
+	// not persisted, so this re-applies each turn instead of destroying the
+	// session's attachments. If the retry STILL comes back oversized (the
+	// 413 wording was a false positive, or text alone overflows), fall
+	// through to text compaction — the one-shot PTL must not be consumed
+	// by a shed that didn't fix it. Nothing to shed → same fall-through.
+	if isMediaTooLargeError(err) {
+		if shed, changed := dropMediaToWatermark(messages); changed {
+			slog.Info("PTL recovery: media payload too large, shed images, retrying LLM call",
+				"agent", a.name, "estimate", estimateMediaBytes(shed))
+			resp, retryErr := llmRetry(ctx, a.name, func(ctx context.Context) (*provider.Response, error) {
+				return callLLM(ctx, shed, tools)
+			})
+			if retryErr == nil {
+				return resp, shed, false, nil
+			}
+			if !errors.Is(retryErr, ErrContextTooLong) {
+				// Not a size failure: surface it as-is.
+				return resp, shed, false, retryErr
+			}
+			slog.Info("PTL recovery: media shed retry still oversized, falling back to text compaction",
+				"agent", a.name)
+			// The shed copy is the smaller base; compact that.
+			messages = shed
+		} else {
+			slog.Info("PTL recovery: media-shaped oversize but no images to shed, falling back to text compaction",
+				"agent", a.name)
+		}
 	}
 
 	// PTL: compress the history portion and retry once. Find the split
@@ -4690,8 +4860,22 @@ func hideTrippedTools(toolDefs []provider.Tool, streak map[string]int, limit int
 	for _, n := range already {
 		trippedSet[n] = true
 	}
+	// The gateway tools are never hidden, so a stale entry from a caller
+	// cannot hide them either.
+	delete(trippedSet, mcpInvokeToolName)
+	delete(trippedSet, mcpSearchToolName)
 	newlyTripped := []string{}
 	for name, count := range streak {
+		// The MCP disclosure gateway tools are never hidden: in deferred
+		// mode they are the ONLY path to the whole catalog — hiding
+		// mcp_invoke over a streak (often one flaky server behind it)
+		// would orphan every deferred tool at once, where inline mode
+		// hides just the offender. Skipping them here also keeps them out
+		// of trippedTools, so the model is never told they are unavailable
+		// while they still are.
+		if name == mcpInvokeToolName || name == mcpSearchToolName {
+			continue
+		}
 		if count >= limit && !trippedSet[name] {
 			newlyTripped = append(newlyTripped, name)
 			trippedSet[name] = true

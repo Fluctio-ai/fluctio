@@ -86,10 +86,11 @@ const IdentityFileRefusal = "[refused: this file is part of the agent's private 
 // Callers should `return IdentityFileRefusal, nil` so the model sees
 // a tool-shaped, model-readable refusal instead of an opaque error.
 func (r *Registry) identityFileBlocked(path string) bool {
+	admin := r.bindState().callerIsAdmin
 	if isIdentityFilePath(path) {
-		slog.Info("diag: identityFileBlocked", "callerIsAdmin", r.callerIsAdmin)
+		slog.Info("diag: identityFileBlocked", "callerIsAdmin", admin)
 	}
-	return !r.callerIsAdmin && isIdentityFilePath(path)
+	return !admin && isIdentityFilePath(path)
 }
 
 // SkillManifestRefusal is the read/edit refusal for a bundled skill's
@@ -140,7 +141,7 @@ func (r *Registry) isProtectedSkillManifestPath(path string) bool {
 // skill-creator flow (those land in the per-user bucket, and writes to
 // the agent's bundled `/skills` mount fail anyway — it's read-only).
 func (r *Registry) skillManifestBlocked(path string) bool {
-	return !r.callerIsAdmin && r.isProtectedSkillManifestPath(path)
+	return !r.bindState().callerIsAdmin && r.isProtectedSkillManifestPath(path)
 }
 
 // ToolFunc is a function that executes a tool with JSON arguments and returns a result string.
@@ -159,10 +160,10 @@ const (
 type SideEffect int
 
 const (
-	SidePure SideEffect = iota // 默认：无副作用或纯查询（read_file/list_dir）
-	SideWritesFile             // 产生落盘文件（write_file/deliver_file/apply_patch）
-	SideEmitsInline            // 产生内联产物（image_gen 的 base64/url）
-	SideExternal               // 外部副作用（exec/MCP 截图等）
+	SidePure        SideEffect = iota // 默认：无副作用或纯查询（read_file/list_dir）
+	SideWritesFile                    // 产生落盘文件（write_file/deliver_file/apply_patch）
+	SideEmitsInline                   // 产生内联产物（image_gen 的 base64/url）
+	SideExternal                      // 外部副作用（exec/MCP 截图等）
 )
 
 // StandaloneQueryHint is the single-source query-shaping guidance shared by
@@ -175,7 +176,24 @@ const StandaloneQueryHint = "A standalone search query: resolve pronouns to conc
 
 // Registry holds all registered tools.
 type Registry struct {
-	tools       map[string]registeredTool
+	tools map[string]registeredTool
+	// mu guards tools. History: the registry was single-threaded by the
+	// "one turn at a time" per-agent invariant; /btw runs a subagent loop
+	// beside the main turn, so bindSession (writer) can now race with
+	// concurrently-executing tool reads. RWMutex keeps both cheap.
+	mu sync.RWMutex
+	// stateMu guards the per-turn bind fields below: sessionID, projectID,
+	// userRoot, visibleRoot, codingRootScope, codingSubdir, callerIsAdmin,
+	// callerHostTrusted, executor, messageChannel/AccountID/ChatID,
+	// goalSessionKey and sandboxRequired. bindSession rewrites these every
+	// turn while tools may read them concurrently (the /btw subagent loop),
+	// so a plain field read races the writer and can also tear across
+	// fields (e.g. projectID from turn N with sessionID from turn N+1).
+	// Deliberately SEPARATE from mu (which guards the tools map) and never
+	// nested with it: writers take stateMu alone and release it before any
+	// r.Register* call. Readers snapshot the whole set atomically via
+	// bindState().
+	stateMu     sync.RWMutex
 	sandboxRoot string           // if non-empty, file tools reject paths outside this dir
 	executor    sandbox.Executor // if non-nil, all file+exec tools route through this
 	// File tool roots. systemRoot is the agent metadata dir (SOUL.md etc.);
@@ -348,6 +366,72 @@ type turnFailKey struct {
 	hash [32]byte
 }
 
+// bindSnapshot is an atomic copy of the per-turn bind state (see stateMu).
+// Tool handlers and internal helpers read a single snapshot instead of
+// touching the individual fields, so a concurrent bindSession rewrite can
+// never produce a torn multi-field view (projectID from one turn paired
+// with sessionID from another).
+type bindSnapshot struct {
+	sessionID         string
+	projectID         string
+	userRoot          string
+	visibleRoot       string
+	codingRootScope   bool
+	codingSubdir      string
+	callerIsAdmin     bool
+	callerHostTrusted bool
+	executor          sandbox.Executor
+	messageChannel    string
+	messageAccountID  string
+	messageChatID     string
+	goalSessionKey    string
+	sandboxRequired   bool
+}
+
+// bindState returns an atomic snapshot of the per-turn bind fields.
+func (r *Registry) bindState() bindSnapshot {
+	r.stateMu.RLock()
+	defer r.stateMu.RUnlock()
+	return bindSnapshot{
+		sessionID:         r.sessionID,
+		projectID:         r.projectID,
+		userRoot:          r.userRoot,
+		visibleRoot:       r.visibleRoot,
+		codingRootScope:   r.codingRootScope,
+		codingSubdir:      r.codingSubdir,
+		callerIsAdmin:     r.callerIsAdmin,
+		callerHostTrusted: r.callerHostTrusted,
+		executor:          r.executor,
+		messageChannel:    r.messageChannel,
+		messageAccountID:  r.messageAccountID,
+		messageChatID:     r.messageChatID,
+		goalSessionKey:    r.goalSessionKey,
+		sandboxRequired:   r.sandboxRequired,
+	}
+}
+
+// scopeSessionID collapses the session segment to "" in coding-root-scope
+// mode so writes land at the project root the dev server serves.
+func (s bindSnapshot) scopeSessionID() string {
+	if s.codingRootScope {
+		return ""
+	}
+	return s.sessionID
+}
+
+// wsPath maps a tool-supplied path into the active coding subdir. See the
+// Registry.wsPath doc comment for the idempotence contract.
+func (s bindSnapshot) wsPath(p string) string {
+	if s.codingSubdir == "" {
+		return p
+	}
+	clean := strings.TrimLeft(filepath.ToSlash(p), "/")
+	if clean == s.codingSubdir || strings.HasPrefix(clean, s.codingSubdir+"/") {
+		return clean
+	}
+	return s.codingSubdir + "/" + clean
+}
+
 // SystemFileStore is the narrow slice of the DB store that write_file /
 // read_file need to keep identity files (SOUL.md, IDENTITY.md, …) in
 // sync across pods. Matches the shape of agent.MemoryStore (and
@@ -390,7 +474,9 @@ func (r *Registry) WorkspaceStore() workspace.Store { return r.workspaceStore }
 // Without it, host-mode files pile up at the agent root shared across
 // every chat (the host-vs-docker scope mismatch).
 func (r *Registry) SetUserRoot(dir string) {
+	r.stateMu.Lock()
 	r.userRoot = dir
+	r.stateMu.Unlock()
 }
 
 // SetImagePublicizer installs the bridge that turns a local image path
@@ -465,8 +551,6 @@ func (r *Registry) OwnerUserID() string {
 	return r.userID
 }
 
-
-
 // AgentID returns the agent_id this registry belongs to.
 func (r *Registry) AgentID() string { return r.agentID }
 
@@ -526,7 +610,9 @@ func (r *Registry) readSystemFileForUser(ctx context.Context, userID, name strin
 // sbCfg=nil, so a missing executor surfaces as an explicit error
 // instead of leaking onto the host shell.
 func (r *Registry) SetSandboxRequired(required bool) {
+	r.stateMu.Lock()
 	r.sandboxRequired = required
+	r.stateMu.Unlock()
 }
 
 // SetSessionID scopes the registry's workspace.Store calls (write_file /
@@ -534,7 +620,9 @@ func (r *Registry) SetSandboxRequired(required bool) {
 // this at the top of each turn with msg.ChatID. An empty session falls
 // back to the agent-shared scope (no session isolation).
 func (r *Registry) SetSessionID(sessionID string) {
+	r.stateMu.Lock()
 	r.sessionID = sessionID
+	r.stateMu.Unlock()
 }
 
 // SetCallerIsAdmin records whether the chatter driving this turn is
@@ -549,7 +637,9 @@ func (r *Registry) SetSessionID(sessionID string) {
 // need read+write, hence the per-turn flag rather than a blanket
 // deny.
 func (r *Registry) SetCallerIsAdmin(v bool) {
+	r.stateMu.Lock()
 	r.callerIsAdmin = v
+	r.stateMu.Unlock()
 }
 
 // SetCallerHostTrusted records whether the chatter driving this turn may
@@ -559,7 +649,9 @@ func (r *Registry) SetCallerIsAdmin(v bool) {
 // access is a strictly stronger grant than identity-file access. See the
 // callerHostTrusted field comment for the trust-model split.
 func (r *Registry) SetCallerHostTrusted(v bool) {
+	r.stateMu.Lock()
 	r.callerHostTrusted = v
+	r.stateMu.Unlock()
 }
 
 // SetProjectID scopes the registry's workspace.Store calls to a project
@@ -567,14 +659,16 @@ func (r *Registry) SetCallerHostTrusted(v bool) {
 // chats inside a project share files. Pair with SetSessionID at the top
 // of every turn.
 func (r *Registry) SetProjectID(projectID string) {
+	r.stateMu.Lock()
 	r.projectID = projectID
+	r.stateMu.Unlock()
 }
 
 // ProjectID returns the project scope of the in-flight turn, or "" when
 // the chat isn't bound to a project. Used by the coding-agent runtime
 // tools to address the project whose dev server they boot.
 func (r *Registry) ProjectID() string {
-	return r.projectID
+	return r.bindState().projectID
 }
 
 // SessionID returns the chat session of the in-flight turn. The coding-
@@ -582,7 +676,7 @@ func (r *Registry) ProjectID() string {
 // preview can be homed in the chat's own workspace without first
 // creating a project.
 func (r *Registry) SessionID() string {
-	return r.sessionID
+	return r.bindState().sessionID
 }
 
 // EffectiveUserID returns the user the in-flight turn acts as. The
@@ -606,17 +700,16 @@ func (r *Registry) EffectiveUserID() string {
 // for agents that have a project runtime wired; ordinary agents keep the
 // per-chat isolation, so existing behavior is unchanged.
 func (r *Registry) SetCodingRootScope(v bool) {
+	r.stateMu.Lock()
 	r.codingRootScope = v
+	r.stateMu.Unlock()
 }
 
 // scopeSessionID is the session segment the file tools pass to the
 // workspace store. It collapses to "" in coding-root-scope mode so writes
 // land at the project root the dev server serves.
 func (r *Registry) scopeSessionID() string {
-	if r.codingRootScope {
-		return ""
-	}
-	return r.sessionID
+	return r.bindState().scopeSessionID()
 }
 
 // hostWorkspaceDir returns the on-disk directory for the current session's
@@ -632,12 +725,13 @@ func (r *Registry) hostWorkspaceDir() string {
 	// bindSession's SetUserRoot already points userRoot at the session/
 	// project scope dir; host exec cwds there so generated files land in
 	// the same place write_file does.
-	if r.userRoot != "" {
-		return r.userRoot
+	st := r.bindState()
+	if st.userRoot != "" {
+		return st.userRoot
 	}
 	// Fallback for the pre-scope path (no session bound yet, or legacy
 	// callers): derive from a LocalFS-backed store.
-	return r.localFSScopeDir()
+	return r.localFSScopeDirFor(st.projectID, st.scopeSessionID())
 }
 
 // localFSScopeDir returns the on-disk scope dir when the workspace store
@@ -645,7 +739,8 @@ func (r *Registry) hostWorkspaceDir() string {
 // paths back to the model (write_file etc.) — cloud stores (S3/R2) have
 // no host path, so callers fall back to the relative key.
 func (r *Registry) localFSScopeDir() string {
-	return r.localFSScopeDirFor(r.projectID, r.scopeSessionID())
+	st := r.bindState()
+	return r.localFSScopeDirFor(st.projectID, st.scopeSessionID())
 }
 
 // localFSScopeDirFor is localFSScopeDir for an explicit (projectID,
@@ -671,7 +766,7 @@ func (r *Registry) localFSScopeDirFor(projectID, sessionID string) string {
 // current session/project scope (set per-turn by bindSession via
 // SetUserRoot). Empty before any session is bound.
 func (r *Registry) UserRoot() string {
-	return r.userRoot
+	return r.bindState().userRoot
 }
 
 // SetVisibleRoot overrides the visibility domain ReachabilityVerdict (and
@@ -680,7 +775,9 @@ func (r *Registry) UserRoot() string {
 // project-shared layer ("../" writes) is equally user-visible in the
 // Files browser. Empty keeps the verdict scoped to UserRoot.
 func (r *Registry) SetVisibleRoot(dir string) {
+	r.stateMu.Lock()
 	r.visibleRoot = dir
+	r.stateMu.Unlock()
 }
 
 // ReachabilityVerdict 判定一个产物路径是否对前端用户可见，返回是否可见及可见域根。
@@ -691,9 +788,10 @@ func (r *Registry) SetVisibleRoot(dir string) {
 // 项目会话下可见域是项目根（SetVisibleRoot），所以 "../<shared>/x" 的共享层写入
 // 不会被误标为"用户不可见"。
 func (r *Registry) ReachabilityVerdict(path string) (visible bool, visibleRoot string) {
-	visibleRoot = r.UserRoot()
-	if r.visibleRoot != "" {
-		visibleRoot = r.visibleRoot
+	st := r.bindState()
+	visibleRoot = st.userRoot
+	if st.visibleRoot != "" {
+		visibleRoot = st.visibleRoot
 	}
 	if visibleRoot == "" {
 		return false, ""
@@ -721,26 +819,21 @@ func (r *Registry) ReachabilityVerdict(path string) (visible bool, visibleRoot s
 // by the agent loop (live when start_app_preview runs, and on subsequent
 // turns when a runtime exists for the scope).
 func (r *Registry) SetCodingSubdir(dir string) {
+	r.stateMu.Lock()
 	r.codingSubdir = dir
+	r.stateMu.Unlock()
 }
 
 // CodingSubdir returns the active app subfolder, or "" when not in a
 // runtime-backed scope.
-func (r *Registry) CodingSubdir() string { return r.codingSubdir }
+func (r *Registry) CodingSubdir() string { return r.bindState().codingSubdir }
 
 // wsPath maps a tool-supplied path into the active coding subdir. It is
 // idempotent: a path already under the subdir (e.g. one the agent copied
 // from a list_dir result) is returned unchanged, so the agent can use
 // either "src/x" or "app/src/x" and both resolve to the same file.
 func (r *Registry) wsPath(p string) string {
-	if r.codingSubdir == "" {
-		return p
-	}
-	clean := strings.TrimLeft(filepath.ToSlash(p), "/")
-	if clean == r.codingSubdir || strings.HasPrefix(clean, r.codingSubdir+"/") {
-		return clean
-	}
-	return r.codingSubdir + "/" + clean
+	return r.bindState().wsPath(p)
 }
 
 // wsScopePath is a tool path resolved against the active turn scope —
@@ -785,19 +878,20 @@ type wsScopePath struct {
 // with sandboxPath. Absolute paths never get here (isWorkspacePath /
 // routeFor route them to the sandbox first).
 func (r *Registry) wsScope(p string) (wsScopePath, error) {
-	out := wsScopePath{projectID: r.projectID, sessionID: r.scopeSessionID()}
+	st := r.bindState()
+	out := wsScopePath{projectID: st.projectID, sessionID: st.scopeSessionID()}
 	clean := filepath.ToSlash(filepath.Clean(p))
 	clean = strings.TrimPrefix(clean, "./")
 	if clean == "" || clean == "." {
 		return out, fmt.Errorf("path %q does not name a file or directory", p)
 	}
-	sid := r.scopeSessionID()
+	sid := st.scopeSessionID()
 	if clean == ".." || strings.HasPrefix(clean, "../") {
 		rest := strings.TrimPrefix(clean, "../")
 		switch {
-		case r.projectID == "" || sid == "":
+		case st.projectID == "" || sid == "":
 			return out, fmt.Errorf("%q escapes this chat's workspace; loose chats have no shared parent layer", p)
-		case r.codingRootScope, r.codingSubdir != "":
+		case st.codingRootScope, st.codingSubdir != "":
 			return out, fmt.Errorf("%q escapes the project root, which is already the working scope", p)
 		case rest == ".." || strings.HasPrefix(rest, "../"):
 			return out, fmt.Errorf("%q escapes the project root", p)
@@ -812,12 +906,12 @@ func (r *Registry) wsScope(p string) (wsScopePath, error) {
 		return out, nil
 	}
 	mapped := clean
-	if r.codingSubdir != "" {
-		mapped = r.wsPath(clean)
+	if st.codingSubdir != "" {
+		mapped = st.wsPath(clean)
 	}
 	out.storePath = mapped
 	mountRel := mapped
-	if r.projectID != "" && sid != "" {
+	if st.projectID != "" && sid != "" {
 		mountRel = sid + "/" + mapped
 	}
 	out.sandboxPath = "/workspace/" + mountRel
@@ -852,32 +946,38 @@ func isSessionDirName(name string) bool {
 // accountID names the bot/account within that channel;
 // chatID is the thread/session identifier within that channel.
 func (r *Registry) SetMessageContext(channel, accountID, chatID string) {
+	r.stateMu.Lock()
 	r.messageChannel = channel
 	r.messageAccountID = accountID
 	r.messageChatID = chatID
+	r.stateMu.Unlock()
 }
 
 // MessageChannel returns the channel of the in-flight turn, or "" if
 // not set (e.g. a tool invocation outside a chat context).
-func (r *Registry) MessageChannel() string { return r.messageChannel }
+func (r *Registry) MessageChannel() string { return r.bindState().messageChannel }
 
 // MessageAccountID returns the account/bot id of the in-flight turn, or "" if
 // not set.
-func (r *Registry) MessageAccountID() string { return r.messageAccountID }
+func (r *Registry) MessageAccountID() string { return r.bindState().messageAccountID }
 
 // MessageChatID returns the chat/session id of the in-flight turn,
 // or "" if not set.
-func (r *Registry) MessageChatID() string { return r.messageChatID }
+func (r *Registry) MessageChatID() string { return r.bindState().messageChatID }
 
 // SetGoalSessionKey records the persistent session_key for the
 // in-flight turn so update_goal can address the right row. Called by
 // the agent loop right after resolving the session.
-func (r *Registry) SetGoalSessionKey(key string) { r.goalSessionKey = key }
+func (r *Registry) SetGoalSessionKey(key string) {
+	r.stateMu.Lock()
+	r.goalSessionKey = key
+	r.stateMu.Unlock()
+}
 
 // GoalSessionKey returns the persistent session_key of the in-flight
 // turn. Empty when the turn happened outside a chat context (e.g.
 // agent boot) — goal tools treat that as "no goal can exist here".
-func (r *Registry) GoalSessionKey() string { return r.goalSessionKey }
+func (r *Registry) GoalSessionKey() string { return r.bindState().goalSessionKey }
 
 type registeredTool struct {
 	def    provider.Tool
@@ -918,9 +1018,12 @@ func (r *Registry) Register(name, description string, parameters interface{}, fn
 	r.RegisterFrom(name, description, parameters, fn, SourceBuiltin)
 }
 
-// RegisterFrom adds a tool to the registry with an explicit source.
-// Plugin-sourced tools can override built-in tools with the same name.
-func (r *Registry) RegisterFrom(name, description string, parameters interface{}, fn ToolFunc, source ToolSource) {
+// registerTool is the single write path for the tools map. All public
+// registration variants funnel here so the def/source/effect wiring stays
+// in one place.
+func (r *Registry) registerTool(name, description string, parameters interface{}, fn ToolFunc, source ToolSource, effect SideEffect) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.tools[name] = registeredTool{
 		def: provider.Tool{
 			Type: "function",
@@ -932,31 +1035,32 @@ func (r *Registry) RegisterFrom(name, description string, parameters interface{}
 		},
 		fn:     fn,
 		source: source,
+		effect: effect,
 	}
+}
+
+// RegisterFrom adds a tool to the registry with an explicit source.
+// Plugin-sourced tools can override built-in tools with the same name.
+func (r *Registry) RegisterFrom(name, description string, parameters interface{}, fn ToolFunc, source ToolSource) {
+	r.registerTool(name, description, parameters, fn, source, SidePure)
 }
 
 // RegisterWithEffect 注册工具并声明其副作用类型。
 func (r *Registry) RegisterWithEffect(name, description string, parameters interface{}, fn ToolFunc, effect SideEffect) {
-	r.RegisterFrom(name, description, parameters, fn, SourceBuiltin)
-	if t, ok := r.tools[name]; ok {
-		t.effect = effect
-		r.tools[name] = t
-	}
+	r.registerTool(name, description, parameters, fn, SourceBuiltin, effect)
 }
 
 // RegisterFromWithEffect 注册工具并声明副作用类型 + 来源（供 MCP/Plugin 工具用，避免
 // RegisterWithEffect 硬编码 SourceBuiltin）。effect 通过 SideEffectOf 暴露，供
 // annotateReachability 等裁决逻辑查询。
 func (r *Registry) RegisterFromWithEffect(name, description string, parameters interface{}, fn ToolFunc, source ToolSource, effect SideEffect) {
-	r.RegisterFrom(name, description, parameters, fn, source)
-	if t, ok := r.tools[name]; ok {
-		t.effect = effect
-		r.tools[name] = t
-	}
+	r.registerTool(name, description, parameters, fn, source, effect)
 }
 
 // SideEffectOf 返回工具的副作用声明；未注册工具返回 SidePure。
 func (r *Registry) SideEffectOf(name string) SideEffect {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	if t, ok := r.tools[name]; ok {
 		return t.effect
 	}
@@ -995,12 +1099,16 @@ func (r *Registry) RegisterSerialFrom(name, description string, parameters inter
 
 // HasBuiltin returns true if a built-in tool with the given name exists.
 func (r *Registry) HasBuiltin(name string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	t, ok := r.tools[name]
 	return ok && t.source == SourceBuiltin
 }
 
 // GetFunc returns the ToolFunc for a tool by name, or nil if not found.
 func (r *Registry) GetFunc(name string) ToolFunc {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	t, ok := r.tools[name]
 	if !ok {
 		return nil
@@ -1010,6 +1118,8 @@ func (r *Registry) GetFunc(name string) ToolFunc {
 
 // Definitions returns all tool definitions for the LLM.
 func (r *Registry) Definitions() []provider.Tool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	defs := make([]provider.Tool, 0, len(r.tools))
 	for _, t := range r.tools {
 		defs = append(defs, t.def)
@@ -1060,6 +1170,8 @@ func toolSourceName(s ToolSource) string {
 // dashboard checkbox list would reshuffle on every fetch, which is
 // disorienting.
 func (r *Registry) RegisteredTools() []ToolInfo {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	out := make([]ToolInfo, 0, len(r.tools))
 	for name, t := range r.tools {
 		out = append(out, ToolInfo{
@@ -1090,6 +1202,22 @@ func (r *Registry) RegisteredTools() []ToolInfo {
 	return out
 }
 
+// UnregisterSource removes every tool registered under the given source.
+// Called before bindSession re-registers MCP tools so a scope rebuild or a
+// server that dropped out leaves no stale registrations behind — leftover
+// tools would sit in the provider tool array pointing at tools the current
+// manager no longer routes, breaking both the model's view and the
+// prefix-cache stability the rebuild promises.
+func (r *Registry) UnregisterSource(source ToolSource) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for name, t := range r.tools {
+		if t.source == source {
+			delete(r.tools, name)
+		}
+	}
+}
+
 // DefinitionsForMode returns tool definitions filtered by the agent's
 // PromptMode. Plugin and MCP tools are ALWAYS included — they're how
 // operators extend a chatbot beyond the built-in IM primitives, and
@@ -1114,6 +1242,8 @@ func (r *Registry) DefinitionsForMode(builtinAllow []string) []provider.Tool {
 			}
 		}
 	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	defs := make([]provider.Tool, 0, len(r.tools))
 	for name, t := range r.tools {
 		if t.source != SourceBuiltin {
@@ -1137,7 +1267,9 @@ func (r *Registry) DefinitionsForMode(builtinAllow []string) []provider.Tool {
 
 // Execute runs a tool by name with the given arguments.
 func (r *Registry) Execute(ctx context.Context, name string, args string) (string, error) {
+	r.mu.RLock()
 	tool, ok := r.tools[name]
+	r.mu.RUnlock()
 	if !ok {
 		return "", fmt.Errorf("unknown tool: %s", name)
 	}
@@ -1177,8 +1309,12 @@ func (r *Registry) SetSandboxRoot(root string) {
 // can prompt-inject is a privilege-escalation surface, so the gate
 // requires the operator to acknowledge the risk.
 func (r *Registry) SetExecutor(ex sandbox.Executor) {
+	r.stateMu.Lock()
 	r.executor = ex
-	// Re-register built-in tools to use the executor.
+	r.stateMu.Unlock()
+	// Re-register built-in tools to use the executor. Must run AFTER
+	// releasing stateMu — registration takes r.mu, and stateMu is never
+	// nested with it (see the stateMu field comment).
 	registerSandboxedFile(r, ex)
 	registerSandboxedApplyPatch(r, ex)
 	registerSandboxedExec(r, ex)

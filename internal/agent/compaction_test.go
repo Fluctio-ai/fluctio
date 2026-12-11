@@ -8,22 +8,42 @@ import (
 	"github.com/fluctio-ai/fluctio/internal/provider"
 )
 
-// fakeSummarizer captures the summarize-call prompt so tests can
-// assert what compaction actually ships off to the LLM. The
-// returned Response is whatever the test wants — we don't care
-// about the summary content, only the input.
+// fakeSummarizer captures the summarize-call prompts so tests can
+// assert what compaction actually ships off to the LLM. responses,
+// when set, is a FIFO of replies (one per Chat call); when empty the
+// fake returns a protocol-valid checkpoint, so existing tests exercise
+// the happy path with a single call.
 type fakeSummarizer struct {
 	gotSummaryRequest string
+	requestMsgs       [][]provider.Message
+	responses         []string
+	calls             int
+}
+
+// validCheckpoint is a minimal on-protocol summary for fake replies.
+func validCheckpoint() string {
+	var b strings.Builder
+	for _, h := range checkpointSectionHeadings() {
+		b.WriteString("## " + h + "\n(none)\n")
+	}
+	return b.String()
 }
 
 func (f *fakeSummarizer) Chat(_ context.Context, msgs []provider.Message, _ []provider.Tool, _ string, _ int, _ float64) (*provider.Response, error) {
+	f.calls++
 	// compressOlderMessages builds the user-role prompt as the
 	// second message; the older-history text lives in its Content
-	// after the "Summarize this conversation:\n\n" prefix.
+	// after the "Create the checkpoint..." prefix.
 	if len(msgs) >= 2 {
 		f.gotSummaryRequest = msgs[1].Content
 	}
-	return &provider.Response{Content: "[fake summary]"}, nil
+	f.requestMsgs = append(f.requestMsgs, msgs)
+	if len(f.responses) > 0 {
+		r := f.responses[0]
+		f.responses = f.responses[1:]
+		return &provider.Response{Content: r}, nil
+	}
+	return &provider.Response{Content: validCheckpoint()}, nil
 }
 
 func (f *fakeSummarizer) ChatStream(_ context.Context, _ []provider.Message, _ []provider.Tool, _ string, _ int, _ float64) (*provider.StreamReader, error) {
@@ -508,5 +528,188 @@ func TestUserAwareCutoff(t *testing.T) {
 				t.Errorf("cutoff = %d, want %d (len=%d, base=%d)", got, tc.wantExact, len(tc.msgs), tc.base)
 			}
 		})
+	}
+}
+
+// TestCheckpointSectionHeadingsParsedFromPrompt pins the prompt-is-contract
+// trick: the validator's expected headings are parsed from the protocol
+// prompt itself, so they cannot drift from what the model is told to emit.
+func TestCheckpointSectionHeadingsParsedFromPrompt(t *testing.T) {
+	want := []string{
+		"Goal", "Constraints & Preferences", "Completed Work", "Current State",
+		"Blockers", "Key Decisions", "Pending User Asks",
+		"Critical Context & Relevant Files",
+	}
+	got := checkpointSectionHeadings()
+	if len(got) != len(want) {
+		t.Fatalf("headings = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("heading[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestCheckpointSectionsValid(t *testing.T) {
+	valid := validCheckpoint()
+	if !checkpointSectionsValid(valid) {
+		t.Error("on-protocol summary rejected")
+	}
+	// Preamble prose + wrapping fence tolerated; headings still match.
+	fenced := "Sure, here is the checkpoint:\n```markdown\n" + valid + "```"
+	if !checkpointSectionsValid(fenced) {
+		t.Error("fenced on-protocol summary rejected")
+	}
+	// Fenced code inside Critical Context: `## ` lines in a content fence
+	// are data (shell comments, markdown snippets), not section headings.
+	withFencedCommands := validCheckpoint() +
+		"Working commands:\n```bash\n## this is a shell comment, not a heading\ncargo test -p parser\n```\n"
+	if !checkpointSectionsValid(withFencedCommands) {
+		t.Error("fenced shell comment misread as a heading")
+	}
+	// ~~~ fences count too, and a ~~~ line inside a ``` block is data.
+	withTildeFence := validCheckpoint() +
+		"Working commands:\n~~~bash\n## this is a shell comment, not a heading\ncargo test -p parser\n~~~\n"
+	if !checkpointSectionsValid(withTildeFence) {
+		t.Error("tilde-fenced content misread as headings")
+	}
+	nestedTilde := validCheckpoint() +
+		"Working commands:\n```bash\n~~~\n## still a shell comment\n~~~\ncargo test\n```\n"
+	if !checkpointSectionsValid(nestedTilde) {
+		t.Error("~~~ inside a ``` block misread as a fence toggle")
+	}
+	// A BOM before the first heading is tolerated.
+	if !checkpointSectionsValid("\ufeff" + validCheckpoint()) {
+		t.Error("summary with a leading BOM rejected")
+	}
+	if checkpointSectionsValid("") {
+		t.Error("empty summary accepted")
+	}
+	if checkpointSectionsValid("## Goal\n(none)") {
+		t.Error("truncated summary accepted")
+	}
+	// Reordered sections must fail — order carries protocol meaning.
+	reordered := "## Goal\n## Current State\n## Completed Work\n## Blockers\n" +
+		"## Constraints & Preferences\n## Key Decisions\n## Pending User Asks\n" +
+		"## Critical Context & Relevant Files\n"
+	if checkpointSectionsValid(reordered) {
+		t.Error("reordered sections accepted")
+	}
+	// Translated headings violate the literal-label rule.
+	if checkpointSectionsValid(strings.ReplaceAll(valid, "## Goal", "## 目标")) {
+		t.Error("translated heading accepted")
+	}
+}
+
+// TestCompressOlderMessagesCheckpointRetriesOnce: an off-protocol first
+// draft triggers exactly one corrective retry (which receives the draft as
+// assistant context), and the retry's on-protocol reply is what gets used.
+func TestCompressOlderMessagesCheckpointRetriesOnce(t *testing.T) {
+	msgs := make([]provider.Message, 0, PruneTurnAge+10)
+	for i := 0; i < PruneTurnAge+5; i++ {
+		msgs = append(msgs,
+			provider.Message{Role: "user", Content: "real user message", Origin: provider.OriginUser},
+			provider.Message{Role: "assistant", Content: "real assistant reply", Origin: provider.OriginUser},
+		)
+	}
+	f := &fakeSummarizer{responses: []string{
+		"Here is a summary of our chat, let me know if you need anything else!",
+		validCheckpoint(),
+	}}
+	out, err := compressOlderMessages(msgs, f, "fake-model")
+	if err != nil {
+		t.Fatalf("compress: %v", err)
+	}
+	if f.calls != 2 {
+		t.Errorf("calls = %d, want 2 (one corrective retry)", f.calls)
+	}
+	if len(f.requestMsgs) != 2 {
+		t.Fatalf("captured %d requests, want 2", len(f.requestMsgs))
+	}
+	retryMsgs := f.requestMsgs[1]
+	if len(retryMsgs) != 4 {
+		t.Fatalf("retry request has %d messages, want [system, user, assistant draft, corrective]", len(retryMsgs))
+	}
+	if retryMsgs[2].Role != "assistant" || !strings.Contains(retryMsgs[2].Content, "Here is a summary of our chat") {
+		t.Errorf("retry request missing the model's own draft as assistant context: %+v", retryMsgs[2])
+	}
+	if retryMsgs[3].Role != "user" || !strings.Contains(retryMsgs[3].Content, "did not follow the required section protocol") {
+		t.Errorf("retry request missing the corrective nudge: %+v", retryMsgs[3])
+	}
+	if !strings.Contains(out[0].Content, "## Goal") {
+		t.Errorf("final summary should be the on-protocol retry: %q", out[0].Content[:200])
+	}
+}
+
+// TestCompressOlderMessagesCheckpointSoftFallback: when even the retry is
+// off-protocol, the better of the two substantive drafts is still used — a
+// degraded summary beats failing and re-triggering compaction every turn.
+func TestCompressOlderMessagesCheckpointSoftFallback(t *testing.T) {
+	msgs := make([]provider.Message, 0, PruneTurnAge+10)
+	for i := 0; i < PruneTurnAge+5; i++ {
+		msgs = append(msgs,
+			provider.Message{Role: "user", Content: "real user message", Origin: provider.OriginUser},
+			provider.Message{Role: "assistant", Content: "real assistant reply", Origin: provider.OriginUser},
+		)
+	}
+	// Substantive prose (>= 80 runes) that ignores the English heading
+	// protocol — the quality gate must accept it as a soft fallback.
+	first := "The conversation covered the parser refactor in some depth: the lexer, the token stream, " +
+		"error positions, and the remaining test failures were all discussed, and nothing was finally resolved."
+	second := first + " It ended with an open question about escaped-quote handling in the tokenizer."
+	f := &fakeSummarizer{responses: []string{first, second}}
+	out, err := compressOlderMessages(msgs, f, "fake-model")
+	if err != nil {
+		t.Fatalf("soft fallback must not fail: %v", err)
+	}
+	if f.calls != 2 {
+		t.Errorf("calls = %d, want 2", f.calls)
+	}
+	if !strings.Contains(out[0].Content, "escaped-quote handling") {
+		t.Errorf("fallback should use the better retry draft: %q", out[0].Content)
+	}
+}
+
+// TestCompressOlderMessagesRejectsJunkSoftFallback: a short acknowledgement
+// or refusal ("好的", "junk") is not a summary. Replacing the whole
+// pre-cutoff history with it would erase the conversation, so compaction
+// must fail and let the caller keep the pruned messages.
+func TestCompressOlderMessagesRejectsJunkSoftFallback(t *testing.T) {
+	msgs := make([]provider.Message, 0, PruneTurnAge+10)
+	for i := 0; i < PruneTurnAge+5; i++ {
+		msgs = append(msgs,
+			provider.Message{Role: "user", Content: "real user message", Origin: provider.OriginUser},
+			provider.Message{Role: "assistant", Content: "real assistant reply", Origin: provider.OriginUser},
+		)
+	}
+	for _, drafts := range [][]string{
+		{"好的", "junk"},
+		{"I can't help with that.", "好的"},
+	} {
+		f := &fakeSummarizer{responses: drafts}
+		if out, err := compressOlderMessages(msgs, f, "fake-model"); err == nil {
+			t.Fatalf("junk drafts %q accepted: %q", drafts, out[0].Content)
+		}
+	}
+}
+
+// TestCompressOlderMessagesEmptySummaryFails: an empty reply must still fail
+// (existing behavior) — replacing the whole history with a stub is worse
+// than keeping the pruned list.
+func TestCompressOlderMessagesEmptySummaryFails(t *testing.T) {
+	msgs := make([]provider.Message, 0, PruneTurnAge+10)
+	for i := 0; i < PruneTurnAge+5; i++ {
+		msgs = append(msgs,
+			provider.Message{Role: "user", Content: "real user message", Origin: provider.OriginUser},
+			provider.Message{Role: "assistant", Content: "real assistant reply", Origin: provider.OriginUser},
+		)
+	}
+	f := &fakeSummarizer{responses: []string{"  "}}
+	if _, err := compressOlderMessages(msgs, f, "fake-model"); err == nil {
+		t.Fatal("empty summary must fail")
+	}
+	if f.calls != 1 {
+		t.Errorf("calls = %d, want 1 (no retry on empty)", f.calls)
 	}
 }

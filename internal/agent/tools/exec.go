@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +29,122 @@ type execArgs struct {
 // tool_result event metadata and strip it from the content the model sees.
 // Uses the ASCII Unit Separator so it never collides with shell output.
 const MetaSandboxPrefix = "\x1fFC_META:sandbox\x1f\n"
+
+// execOutputCapBytes caps how much an exec result returns to the model in
+// one call — the same bound class as read_file's cap. Without it a runaway
+// `cat` or `find` over the workspace pushes the model past its context and
+// surfaces as an empty response that ends the turn.
+const execOutputCapBytes = 32 * 1024
+
+// capExecResult bounds an exec tool result to execOutputCapBytes. The note
+// (with the artifact path) comes FIRST, before head and tail: compaction's
+// tail retention truncates an oversized tool result to its head bytes, and
+// a note buried mid-result would lose the artifact pointer exactly when
+// the result is large enough to need one. The full output is spilled to
+// .tool-outputs/ in the session workspace so the model can read the rest
+// with read_file instead of re-running the command (its side effects
+// already happened; a re-run may not be idempotent). Spill is best-effort:
+// with no host workspace dir (cloud store, or no session bound yet) the
+// result is simply truncated. The result passed here must NOT already
+// carry MetaSandboxPrefix — callers apply the prefix around this call so
+// the prefix stays the first line for the agent loop to extract.
+func capExecResult(r *Registry, out string) string {
+	if len(out) <= execOutputCapBytes {
+		return out
+	}
+	// Head and tail are both kept — the head carries the failure, the tail
+	// the final state — with slack reserved for the note and the marker.
+	headLen := execOutputCapBytes*3/4 - 512
+	tailLen := execOutputCapBytes / 4
+	head := string(cutAtRuneBoundary([]byte(out), headLen))
+	tailStart := len(out) - tailLen
+	for tailStart < len(out) && (out[tailStart]&0xC0) == 0x80 {
+		tailStart++ // skip past a split multi-byte rune's continuation bytes
+	}
+	tail := out[tailStart:]
+
+	note := fmt.Sprintf(
+		"[exec output truncated: showing the first %d and last %d bytes of %d total.",
+		len(head), len(tail), len(out))
+	if dir := r.hostWorkspaceDir(); dir != "" {
+		if path, err := writeToolOutputArtifact(dir, out); err == nil {
+			rel, relErr := filepath.Rel(dir, path)
+			if relErr != nil {
+				rel = path
+			}
+			note += fmt.Sprintf(
+				" The full output is saved at `%s` — read_file that path (offset/limit for large files) instead of re-running the command.",
+				filepath.ToSlash(rel))
+		} else {
+			note += " The full output could not be saved."
+		}
+	} else {
+		note += " The full output is not retained (no local workspace)."
+	}
+	return note + "]\n" + head + "\n[... middle bytes skipped ...]\n" + tail
+}
+
+// writeToolOutputArtifact spills an oversized tool output into the session
+// workspace under .tool-outputs/, with a millisecond-timestamped name.
+// O_CREATE|O_EXCL avoids both the stat-then-write race (two exec calls in
+// the same millisecond overwriting each other) and a leftover artifact
+// taking the name.
+func writeToolOutputArtifact(workspaceDir, content string) (string, error) {
+	outDir := filepath.Join(workspaceDir, ".tool-outputs")
+	// Refuse a pre-planted symlink or regular file at the .tool-outputs
+	// path: os.MkdirAll would follow a symlink to an arbitrary target
+	// (e.g. /etc or the operator's home) and spill tool output there.
+	if fi, err := os.Lstat(outDir); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return "", fmt.Errorf(".tool-outputs at %s is not a plain directory; refusing to write tool output through it", outDir)
+		}
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return "", err
+	}
+	// Belt-and-suspenders: even after MkdirAll, confirm the resolved outDir
+	// still lives under the resolved workspace. Catches a symlinked
+	// workspaceDir or a race that swapped the dir between Lstat and MkdirAll.
+	realWs, err := filepath.EvalSymlinks(workspaceDir)
+	if err != nil {
+		return "", err
+	}
+	realOut, err := filepath.EvalSymlinks(outDir)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(realWs, realOut)
+	if err != nil {
+		return "", err
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf(".tool-outputs at %s escapes the workspace %s; refusing to write tool output", outDir, workspaceDir)
+	}
+	base := fmt.Sprintf("exec-%d", time.Now().UnixMilli())
+	for i := 0; i < 100; i++ {
+		name := base + ".txt"
+		if i > 0 {
+			name = fmt.Sprintf("%s-%d.txt", base, i)
+		}
+		path := filepath.Join(outDir, name)
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if os.IsExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if _, err := f.WriteString(content); err != nil {
+			f.Close()
+			return "", err
+		}
+		if err := f.Close(); err != nil {
+			return "", err
+		}
+		return path, nil
+	}
+	return "", fmt.Errorf("no free artifact name in %s after 100 attempts", outDir)
+}
 
 // execProgressNoticeAfter is how long a foreground exec may run before the
 // user gets a one-shot out-of-band "still running" bubble on IM channels.
@@ -238,7 +356,7 @@ func makeExecToolFull(r *Registry, sbCfg *SandboxConfig, envProvider SkillEnvPro
 		// sandboxRequired flag covers the case where the runtime decided
 		// sandbox is mandatory after construction (sibling agent wanted
 		// it, or admin flipped settings.sandbox.enabled mid-process).
-		useSandbox := args.Sandbox || (sbCfg != nil && sbCfg.Enabled) || (r != nil && r.sandboxRequired)
+		useSandbox := args.Sandbox || (sbCfg != nil && sbCfg.Enabled) || (r != nil && r.bindState().sandboxRequired)
 
 		// Background mode is host-only in v1. Sandbox-mode background
 		// would need StartBackground / Poll / Kill on sandbox.Executor
@@ -272,7 +390,7 @@ func makeExecToolFull(r *Registry, sbCfg *SandboxConfig, envProvider SkillEnvPro
 			defer stopProgressNotice()
 			sb := sbCfg.Pool.Get(sbCfg.AgentID, sbCfg.Image, sbCfg.Workspace, sbCfg.Policy)
 			out, err := sb.Exec(execCtx, command, "/workspace")
-			return MetaSandboxPrefix + out, err
+			return MetaSandboxPrefix + capExecResult(r, out), err
 		}
 		// Sandbox was requested but no executor is wired — refuse rather
 		// than running on the host shell. SetExecutor swaps this closure
@@ -310,10 +428,10 @@ func makeExecToolFull(r *Registry, sbCfg *SandboxConfig, envProvider SkillEnvPro
 
 		result := string(output)
 		if err != nil {
-			return fmt.Sprintf("%s\nError: %s", result, err.Error()), err
+			return capExecResult(r, fmt.Sprintf("%s\nError: %s", result, err.Error())), err
 		}
 
-		return result, nil
+		return capExecResult(r, result), nil
 	}
 }
 
@@ -541,9 +659,9 @@ func registerHostExec(r *Registry, envProvider SkillEnvProvider, skillDirs []str
 			out, err := cmd.CombinedOutput()
 			result := string(out)
 			if err != nil {
-				return fmt.Sprintf("%s\nError: %s", result, err.Error()), err
+				return capExecResult(r, fmt.Sprintf("%s\nError: %s", result, err.Error())), err
 			}
-			return result, nil
+			return capExecResult(r, result), nil
 		})
 }
 
@@ -652,7 +770,7 @@ func registerSandboxedExec(r *Registry, ex sandbox.Executor) {
 		if err != nil && looksLikeSandboxAbsence(err, out) && buildinfo.IsHostExecAllowed() {
 			err = fmt.Errorf("%w\n[hint: this looks like a sandbox-environment miss (binary or path not present in the container). If the command needs the user's actual host machine — e.g. `fluctio upgrade`, `~/Downloads`, host CLI tools — retry with the `host_exec` tool instead.]", err)
 		}
-		return MetaSandboxPrefix + out, err
+		return MetaSandboxPrefix + capExecResult(r, out), err
 	})
 }
 

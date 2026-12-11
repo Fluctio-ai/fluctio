@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fluctio-ai/fluctio/internal/agent"
@@ -2600,3 +2601,153 @@ func generateRandomToken(length int) string {
 // debugLog is used from various handlers for diagnostic events; kept as a
 // thin wrapper so handler files don't import slog directly.
 func debugLog(msg string, kv ...any) { slog.Debug(msg, kv...) }
+
+// btwRequest is the POST /api/chat/btw body: a side question answered from
+// the session's committed history while the main turn keeps running.
+type btwRequest struct {
+	AgentID   string `json:"agentId"`
+	SessionID string `json:"sessionId"`
+	Question  string `json:"question"`
+}
+
+// beginBTW / endBTW gate one side question per session at a time: a second
+// one would run a second subagent loop over the same history — harmless for
+// correctness (btw persists nothing) but a token firehose.
+func (s *Server) beginBTW(agentID, sessionKey string) bool {
+	s.btwMu.Lock()
+	defer s.btwMu.Unlock()
+	if s.btwActive == nil {
+		s.btwActive = map[string]bool{}
+	}
+	key := agentID + "|" + sessionKey
+	if s.btwActive[key] {
+		return false
+	}
+	s.btwActive[key] = true
+	return true
+}
+
+func (s *Server) endBTW(agentID, sessionKey string) {
+	s.btwMu.Lock()
+	defer s.btwMu.Unlock()
+	delete(s.btwActive, agentID+"|"+sessionKey)
+}
+
+// handleChatBtw streams a side-question answer as SSE events:
+//   data: {"type":"delta","delta":"..."}   (answer text, possibly repeated)
+//   data: {"type":"error","error":"..."}   (on failure, terminal)
+//   data: {"type":"done","answer":"..."}   (full answer, terminal)
+//
+// Unlike the chat stream this response is attached to the request context:
+// closing the panel or tab cancels the answer — a btw nobody is watching is
+// pure token burn, unlike a main turn whose reply lands in the archive.
+func (s *Server) handleChatBtw(w http.ResponseWriter, r *http.Request) {
+	var req btwRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.Question) == "" {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "question is required"})
+		return
+	}
+	// An empty session id would collapse every caller onto the agent-wide
+	// mutex key "agent|" (beginBTW), so one anonymous btw would lock out all
+	// sessions of that agent. Reject before taking the slot.
+	if strings.TrimSpace(req.SessionID) == "" {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "sessionId is required"})
+		return
+	}
+	if s.requireAgentOwner(w, r, req.AgentID) == nil {
+		return
+	}
+	ag := s.resolveAgent(r, req.AgentID)
+	if ag == nil {
+		jsonResponse(w, http.StatusNotFound, map[string]any{"error": "agent not found"})
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": "streaming unsupported"})
+		return
+	}
+	if !s.beginBTW(req.AgentID, req.SessionID) {
+		jsonResponse(w, http.StatusConflict, map[string]any{"error": "another side question is already running for this session"})
+		return
+	}
+	defer s.endBTW(req.AgentID, req.SessionID)
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	flusher.Flush()
+
+	// writeMu guards every write to w + flusher: RunBTW's delta callback and
+	// the keepalive goroutine below run concurrently, and net/http's
+	// ResponseWriter is not safe for concurrent use.
+	var writeMu sync.Mutex
+	writeBtwEvent := func(event string, payload map[string]any) {
+		// Copy instead of in-place mutation: callers reuse their maps and a
+		// stray "type" key would leak into the wire payload.
+		out := make(map[string]any, len(payload)+1)
+		for k, v := range payload {
+			out[k] = v
+		}
+		out["type"] = event
+		data, err := json.Marshal(out)
+		if err != nil {
+			return
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		fmt.Fprintf(w, "data: %s\n\n", data)
+		flusher.Flush()
+	}
+
+	// Keepalive while RunBTW is thinking: proxies (nginx 60s default,
+	// Cloudflare 100s) drop an idle SSE connection otherwise. The goroutine
+	// is always joined before this handler returns — writing to w after the
+	// handler returned would race the freed ResponseWriter.
+	stopKeepalive := make(chan struct{})
+	keepaliveDone := make(chan struct{})
+	var stopKeepaliveOnce sync.Once
+	stopKeepaliveNow := func() {
+		stopKeepaliveOnce.Do(func() { close(stopKeepalive) })
+		<-keepaliveDone
+	}
+	defer stopKeepaliveNow()
+	go func() {
+		defer close(keepaliveDone)
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopKeepalive:
+				return
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+				writeMu.Lock()
+				fmt.Fprint(w, ": ping\n\n")
+				flusher.Flush()
+				writeMu.Unlock()
+			}
+		}
+	}()
+
+	answer, runErr := ag.RunBTW(r.Context(), req.SessionID, req.Question, func(delta string) {
+		writeBtwEvent("delta", map[string]any{"delta": delta})
+	})
+	// Join the pinger before the terminal event so no ping can land after
+	// `done`/`error` on the wire.
+	stopKeepaliveNow()
+	if r.Context().Err() != nil {
+		return // client walked away; the wire is gone
+	}
+	if runErr != nil {
+		writeBtwEvent("error", map[string]any{"error": runErr.Error()})
+		return
+	}
+	writeBtwEvent("done", map[string]any{"answer": answer})
+}

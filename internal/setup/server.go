@@ -99,6 +99,12 @@ type AgentHandle interface {
 	// document along their question threads and lets the model write it
 	// into the KB via its note/flash/todo tools; returns the report text.
 	RunResearchComposeTurn(ctx context.Context, rootQuestion string, nodes []agent.ResearchComposeNode, instruction string) (string, error)
+	// RunBTW answers one side question (/api/chat/btw) from the session's
+	// committed history while the main turn keeps running: subagent loop
+	// over a read-only toolset, seeded with the archive up to the last
+	// settled assistant message. Persists nothing; onDelta streams the
+	// answer as it is generated.
+	RunBTW(ctx context.Context, sessionKey string, question string, onDelta func(string)) (string, error)
 }
 
 // AgentProvider is implemented by gateway.UserSpace's agent manager — used
@@ -138,6 +144,11 @@ type Server struct {
 	// mutex because streams and stop calls race.
 	turnCancels   map[string]*turnCancelEntry
 	turnCancelsMu sync.Mutex
+	// btwActive gates one side question (/api/chat/btw) per session —
+	// a second would run a second subagent loop over the same history.
+	// Keyed agentID|sessionID; lazily created.
+	btwMu     sync.Mutex
+	btwActive map[string]bool
 	// configMu serializes the config read-modify-write handlers (PUT
 	// /api/config, /api/tools, /api/plugins/{id}). They load the whole
 	// namespaced config, patch it in memory, and sweep every namespace
@@ -394,6 +405,7 @@ func (s *Server) Run(ctx context.Context) error {
 	mux.HandleFunc("PATCH /api/chat/sessions/{key}/chat-only", auth(s.handleSetSessionChatOnly))
 	mux.HandleFunc("PATCH /api/chat/sessions/{key}/pin", auth(s.handleSetSessionPinned))
 	mux.HandleFunc("POST /api/chat/sessions/fork", auth(s.handleForkSession))
+	mux.HandleFunc("POST /api/chat/btw", auth(s.handleChatBtw))
 	mux.HandleFunc("POST /api/chat/sessions/{key}/rewind", auth(s.handleRewindSession))
 	// Capability probe (GET on the rewind path must answer 405). The
 	// /api/ catch-all below matches any method, so leaving GET

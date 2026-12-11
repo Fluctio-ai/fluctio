@@ -43,8 +43,19 @@ func (a *Agent) RunSubagent(ctx context.Context, task string, maxIterations int)
 // subagentLoopOpts tunes runSubagentLoop for callers other than
 // delegate_task. Zero value = the delegate_task behavior.
 type subagentLoopOpts struct {
+	// systemBase, when non-empty, replaces a.ctxBuilder.BuildSystemPrompt()
+	// as the system prompt head. /btw precomputes it under the agent's bind
+	// lock so the loop's one-shot read cannot race a concurrent bindSession
+	// rewriting the ctxBuilder mid-turn — the loop itself then never calls
+	// BuildSystemPrompt on that path.
+	systemBase string
 	// systemSuffix replaces subagentSystemSuffix when set.
 	systemSuffix func() string
+	// history, when set, is inserted between the system prompt and the
+	// task's user message — inherited context for callers that seed the
+	// sub-agent with a conversation prefix (the /btw side question).
+	// delegate_task leaves it nil: its task is self-contained.
+	history []provider.Message
 	// allowedTools restricts the visible toolset to these names (nil =
 	// everything except delegate_task).
 	allowedTools map[string]bool
@@ -52,10 +63,14 @@ type subagentLoopOpts struct {
 	// Research node turns run outside any chat stream, so they skip it.
 	emitProgress bool
 	// onText, when set, streams each Chat call and receives that call's
-	// accumulated content. Research node turns use it to persist the
-	// leading summary block while the rest of the answer is still
-	// generating; nil keeps the non-streaming Chat path (delegate_task).
+	// accumulated content after a chunk containing a fence marker (the
+	// research-node early-summary contract). nil keeps the non-streaming
+	// Chat path (delegate_task).
 	onText func(string)
+	// onDelta, when set, streams each Chat call and receives every content
+	// chunk as it arrives — the /btw side question's UI feed. Takes
+	// priority over onText when both are set (btw never sets both).
+	onDelta func(string)
 }
 
 // runSubagentLoop is a self-contained ReAct loop used by delegate_task.
@@ -105,11 +120,18 @@ func (a *Agent) runSubagentLoop(ctx context.Context, task string, maxIterations 
 	if opts.systemSuffix != nil {
 		suffix = opts.systemSuffix
 	}
-	systemPrompt := a.ctxBuilder.BuildSystemPrompt() + suffix()
+	var systemBase string
+	if opts.systemBase != "" {
+		systemBase = opts.systemBase
+	} else {
+		systemBase = a.ctxBuilder.BuildSystemPrompt()
+	}
+	systemPrompt := systemBase + suffix()
 	messages := []provider.Message{
 		{Role: "system", Content: systemPrompt},
-		{Role: "user", Content: task},
 	}
+	messages = append(messages, opts.history...)
+	messages = append(messages, provider.Message{Role: "user", Content: task})
 
 	// Filter delegate_task out of the sub-agent's toolset — no nesting
 	// in v1. Other tools (web_fetch, exec, file ops, MCP, …) flow
@@ -128,11 +150,16 @@ func (a *Agent) runSubagentLoop(ctx context.Context, task string, maxIterations 
 		toolDefs = append(toolDefs, t)
 	}
 
-	// One call shape for both loop sites: research opts into streaming via
-	// onText (for its early summary); delegate_task stays on blocking Chat.
+	// One call shape for all three loop sites: research opts into streaming
+	// via onText (fence-triggered early summary); btw opts into streaming
+	// via onDelta (per-chunk answer text); delegate_task stays on blocking
+	// Chat.
 	chat := func(msgs []provider.Message, tools []provider.Tool) (*provider.Response, error) {
+		if opts.onDelta != nil {
+			return a.chatStreamToResponse(ctx, msgs, tools, nil, opts.onDelta)
+		}
 		if opts.onText != nil {
-			return a.chatStreamToResponse(ctx, msgs, tools, opts.onText)
+			return a.chatStreamToResponse(ctx, msgs, tools, opts.onText, nil)
 		}
 		return a.bgProvider().Chat(ctx, msgs, tools, a.model, a.maxTokens, a.temperature)
 	}
@@ -260,6 +287,14 @@ func (a *Agent) runSubagentLoop(ctx context.Context, task string, maxIterations 
 		// collapse to block — a subagent has no session and no /yes channel
 		// to answer a prompt. Results stay paired by tool_use id.
 		toExec, blocked := a.filterSubagentCalls(resp.ToolCalls)
+		// Execution-time enforcement of the caller's tool allowlist
+		// (e.g. /btw's read-only set): the catalog filter at loop start
+		// only HIDES tools from the model — a hallucinated call, or one
+		// echoing a tool name from the inherited history, must be refused
+		// here too, not executed behind the catalog's back.
+		if opts.allowedTools != nil {
+			toExec = applyToolAllowlist(toExec, blocked, opts.allowedTools)
+		}
 		execResults := a.engine.executeToolsConcurrently(ctx, a.registry, toExec, a.workspacePath, modeAllow)
 		resultsByID := make(map[string]toolCallResult, len(resp.ToolCalls))
 		for _, r := range execResults {
@@ -332,7 +367,7 @@ func (a *Agent) runSubagentLoop(ctx context.Context, task string, maxIterations 
 // once below. The call is under the first-token watchdog: a dead stream
 // used to park here until the subagent's whole wall-time budget ran out
 // and got reported as "task was too large".
-func (a *Agent) chatStreamToResponse(ctx context.Context, messages []provider.Message, tools []provider.Tool, onText func(string)) (*provider.Response, error) {
+func (a *Agent) chatStreamToResponse(ctx context.Context, messages []provider.Message, tools []provider.Tool, onText func(string), onDelta func(string)) (*provider.Response, error) {
 	sr, watchdog, cancelStream, err := a.openWatchedStream(ctx, a.bgProvider(), messages, tools)
 	if err != nil {
 		return nil, err
@@ -349,7 +384,10 @@ func (a *Agent) chatStreamToResponse(ctx context.Context, messages []provider.Me
 		watchdog.mark()
 		if chunk.Content != "" {
 			content.WriteString(chunk.Content)
-			if strings.Contains(chunk.Content, "`") {
+			if onDelta != nil {
+				onDelta(chunk.Content)
+			}
+			if onText != nil && strings.Contains(chunk.Content, "`") {
 				onText(content.String())
 			}
 		}
@@ -411,6 +449,31 @@ func (a *Agent) filterSubagentCalls(calls []provider.ToolCall) (toExec []provide
 		}
 	}
 	return toExec, blocked
+}
+
+// applyToolAllowlist moves every pending call whose tool is not in the
+// allowlist into the blocked map with a denial result. Nil allowlist is a
+// no-op (the delegate_task default: everything except delegate_task).
+// Pure function; mutates only the blocked map it is given.
+func applyToolAllowlist(toExec []provider.ToolCall, blocked map[string]toolCallResult, allowed map[string]bool) []provider.ToolCall {
+	if allowed == nil {
+		return toExec
+	}
+	kept := make([]provider.ToolCall, 0, len(toExec))
+	for _, tc := range toExec {
+		if allowed[tc.Function.Name] {
+			kept = append(kept, tc)
+			continue
+		}
+		blocked[tc.ID] = toolCallResult{
+			toolCallID: tc.ID,
+			toolName:   tc.Function.Name,
+			result: denyMessageBypass(fmt.Sprintf(
+				"tool %q is outside this run's allowed toolset (read-only run): the call was not executed",
+				tc.Function.Name)),
+		}
+	}
+	return kept
 }
 
 // subagentSystemSuffix is appended to the agent's normal system prompt

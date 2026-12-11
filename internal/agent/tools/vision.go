@@ -7,8 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"image"
-	"image/jpeg"
 	_ "image/gif"
+	"image/jpeg"
 	_ "image/png"
 	"os"
 	"path/filepath"
@@ -172,6 +172,36 @@ const visionMaxFileBytes = 25 * 1024 * 1024
 // during Decode even though the file itself is tiny.
 const visionMaxPixels = 20000
 
+// reencodeJPEGBytes is the shared decode → pixel-guard → downscale → JPEG
+// pipeline behind ReadImageAsDataURL and ReencodeImageData. label is the
+// source path (quoted into error messages) for ReadImageAsDataURL, or ""
+// for ReencodeImageData, which keeps its terse, path-less error style.
+func reencodeJPEGBytes(data []byte, maxSide, quality int, label string) ([]byte, error) {
+	// Cheap header-only probe before the full decode rejects dimension
+	// bombs without allocating their pixel buffers.
+	if cfg, _, dErr := image.DecodeConfig(bytes.NewReader(data)); dErr == nil {
+		if cfg.Width > visionMaxPixels || cfg.Height > visionMaxPixels {
+			if label != "" {
+				return nil, fmt.Errorf("vision: image %q is %dx%d, over the %dpx limit — downscale it first", label, cfg.Width, cfg.Height, visionMaxPixels)
+			}
+			return nil, fmt.Errorf("vision: image is %dx%d, over the %dpx limit", cfg.Width, cfg.Height, visionMaxPixels)
+		}
+	}
+	img, format, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		if label != "" {
+			return nil, fmt.Errorf("vision: decode %q (detected format %q) — if it's HEIC/SVG or another unsupported format, ask the user to convert to PNG/JPEG first: %w", label, format, err)
+		}
+		return nil, fmt.Errorf("vision: decode: %w", err)
+	}
+	img = downscaleIfNeeded(img, maxSide)
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
+		return nil, fmt.Errorf("vision: encode jpeg: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
 // ReadImageAsDataURL reads the file at path, decodes it (any registered
 // format: PNG/JPEG/GIF/BMP/TIFF/WEBP), downscales if its longest side exceeds
 // visionMaxSide, and re-encodes as JPEG into a data: URL. Re-encoding to JPEG
@@ -188,23 +218,11 @@ func ReadImageAsDataURL(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("vision: read image %q: %w", path, err)
 	}
-	// Cheap header-only probe before the full decode rejects
-	// dimension bombs without allocating their pixel buffers.
-	if cfg, _, dErr := image.DecodeConfig(bytes.NewReader(data)); dErr == nil {
-		if cfg.Width > visionMaxPixels || cfg.Height > visionMaxPixels {
-			return "", fmt.Errorf("vision: image %q is %dx%d, over the %dpx limit — downscale it first", path, cfg.Width, cfg.Height, visionMaxPixels)
-		}
-	}
-	img, format, err := image.Decode(bytes.NewReader(data))
+	out, err := reencodeJPEGBytes(data, visionMaxSide, 85, path)
 	if err != nil {
-		return "", fmt.Errorf("vision: decode %q (detected format %q) — if it's HEIC/SVG or another unsupported format, ask the user to convert to PNG/JPEG first: %w", path, format, err)
+		return "", err
 	}
-	img = downscaleIfNeeded(img, visionMaxSide)
-	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85}); err != nil {
-		return "", fmt.Errorf("vision: encode jpeg: %w", err)
-	}
-	return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(buf.Bytes()), nil
+	return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(out), nil
 }
 
 // downscaleIfNeeded shrinks src so its longest side is at most maxSide, using
@@ -227,4 +245,19 @@ func downscaleIfNeeded(src image.Image, maxSide int) image.Image {
 	dst := image.NewRGBA(image.Rect(0, 0, nw, nh))
 	draw.CatmullRom.Scale(dst, dst.Bounds(), src, b, draw.Over, nil)
 	return dst
+}
+
+// ReencodeImageData decodes raw image bytes, downscales so the longest side
+// is at most maxSide, and re-encodes as JPEG at the given quality. Used by
+// the request media budget to shrink already-inlined images (data URLs)
+// without touching the original files.
+//
+// No raw-size guard on purpose: these bytes already passed
+// ReadImageAsDataURL's 25MB file cap at ingest, and re-imposing it here
+// would strand the LARGEST inlined images — exactly the ones the budget
+// most needs to shrink — at the placeholder fallback. Decode bombs are
+// still rejected by the pixel-dimension guard below, which is the actual
+// memory defense.
+func ReencodeImageData(data []byte, maxSide, quality int) ([]byte, error) {
+	return reencodeJPEGBytes(data, maxSide, quality, "")
 }

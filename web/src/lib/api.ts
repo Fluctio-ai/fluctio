@@ -1317,6 +1317,99 @@ export async function steerChat(
   return data?.buffered === true;
 }
 
+// consumeSSE drains an SSE response body, parsing every `data: ` line as
+// JSON and passing it to onData. Returning true from onData ends the loop
+// early. The reader is always released (including on throw / abort) so a
+// half-consumed stream can't leak the connection — the shape every SSE
+// caller here needs, so both stream functions share it.
+async function consumeSSE<T>(
+  res: Response,
+  onData: (evt: T) => boolean | void,
+  invalidEventMsg: string,
+): Promise<void> {
+  if (!res.body) return;
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      for (const line of lines) {
+        if (!line.startsWith("data: ")) continue;
+        let evt: T;
+        try {
+          evt = JSON.parse(line.slice(6)) as T;
+        } catch {
+          throw new Error(invalidEventMsg);
+        }
+        if (onData(evt) === true) return;
+      }
+    }
+  } finally {
+    try { await reader.cancel(); } catch { /* ignore */ }
+  }
+}
+
+// btwChat asks a side question against the session's committed history
+// while the main turn keeps running (POST /api/chat/btw, SSE). onDelta
+// receives answer text as it streams; resolves with the full answer.
+// Throws with the server's error message on failure (including 409, when
+// another side question is already running for the session).
+export async function btwChat(
+  agentId: string,
+  sessionId: string,
+  question: string,
+  onDelta: (delta: string) => void,
+  signal?: AbortSignal,
+): Promise<string> {
+  const res = await apiFetch("/api/chat/btw", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ agentId, sessionId, question }),
+    signal,
+  });
+  if (!res.ok) {
+    // 409 = another side question is already running for this session.
+    // Surface the sentinel "conflict" instead of the server's English body
+    // so the caller can render its localized message.
+    if (res.status === 409) throw new Error("conflict");
+    let msg = `btw failed: ${res.status}`;
+    try {
+      const data = await res.json();
+      if (data?.error) msg = String(data.error);
+    } catch { /* non-JSON body — keep status fallback */ }
+    throw new Error(msg);
+  }
+  if (!res.body) throw new Error("btw failed: no body");
+  let answer = "";
+  let gotDone = false;
+  await consumeSSE<{ type?: string; delta?: string; error?: string; answer?: string }>(
+    res,
+    (evt) => {
+      if (evt.type === "delta" && evt.delta) {
+        answer += evt.delta;
+        onDelta(evt.delta);
+      } else if (evt.type === "error") {
+        throw new Error(String(evt.error || "btw failed"));
+      } else if (evt.type === "done") {
+        answer = String(evt.answer ?? answer);
+        gotDone = true;
+        return true;
+      }
+    },
+    "btw failed: malformed event from server",
+  );
+  // A stream that ends without `done` was cut by a proxy mid-answer; the
+  // partial text is not a complete answer, so report it as an error rather
+  // than handing the caller a truncated reply.
+  if (!gotDone) throw new Error("btw stream interrupted before completion");
+  return answer;
+}
+
 // stopChat deliberately ends the in-flight turn for the session. Stop is
 // no longer "abort the SSE fetch": a dropped connection now lets the turn
 // finish server-side (events persist; a reloaded UI backfills), so the
@@ -1526,39 +1619,20 @@ export async function sendChatStream(
   }
   if (!res.body) throw new Error("stream failed: no body");
 
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
   let sawEvent = false;
-
   // Reader loop exits on either an explicit {type:"done"} event from the
-  // server or a clean stream end (done flag from getReader). We tear down
-  // early on "done" so any trailing bytes that may have been queued behind
-  // the final flush don't get re-parsed and surfaced as spurious errors.
-  let finished = false;
-  while (!finished) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-
-    for (const line of lines) {
-      if (!line.startsWith("data: ")) continue;
-      try {
-        const evt = JSON.parse(line.slice(6)) as ChatStreamEvent;
-        sawEvent = true;
-        onEvent(evt);
-        if (evt.type === "done") {
-          finished = true;
-        }
-      } catch {
-        throw new Error("stream failed: malformed event from server");
-      }
-    }
-  }
-  try { await reader.cancel(); } catch { /* ignore */ }
+  // server or a clean stream end. consumeSSE tears the reader down on the
+  // "done" early return so any trailing bytes queued behind the final flush
+  // don't get re-parsed and surfaced as spurious errors.
+  await consumeSSE<ChatStreamEvent>(
+    res,
+    (evt) => {
+      sawEvent = true;
+      onEvent(evt);
+      return evt.type === "done";
+    },
+    "stream failed: malformed event from server",
+  );
   if (!sawEvent) {
     throw new Error("stream ended without any response from the server");
   }

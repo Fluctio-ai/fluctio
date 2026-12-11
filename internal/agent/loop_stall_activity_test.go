@@ -165,7 +165,7 @@ func TestSubagentStreamStallFailsFast(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	_, err := a.chatStreamToResponse(ctx,
-		[]provider.Message{{Role: "user", Content: "hi"}}, nil, func(string) {})
+		[]provider.Message{{Role: "user", Content: "hi"}}, nil, func(string) {}, nil)
 	var stall *firstTokenStallError
 	if !errors.As(err, &stall) {
 		t.Fatalf("want firstTokenStallError, got %v", err)

@@ -96,7 +96,7 @@ func makeDeliverFile(r *Registry) ToolFunc {
 			src = visibleRoot
 		} else if strings.HasPrefix(src, "/workspace/") {
 			src = filepath.Join(visibleRoot, strings.TrimPrefix(src, "/workspace"))
-		} else if filepath.IsAbs(src) && !r.callerHostTrusted {
+		} else if filepath.IsAbs(src) && !r.bindState().callerHostTrusted {
 			// Host-untrusted callers may only deliver files from the system
 			// temp directory — the area exec/screenshot flows actually write
 			// to. Anything else (operator home, dotfiles, system dirs) is

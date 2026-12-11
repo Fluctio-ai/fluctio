@@ -69,6 +69,7 @@ const (
 // path-like arg should call this rather than inventing its own
 // classification.
 func (r *Registry) routeFor(path string, op Operation) RouteTarget {
+	st := r.bindState()
 	// Stored-artifact patterns always route to their dedicated store
 	// regardless of deployment mode — these are persistence concerns,
 	// not "where does this command run" concerns.
@@ -82,7 +83,7 @@ func (r *Registry) routeFor(path string, op Operation) RouteTarget {
 		return RouteSkillStore
 	}
 
-	sandboxOK := r.executor != nil
+	sandboxOK := st.executor != nil
 
 	// Rule 1: cloud / hosted deploy → sandbox is mandatory for everything
 	// that doesn't fall under the stored-artifact routes above. If the
@@ -111,7 +112,7 @@ func (r *Registry) routeFor(path string, op Operation) RouteTarget {
 		if isFluctioInternalPath(path) {
 			return RouteSandbox
 		}
-		if r.callerHostTrusted && isExplicitHostScope(path) {
+		if st.callerHostTrusted && isExplicitHostScope(path) {
 			return RouteHostFS
 		}
 		return RouteSandbox

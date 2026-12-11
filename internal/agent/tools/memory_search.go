@@ -406,7 +406,7 @@ func makeMemorySearch(r *Registry, workspace string, fts FTSSearcher) ToolFunc {
 									RecallID:   recallID,
 									AgentID:    r.agentID,
 									UserID:     r.userID,
-									SessionKey: r.sessionID,
+									SessionKey: r.bindState().sessionID,
 									Query:      args.Query,
 									Scores:     scores,
 									Lambda:     lambda,
@@ -811,7 +811,7 @@ func SemanticMemRecall(ctx context.Context, db *store.DBStore, emb embedding.Emb
 	}
 	for _, h := range kept {
 		dh := store.RecallDebugHit{
-			ID:   strconv.FormatInt(h.ID, 10),
+			ID:    strconv.FormatInt(h.ID, 10),
 			Ranks: map[string]int{},
 		}
 		if r, ok := ftsRank[h.ID]; ok {
@@ -1098,7 +1098,7 @@ func fileRecencyWeight(filePath string, now time.Time) float64 {
 // float32 vectors, as a float64 in [-1, 1]. Returns 0 for empty or
 // mismatched-length input.
 // round4 rounds to 4 decimals for stored scores (one place, one precision).
-func round4(v float64) float64 { return math.Round(v * 10000) / 10000 }
+func round4(v float64) float64 { return math.Round(v*10000) / 10000 }
 
 // Cosine is the exported cosine similarity (delegates to cosineSim) for
 // harnesses like recallcheck that replay the fusion math outside the tool.
