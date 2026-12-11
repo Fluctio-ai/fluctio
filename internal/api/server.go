@@ -45,7 +45,10 @@ type UserSpaceView struct {
 type UserLookupFn func(ctx context.Context, userID string) (*store.UserRecord, bool)
 
 // SessionListerFn lists an agent's session rows for the models endpoint.
-type SessionListerFn func(ctx context.Context, agentID string) ([]store.SessionMeta, error)
+// limit is the payload bound handed down by the caller — implementations
+// apply it in the query (bound and order belong to the store, not the
+// formatter).
+type SessionListerFn func(ctx context.Context, agentID string, limit int) ([]store.SessionMeta, error)
 
 // Server handles the OpenAI-compatible API and WebSocket gateway.
 type Server struct {

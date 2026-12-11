@@ -280,7 +280,7 @@ func (s *Server) HandleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// forking; anything else is a caller-chosen conversation name
 	// routed through the (api, "", chatID) triple, minting on first use.
 	sessionPin := ""
-	if ag.SessionExists(sessionKey) {
+	if ag.Sessions().SessionExists(sessionKey) {
 		sessionPin = sessionKey
 	}
 
@@ -461,7 +461,8 @@ func (s *Server) fullResponse(w http.ResponseWriter, reply, chatID, model string
 // surface their caller-chosen chat_id, every other row its session_key
 // (which the chat handler pins directly via InboundMessage.SessionKey,
 // so web/IM conversations are continuable from this API, not just
-// visible). owned_by carries the source channel for context.
+// visible). owned_by carries the source channel for context, and
+// created mirrors the session's last activity.
 func buildModelsList(metas []store.SessionMeta) []modelEntry {
 	list := make([]modelEntry, 0, len(metas)+1)
 	list = append(list, modelEntry{ID: defaultSessionKey, Object: "model", OwnedBy: "fluctio"})
@@ -475,7 +476,7 @@ func buildModelsList(metas []store.SessionMeta) []modelEntry {
 			continue
 		}
 		seen[id] = true
-		list = append(list, modelEntry{ID: id, Object: "model", OwnedBy: m.Channel})
+		list = append(list, modelEntry{ID: id, Object: "model", Created: m.UpdatedAt.Unix(), OwnedBy: m.Channel})
 		if len(list) >= modelsListCap {
 			break
 		}
@@ -511,7 +512,7 @@ func (s *Server) HandleListModels(w http.ResponseWriter, r *http.Request) {
 	var metas []store.SessionMeta
 	if s.sessionLister != nil {
 		var err error
-		if metas, err = s.sessionLister(r.Context(), agentID); err != nil {
+		if metas, err = s.sessionLister(r.Context(), agentID, modelsListCap); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{
 				"error": map[string]string{"message": "list sessions: " + err.Error(), "type": "server_error"},
 			})

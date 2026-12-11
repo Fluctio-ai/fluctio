@@ -235,7 +235,10 @@ func runGateway(port int) error {
 	apiSrv := api.NewServer(&apiResolver{gw: gw}, authResolver, gwCfg)
 	apiSrv.SetMeter(gw.Usage())
 	apiSrv.SetQuotaStore(gw.QuotaStore())
-	apiSrv.SetSessionLister(gw.Store().ListSessions)
+	apiSrv.SetSessionLister(func(ctx context.Context, agentID string, limit int) ([]store.SessionMeta, error) {
+		metas, _, err := gw.Store().ListSessionsPaginated(ctx, []string{agentID}, 0, limit)
+		return metas, err
+	})
 	webSrv.SetAPIServer(apiSrv)
 
 	// Coding-agent project runtime: long-lived dev-server sandbox +
