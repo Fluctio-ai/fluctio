@@ -1974,31 +1974,75 @@ export function ChatScreen() {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  // Deep-link from the daily-diary #seq-N anchor: history renders
-  // asynchronously after navigation, so the browser's native hash-scroll
-  // fires before the target bubble exists. Poll briefly for the element,
-  // then center it — and yield stickToBottom so the bottom-auto-scroll
-  // doesn't yank the view away.
+  // Deep-link from the daily-diary #seq-N anchor (single or `~end` range —
+  // the jump lands on the range's start). History renders asynchronously
+  // after navigation, so the browser's native hash-scroll fires before the
+  // target bubble exists. Poll for the element; when the target seq sits
+  // below the loaded window (a diary link can point many pages back), walk
+  // older pages down — prepending contiguously so the list stays gap-free
+  // and loadMoreOlder's cursor chain stays intact — until earliestSeqRef
+  // covers it, then center it. stickToBottom is yielded up front so neither
+  // the initial tail scroll nor the [messages] auto-scroll fights the jump.
   useEffect(() => {
     const hash = typeof window !== "undefined" ? window.location.hash : "";
     if (!hash.startsWith("#seq-")) return;
-    const id = hash.slice(1);
+    const targetSeq = parseInt(hash.slice(5), 10);
+    if (!Number.isFinite(targetSeq) || targetSeq < 0) return;
+    // Resolve the anchor id from the parsed seq, not the raw hash: range
+    // links carry `#seq-a~b` and no DOM node owns that id.
+    const id = `seq-${targetSeq}`;
     // The target bubble may sit outside the mounted render window —
     // expand it to the full list so the poll below can find the node.
     setRenderFrom(0);
+    stickToBottomRef.current = false;
+    const agent = selectedAgent;
+    const sid = sessionId;
+    let cancelled = false;
     let tries = 0;
+    // One older page per tick, same cursor chain as loadMoreOlder; the
+    // shared loadingMoreRef serializes against user scroll-up fetches.
+    const fetchTowardTarget = async () => {
+      if (loadingMoreRef.current) return;
+      loadingMoreRef.current = true;
+      setLoadingOlder(true);
+      try {
+        const res = await getChatHistoryWithCursor(agent, sid, { before: earliestSeqRef.current, limit: HISTORY_PAGE });
+        if (cancelled || viewedSessionRef.current !== sid || viewedAgentRef.current !== agent) return;
+        if (!res.history || res.history.length === 0) {
+          hasMoreRef.current = false;
+          return;
+        }
+        const built = buildChatMessages(res.history);
+        setMessages((prev) => [...built, ...prev]);
+        setRenderFrom(0);
+        earliestSeqRef.current = res.earliestSeq;
+        hasMoreRef.current = res.hasMore;
+        tries = 0; // page made progress — restart the give-up countdown
+      } catch { /* the poll retries while tries allow */ }
+      finally {
+        loadingMoreRef.current = false;
+        setLoadingOlder(false);
+      }
+    };
     const iv = setInterval(() => {
+      if (cancelled) return;
       const el = document.getElementById(id);
       if (el) {
         clearInterval(iv);
-        stickToBottomRef.current = false;
         el.scrollIntoView({ behavior: "smooth", block: "center" });
         return;
       }
-      if (++tries > 25) clearInterval(iv); // ~5s, then give up
+      if (++tries > 60) clearInterval(iv); // ~12s without progress, then give up
+      // Wait for the initial page; stop walking once the loaded range
+      // covers targetSeq (element just not flushed yet) or the archive
+      // ends — the poll then either finds the node or times out quietly.
+      if (subscribeSinceRef.current < 0) return;
+      if (earliestSeqRef.current <= targetSeq || !hasMoreRef.current) return;
+      if (loadingMoreRef.current) return;
+      void fetchTowardTarget();
     }, 200);
-    return () => clearInterval(iv);
-  }, [sessionId]);
+    return () => { cancelled = true; clearInterval(iv); };
+  }, [sessionId, selectedAgent]);
 
   // Watch the scroll container so we know whether to keep auto-scrolling
   // as new content arrives. 64px slack absorbs streaming jitter — without
