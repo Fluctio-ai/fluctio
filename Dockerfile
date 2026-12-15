@@ -18,13 +18,23 @@ RUN STATIC_EXPORT=1 pnpm build
 
 # --- Stage 2: Build Go binary ---
 FROM golang:1.25-alpine AS go-builder
-RUN apk add --no-cache git
+RUN apk add --no-cache git python3
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 # Embed the built web UI
 COPY --from=web-builder /src/web/out internal/setup/web
+# Refresh the embedded model-meta table from models.dev at image build time
+# so new models / updated limits ship without a manual script run. Only
+# lives in the builder stage (python3 is not in the final runtime image).
+# Best-effort: set FLUCTIO_REFRESH_MODEL_META=0 for offline/reproducible
+# builds; on network/parse failure keep the committed snapshot and continue.
+ARG FLUCTIO_REFRESH_MODEL_META=1
+RUN if [ "$FLUCTIO_REFRESH_MODEL_META" = "1" ]; then \
+        python3 scripts/extract_model_meta.py --refresh || \
+        echo "WARN: model-meta refresh failed; using committed internal/config/model_meta.json"; \
+    fi
 ARG VERSION=dev
 ARG COMMIT=unknown
 ARG DATE=unknown

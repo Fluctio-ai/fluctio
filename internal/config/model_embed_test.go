@@ -26,9 +26,9 @@ func TestBuiltinMetaTable(t *testing.T) {
 		// extended-context beta) — refreshed snapshot trusts the source.
 		"claude-sonnet-4": {ContextWindow: 200000, MaxTokens: 64000},
 		"gpt-5":           {ContextWindow: 400000, MaxTokens: 128000},
-		// deepseek-chat resolves to the v3.x window; v4 SKUs (1M) are
-		// listed under their own ids.
-		"deepseek-chat": {ContextWindow: 128000, MaxTokens: 8192},
+		// deepseek-chat's first-party entry was retired upstream; the
+		// remaining aggregator listing reports the 128K window + 128K output.
+		"deepseek-chat": {ContextWindow: 131072, MaxTokens: 131072},
 		// The bare grok-4-fast id was retired upstream; xAI serves the
 		// split variants.
 		"grok-4-fast-non-reasoning": {ContextWindow: 2000000, MaxTokens: 30000},
