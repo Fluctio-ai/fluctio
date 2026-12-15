@@ -158,8 +158,8 @@ export default function AgentContextPage() {
 
   // Save the three generation/loop budgets together. Empty or non-positive
   // inputs clear the override (fall back to agents.defaults → system
-  // default of 8192 / 0.7 / 20). Throws on failure so the auto-save hook
-  // can surface its error state and roll the fields back.
+  // default: auto model max output / 0.7 / 20). Throws on failure so the
+  // auto-save hook can surface its error state and roll the fields back.
   const saveGeneration = async () => {
     const patch: AgentUpdatePayload = {};
     const mt = parseInt(maxTokens, 10);
@@ -496,8 +496,8 @@ export default function AgentContextPage() {
 
       {/* Generation + loop budgets — per-agent overrides for maxTokens,
           temperature, and the ReAct tool-iteration cap. Empty = inherit
-          the system default (8192 / 0.7 / 20); the agent falls back to
-          agents.defaults → system when an override is cleared. */}
+          the system default (auto model max output / 0.7 / 20); the agent
+          falls back to agents.defaults → system when an override is cleared. */}
       <SettingsCard>
         <CardHead
           icon={SlidersHorizontal}
@@ -509,7 +509,7 @@ export default function AgentContextPage() {
             <DecimalInput
               value={maxTokens}
               onChange={wrapGen(setMaxTokens)}
-              placeholder="8192"
+              placeholder="auto"
             />
           </Field>
           <Field label={t("context.temperature")} hint={t("context.temperatureHint")}>

@@ -579,6 +579,9 @@ type anthropicMessageStart struct {
 }
 
 type anthropicMessageDelta struct {
+	Delta struct {
+		StopReason string `json:"stop_reason"`
+	} `json:"delta"`
 	Usage anthropicUsage `json:"usage"`
 }
 
@@ -639,6 +642,7 @@ func (p *AnthropicProvider) ChatStream(ctx context.Context, messages []Message, 
 		}
 		blocks := make(map[int]*blockState)
 		var usage Usage
+		var finishReason string
 
 		for scanner.Scan() {
 			line := scanner.Text()
@@ -663,6 +667,9 @@ func (p *AnthropicProvider) ChatStream(ctx context.Context, messages []Message, 
 			case "message_delta":
 				var md anthropicMessageDelta
 				if json.Unmarshal([]byte(data), &md) == nil {
+					if md.Delta.StopReason != "" {
+						finishReason = md.Delta.StopReason
+					}
 					if md.Usage.OutputTokens > 0 {
 						usage.OutputTokens = md.Usage.OutputTokens
 					}
@@ -768,6 +775,7 @@ func (p *AnthropicProvider) ChatStream(ctx context.Context, messages []Message, 
 					ThinkingSignature: thinkingSig,
 					Usage:             usage,
 					Done:              true,
+					FinishReason:      finishReason,
 				}:
 				case <-ctx.Done():
 				}
@@ -799,6 +807,7 @@ func (p *AnthropicProvider) parseSSE(body io.Reader) (*Response, error) {
 	}
 	blocks := make(map[int]*blockState)
 	var usage Usage
+	var finishReason string
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -824,6 +833,9 @@ func (p *AnthropicProvider) parseSSE(body io.Reader) (*Response, error) {
 		case "message_delta":
 			var md anthropicMessageDelta
 			if json.Unmarshal([]byte(data), &md) == nil {
+				if md.Delta.StopReason != "" {
+					finishReason = md.Delta.StopReason
+				}
 				if md.Usage.OutputTokens > 0 {
 					usage.OutputTokens = md.Usage.OutputTokens
 				}
@@ -884,8 +896,9 @@ func (p *AnthropicProvider) parseSSE(body io.Reader) (*Response, error) {
 	}
 
 	result := &Response{
-		Content: contentBuilder.String(),
-		Usage:   usage,
+		Content:      contentBuilder.String(),
+		Usage:        usage,
+		FinishReason: finishReason,
 	}
 	var thinkingBuilder strings.Builder
 	var thinkingSig string

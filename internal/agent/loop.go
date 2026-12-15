@@ -20,6 +20,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/codeany-ai/open-agent-sdk-go/costtracker"
 
@@ -1273,6 +1275,7 @@ func (a *Agent) streamChatToResponseWithOptions(ctx context.Context, messages []
 		thinkingSig    string
 		rawAssistant   json.RawMessage
 		streamUsage    provider.Usage
+		finishReason   string
 	)
 	for {
 		chunk, ok := sr.Next()
@@ -1320,6 +1323,9 @@ func (a *Agent) streamChatToResponseWithOptions(ctx context.Context, messages []
 			}
 			if len(chunk.RawAssistant) > 0 {
 				rawAssistant = chunk.RawAssistant
+			}
+			if chunk.FinishReason != "" {
+				finishReason = chunk.FinishReason
 			}
 			if chunk.Usage.InputTokens > 0 || chunk.Usage.OutputTokens > 0 ||
 				chunk.Usage.CacheReadTokens > 0 || chunk.Usage.CacheCreationTokens > 0 {
@@ -1392,6 +1398,7 @@ func (a *Agent) streamChatToResponseWithOptions(ctx context.Context, messages []
 		Thinking:     thinking,
 		Usage:        streamUsage,
 		RawAssistant: rawAssistant,
+		FinishReason: finishReason,
 	}
 	a.recordLLMCallDiag(ctx, time.Since(start), llmDiagInfo{
 		status: "ok", resp: resp, msgCount: msgCount, hasImage: hasImg,
@@ -4148,6 +4155,9 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	// turn so a model that keeps hitting the cap can't loop forever asking
 	// itself to "continue". Phase 3 (see looksTruncated + the nudge below).
 	truncationRetried := false
+	// danglingRetried caps the dangling-action-announcement nudge at one
+	// retry per turn (see looksDanglingAction + the nudge below).
+	danglingRetried := false
 	// emptyRetried caps the empty-response nudge at one retry per turn —
 	// same shape as truncationRetried. Without it, a model that keeps
 	// returning empty responses would burn every remaining iteration on
@@ -4363,6 +4373,23 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 				replyParts = append(replyParts, resp.Content)
 				messages = append(messages, asst)
 				messages = append(messages, continuationNudge())
+				continue
+			}
+			// Dangling action announcement: after the model has already run
+			// tools this turn, it sometimes stops with "…：" (or repeats the
+			// same trailing clause) and no tool calls, treating the half-
+			// finished announcement as a final answer. Persist/emit what it
+			// wrote and nudge it once to actually finish the work.
+			if i > 0 && !danglingRetried && looksDanglingAction(resp.Content) {
+				danglingRetried = true
+				slog.Warn("model stopped at a dangling action announcement with no tool call, nudging once",
+					"agent", a.name, "iteration", i+1)
+				asst := provider.Message{Role: "assistant", Content: resp.Content, Thinking: resp.Thinking, Metadata: kbSourcesMetadata(kbSources), Timestamp: time.Now().UnixMilli(), RawAssistant: resp.RawAssistant}
+				sess.Append(asst)
+				emitEvent(ctx, ChatEvent{Type: "content", Data: map[string]any{"content": resp.Content}})
+				replyParts = append(replyParts, resp.Content)
+				messages = append(messages, asst)
+				messages = append(messages, danglingActionNudge())
 				continue
 			}
 			kbMeta := kbSourcesMetadata(kbSources)
@@ -5785,16 +5812,17 @@ func annotateReachability(toolName, resultContent string, reg *tools.Registry) s
 // to synthesis — surfacing the constraint explicitly is the cheapest
 // nudge that produces a usable artifact.
 // looksTruncated is the Phase-3 heuristic for "the model hit max_tokens and
-// got cut off mid-answer". FastClaw's provider.Response carries no finish_
-// reason, so we infer from token usage: when maxTokens is set and the
-// response consumed ≥90% of it without emitting any tool calls, the answer
-// was very likely truncated. Conservative on purpose — the downside of a
-// false positive is one harmless "please continue" round; the downside of a
-// false negative is a half-delivered reply. The 90% floor avoids firing on
-// ordinary long answers that happen to use a lot of tokens but still
-// finished cleanly well under the cap.
+// got cut off mid-answer". Prefer the provider's authoritative finish
+// reason ("length" for OpenAI-compat, "max_tokens" for Anthropic); when the
+// provider omitted it, fall back to inferring from token usage: when
+// maxTokens is set and the response consumed ≥90% of it without emitting
+// any tool calls, the answer was very likely truncated. Conservative on
+// purpose — the downside of a false positive is one harmless "please
+// continue" round; the downside of a false negative is a half-delivered
+// reply. The 90% floor avoids firing on ordinary long answers that happen
+// to use a lot of tokens but still finished cleanly well under the cap.
 func looksTruncated(resp *provider.Response, maxTokens int) bool {
-	if resp == nil || maxTokens <= 0 {
+	if resp == nil {
 		return false
 	}
 	if resp.HasToolCalls() {
@@ -5804,12 +5832,73 @@ func looksTruncated(resp *provider.Response, maxTokens int) bool {
 		// already classified by classifyToolError.
 		return false
 	}
+	if resp.FinishReason == "length" || resp.FinishReason == "max_tokens" {
+		return true
+	}
+	if maxTokens <= 0 {
+		return false
+	}
 	out := resp.Usage.OutputTokens
 	if out <= 0 {
 		// Provider didn't report usage — can't infer, don't fire.
 		return false
 	}
 	return out >= maxTokens*9/10
+}
+
+// looksDanglingAction reports whether a no-tool-call assistant reply reads
+// as an unfinished action announcement rather than a complete answer:
+//
+//   (a) it ends with a colon ("：" or ":"), optionally followed by closing
+//       markdown emphasis/backticks/quotes — the model said it was about to
+//       do something and then stopped; or
+//   (b) it ends with the exact same short clause (4–60 runes) repeated
+//       back-to-back twice.
+//
+// Used only after tool calls have already run this turn, as a nudge trigger.
+func looksDanglingAction(content string) bool {
+	s := strings.TrimSpace(content)
+	if s == "" {
+		return false
+	}
+	// (a) trailing colon, allowing closing markdown/quotes after it.
+	tail := strings.TrimRight(s, " \t\r\n*_`\"'”’")
+	if r, _ := utf8.DecodeLastRuneInString(tail); r == '：' || r == ':' {
+		return true
+	}
+	// (b) exact same clause repeated back-to-back twice.
+	r := []rune(s)
+	n := len(r)
+	maxClause := 60
+	if n/2 < maxClause {
+		maxClause = n / 2
+	}
+	for l := 4; l <= maxClause; l++ {
+		start := n - 2*l
+		if start > 0 {
+			prev := r[start-1]
+			if !unicode.IsSpace(prev) && !strings.ContainsRune("。！？!?：:，,；;…", prev) {
+				continue
+			}
+		}
+		clause := string(r[start : start+l])
+		if clause != string(r[start+l:n]) || strings.TrimSpace(clause) == "" {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// danglingActionNudge is the transient user message appended when the model
+// stops at an action announcement ("…：") with no tool calls after already
+// running tools this turn. Non-persisted (messages-only) like
+// continuationNudge.
+func danglingActionNudge() provider.Message {
+	return provider.Message{
+		Role:    "user",
+		Content: "Your previous message stopped at an action announcement (ending in a colon or a repeated clause) without calling any tool, so the announced work was never done. Do not stop mid-sentence: immediately call the appropriate tool to carry out the announced work, or, if the work is already complete, deliver the full final result to the user now.",
+	}
 }
 
 // continuationNudge is the system message appended after a truncated

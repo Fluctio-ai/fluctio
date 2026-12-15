@@ -439,11 +439,46 @@ func TestLooksTruncated(t *testing.T) {
 		{"over cap", &provider.Response{Usage: provider.Usage{OutputTokens: 4096}}, 4096, true},
 		{"well under cap", &provider.Response{Usage: provider.Usage{OutputTokens: 1000}}, 4096, false},
 		{"just under 90%", &provider.Response{Usage: provider.Usage{OutputTokens: 3685}}, 4096, false},
+		{"finish reason length no usage", &provider.Response{FinishReason: "length"}, 4096, true},
+		{"finish reason max_tokens no usage", &provider.Response{FinishReason: "max_tokens"}, 4096, true},
+		{"finish reason length zero maxTokens", &provider.Response{FinishReason: "length"}, 0, true},
+		{"finish reason length with tool calls", &provider.Response{FinishReason: "length", ToolCalls: []provider.ToolCall{{}}}, 4096, false},
+		{"finish reason stop", &provider.Response{FinishReason: "stop"}, 4096, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			if got := looksTruncated(c.resp, c.maxTokens); got != c.want {
 				t.Errorf("looksTruncated(%+v, %d) = %v, want %v", c.resp, c.maxTokens, got, c.want)
+			}
+		})
+	}
+}
+
+// TestLooksDanglingAction covers the nudge trigger for a no-tool-call reply
+// that stops at an action announcement.
+func TestLooksDanglingAction(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{"colon announcement", "换纯文本方案，现在开始修改：", true},
+		{"ascii colon announcement", "Let me check the files:", true},
+		{"colon with markdown", "写生成脚本（数据驱动，四张卡共用模板）**：**", true},
+		{"colon with closing quote", "I will run this command:”", true},
+		{"repeated clause", "找 exec 视角的上传文件位置：找 exec 视角的上传文件位置：", true},
+		{"repeated clause after lead", "好的，我来处理。找上传位置找上传位置", true},
+		{"normal answer", "已完成修改并测试通过。", false},
+		{"question", "你希望我用哪种方案？", false},
+		{"empty", "", false},
+		{"whitespace only", "  \n\t ", false},
+		{"short repeat under 4 runes", "好好好", false},
+		{"numeric coincidence after text", "结果是20262026", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := looksDanglingAction(c.content); got != c.want {
+				t.Errorf("looksDanglingAction(%q) = %v, want %v", c.content, got, c.want)
 			}
 		})
 	}

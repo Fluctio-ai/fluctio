@@ -1877,7 +1877,7 @@ export interface AgentUpdatePayload {
   notifications?: AgentNotifyCfg;
   // Per-agent overrides for LLM generation + the ReAct iteration budget.
   // Omit to leave unchanged; pass <=0 to clear (fall back to the
-  // agents.defaults entry → system default 8192 / 0.7 / 20).
+  // agents.defaults entry → system default: auto model max output / 0.7 / 20).
   maxTokens?: number;
   temperature?: number;
   maxToolIterations?: number;

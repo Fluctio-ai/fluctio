@@ -242,6 +242,7 @@ type Response struct {
 	Thinking     string          // model's reasoning/thinking content (extracted for memory)
 	Usage        Usage           // token counts for metering (zero when provider didn't report)
 	RawAssistant json.RawMessage // exact API response message JSON (for cache-safe replay)
+	FinishReason string          // provider stop reason (e.g. "stop", "length", "end_turn", "max_tokens")
 }
 
 // HasToolCalls returns true if the response contains tool calls.
@@ -271,6 +272,9 @@ type StreamChunk struct {
 	// thinking mode) sees the correct top-level `reasoning_content` on
 	// replay, which it does not auto-generate.
 	RawAssistant json.RawMessage
+	// FinishReason is the provider stop reason, set on the final (Done)
+	// chunk (e.g. "stop", "length", "end_turn", "max_tokens").
+	FinishReason string
 }
 
 // StreamReader reads streaming chunks from an LLM response.

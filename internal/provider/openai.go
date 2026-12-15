@@ -558,6 +558,7 @@ func (p *OpenAIProvider) ChatStream(ctx context.Context, messages []Message, too
 		toolCalls := make(map[int]*ToolCall)
 		var contentBuilder, reasoningBuilder strings.Builder
 		var usage Usage
+		var finishReason string
 
 		for scanner.Scan() {
 			line := scanner.Text()
@@ -603,6 +604,7 @@ func (p *OpenAIProvider) ChatStream(ctx context.Context, messages []Message, too
 					Thinking:     reasoning,
 					Usage:        usage,
 					RawAssistant: raw,
+					FinishReason: finishReason,
 				}:
 				case <-ctx.Done():
 				}
@@ -624,6 +626,9 @@ func (p *OpenAIProvider) ChatStream(ctx context.Context, messages []Message, too
 
 			if len(chunk.Choices) == 0 {
 				continue
+			}
+			if chunk.Choices[0].FinishReason != "" {
+				finishReason = chunk.Choices[0].FinishReason
 			}
 
 			delta := chunk.Choices[0].Delta
@@ -763,6 +768,7 @@ func (p *OpenAIProvider) parseSSE(reader io.Reader) (*Response, error) {
 	var reasoningBuilder strings.Builder
 	toolCalls := make(map[int]*ToolCall)
 	var usage Usage
+	var finishReason string
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -789,6 +795,9 @@ func (p *OpenAIProvider) parseSSE(reader io.Reader) (*Response, error) {
 
 		if len(chunk.Choices) == 0 {
 			continue
+		}
+		if chunk.Choices[0].FinishReason != "" {
+			finishReason = chunk.Choices[0].FinishReason
 		}
 
 		delta := chunk.Choices[0].Delta
@@ -832,9 +841,10 @@ func (p *OpenAIProvider) parseSSE(reader io.Reader) (*Response, error) {
 
 	reasoning := reasoningBuilder.String()
 	result := &Response{
-		Content:  contentBuilder.String(),
-		Thinking: reasoning,
-		Usage:    usage,
+		Content:      contentBuilder.String(),
+		Thinking:     reasoning,
+		Usage:        usage,
+		FinishReason: finishReason,
 	}
 	for i := 0; i < len(toolCalls); i++ {
 		if tc, ok := toolCalls[i]; ok {

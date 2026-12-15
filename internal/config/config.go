@@ -1185,10 +1185,10 @@ func expandPath(path string) string {
 }
 
 // ApplyDefaults fills in zero-valued knobs on Agents.Defaults.
+// MaxTokens is intentionally left at 0 when unset: MergedAgentConfig
+// resolves 0 from the provider's ModelEntry, then the builtin model-meta
+// table (the model's max output), and only then falls back to 8192.
 func ApplyDefaults(cfg *Config) {
-	if cfg.Agents.Defaults.MaxTokens == 0 {
-		cfg.Agents.Defaults.MaxTokens = 8192
-	}
 	if cfg.Agents.Defaults.Temperature == 0 {
 		cfg.Agents.Defaults.Temperature = 0.7
 	}
@@ -1367,17 +1367,22 @@ func (cfg *Config) MergedAgentConfig(entry AgentEntry) ResolvedAgent {
 		}
 	}
 
-	// ModelEntry.ContextWindow → resolved (spec 1.4 priority: a non-zero
-	// entry value wins over the builtin table). Parse resolved.Model as
-	// "provider/modelId" and scan the merged Providers map for the
-	// matching ModelEntry. Runs before the table fallback below so the
-	// fallback's ==0 guard skips when the entry already filled a value.
-	if resolved.ContextWindow == 0 && resolved.Model != "" {
+	// ModelEntry.ContextWindow / MaxTokens → resolved (a non-zero entry value
+	// wins over the builtin table). Parse resolved.Model as "provider/modelId"
+	// and scan the merged Providers map for the matching ModelEntry. Runs
+	// before the table fallback below so its ==0 guard skips filled fields.
+	var modelEntryMaxTokens int
+	if resolved.Model != "" {
 		if parts := strings.SplitN(resolved.Model, "/", 2); len(parts) == 2 {
 			if pc, ok := resolved.Providers[parts[0]]; ok {
 				for _, m := range pc.Models {
-					if m.ID == parts[1] && m.ContextWindow > 0 {
-						resolved.ContextWindow = m.ContextWindow
+					if m.ID == parts[1] {
+						if resolved.ContextWindow == 0 && m.ContextWindow > 0 {
+							resolved.ContextWindow = m.ContextWindow
+						}
+						if m.MaxTokens > 0 {
+							modelEntryMaxTokens = m.MaxTokens
+						}
 						break
 					}
 				}
@@ -1385,24 +1390,49 @@ func (cfg *Config) MergedAgentConfig(entry AgentEntry) ResolvedAgent {
 		}
 	}
 
-	// Unified model-meta fallback: when ContextWindow or MaxTokens is still
-	// zero after the ModelEntry + entry + fileCfg resolution, fill from the
-	// builtin meta table so Phase 2 always has a non-zero threshold for
-	// known models. One lookup serves both fields (spec: entry > fileCfg >
-	// builtin table > 0; the 8192 MaxTokens default from ApplyDefaults is
-	// preserved because resolved.MaxTokens is non-zero by then).
-	if (resolved.ContextWindow == 0 || resolved.MaxTokens == 0) && resolved.Model != "" {
+	// Unified model-meta fallback: one lookup fills whichever of MaxTokens /
+	// ContextWindow is still unset after the system default + entry +
+	// fileCfg + ModelEntry resolution. Auto MaxTokens uses the model's max
+	// output (clamped); unknown models keep the historical 8192 floor.
+	if resolved.Model != "" && (resolved.ContextWindow == 0 ||
+		(resolved.MaxTokens == 0 && modelEntryMaxTokens <= 0)) {
 		if meta, ok := LookupModelMeta(resolved.Model); ok {
+			if resolved.MaxTokens == 0 && modelEntryMaxTokens <= 0 && meta.MaxTokens > 0 {
+				resolved.MaxTokens = clampAutoMaxTokens(meta)
+			}
 			if resolved.ContextWindow == 0 {
 				resolved.ContextWindow = meta.ContextWindow
 			}
-			if resolved.MaxTokens == 0 {
-				resolved.MaxTokens = meta.MaxTokens
-			}
 		}
+	}
+	if resolved.MaxTokens == 0 && modelEntryMaxTokens > 0 {
+		resolved.MaxTokens = modelEntryMaxTokens
+	}
+	if resolved.MaxTokens == 0 {
+		resolved.MaxTokens = 8192
 	}
 
 	return resolved
+}
+
+// maxAutoOutputTokens caps table-derived output budgets at 128K (the current
+// ceiling of mainstream flagship models) so dirty upstream rows that copy
+// the 1M context window into maxOutputTokens aren't sent verbatim to APIs.
+const maxAutoOutputTokens = 131072
+
+// clampAutoMaxTokens bounds the builtin table's output limit so it never
+// exceeds 128K or half the model's context window (keeping room for input
+// and compaction on small/shared-window models). Explicit operator settings
+// bypass this clamp.
+func clampAutoMaxTokens(meta ModelMeta) int {
+	out := meta.MaxTokens
+	if out > maxAutoOutputTokens {
+		out = maxAutoOutputTokens
+	}
+	if meta.ContextWindow > 0 && out > meta.ContextWindow/2 {
+		out = meta.ContextWindow / 2
+	}
+	return out
 }
 
 // ResolveAgents builds resolved agent configs from a list of entries.

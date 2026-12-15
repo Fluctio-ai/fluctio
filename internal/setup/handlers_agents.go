@@ -521,9 +521,9 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 		// MaxTokens / Temperature / MaxToolIterations are per-agent
 		// overrides for LLM generation + the ReAct iteration budget. ptr
 		// so nil = leave unchanged; <=0 = clear (fall back to the
-		// agents.defaults entry → system default of 8192 / 0.7 / 20).
-		// Stored in the agents.defaults config row next to model /
-		// promptMode; MergedAgentConfig forwards them to ResolvedAgent.
+		// agents.defaults entry → system default: auto model max output /
+		// 0.7 / 20). Stored in the agents.defaults config row next to
+		// model / promptMode; MergedAgentConfig forwards them to ResolvedAgent.
 		MaxTokens         *int     `json:"maxTokens,omitempty"`
 		Temperature       *float64 `json:"temperature,omitempty"`
 		MaxToolIterations *int     `json:"maxToolIterations,omitempty"`
