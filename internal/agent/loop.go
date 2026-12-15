@@ -4608,9 +4608,7 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 					summary = firstNonEmptyLine(resultContent)
 				}
 				a.registry.RecordToolFailure(r.toolName, tc.Function.Arguments, summary)
-				if cat, hint := classifyToolError(resultContent); cat != "" {
-					resultContent = resultContent + "\n[失败类别: " + cat + "] [可恢复: " + hint + "]"
-				}
+				resultContent = appendToolErrorTag(r.toolName, resultContent)
 				// Per-tool consecutive-failure streak. Unlike
 				// allFailedRounds (which resets on ANY round success),
 				// this counts one tool's failures across rounds even
@@ -5478,9 +5476,7 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 			// ("port 5030", "timeout 5s config", "http 4xx docs") are NOT
 			// mis-tagged. Mirrors the main (non-streaming) path's gate at loop.go:2737.
 			if isFailedToolResult(r.err, resultContent) {
-				if cat, hint := classifyToolError(resultContent); cat != "" {
-					resultContent = resultContent + "\n[失败类别: " + cat + "] [可恢复: " + hint + "]"
-				}
+				resultContent = appendToolErrorTag(r.toolName, resultContent)
 			}
 			a.hooks.Run(ctx, &HookContext{AgentName: a.name, Point: AfterToolCall, ToolName: r.toolName, ToolResult: resultContent, Error: r.err, Channel: msg.Channel, AccountID: msg.AccountID, ChatID: msg.ChatID, UserID: a.ownerUserID, GoalSessionKey: a.registry.GoalSessionKey(), IsPlanMode: isPlanMode(msg.Params), Source: msg.Source})
 
@@ -5655,6 +5651,8 @@ const (
 	hintMissingFile = "这个路径上没有文件。先核对路径是否写错；若文件是沙盒 exec 的脚本写出来的，注意写到 /tmp 等沙盒本地目录的产物，沙盒外的工具（vision、read_file 等）读不到——要让它们可读，请把文件写到 /workspace 下（exec 的当前目录就在其中），再以 /workspace/<相对路径> 引用；确实拿不到再跳过该步并告知用户，或调 deliver_file 投递已有产物"
 	// 缺文件，且路径在沙盒临时目录：文件系统不一致。
 	hintSandboxScratchFile = "找不到的文件在沙盒临时目录（/tmp 等）下：那是沙盒自己的文件系统，沙盒外的工具（vision、read_file 等）按同一路径读不到它。让脚本把产物写到 /workspace 下（exec 的当前目录就在其中），再以 /workspace/<相对路径> 引用后重试；确实拿不到再跳过该步并告知用户，或调 deliver_file 投递已有产物"
+	// exec 在沙盒内部读 /tmp 缺文件：多半是沙盒空闲回收重建清空了 /tmp。
+	hintExecScratchMissing = "找不到的文件在沙盒临时目录（/tmp 等）下：exec 本身就在沙盒内运行，这通常是因为沙盒空闲回收重建后 /tmp 已被清空（或生成它的上一步脚本未成功运行），不要再尝试修改或读取已丢失的 /tmp 脚本。请把完整脚本与中间产物直接写到 /workspace（exec 当前工作目录）下重新执行；确实拿不到再跳过该步并告知用户"
 )
 
 // sandboxScratchPathRE matches the scratch directories a sandboxed script
@@ -5693,6 +5691,10 @@ func missingFile(c string) bool {
 // the failure text. A result carrying both (a script whose converter binary
 // is absent, then its output file) gets both, command first.
 func envMissingHint(content string) string {
+	return envMissingHintFor("", content)
+}
+
+func envMissingHintFor(toolName, content string) string {
 	c := strings.ToLower(content)
 	var parts []string
 	if missingCommand(c) {
@@ -5700,7 +5702,11 @@ func envMissingHint(content string) string {
 	}
 	if missingFile(c) {
 		if sandboxScratchPathRE.MatchString(content) {
-			parts = append(parts, hintSandboxScratchFile)
+			if toolName == "exec" {
+				parts = append(parts, hintExecScratchMissing)
+			} else {
+				parts = append(parts, hintSandboxScratchFile)
+			}
 		} else {
 			parts = append(parts, hintMissingFile)
 		}
@@ -5711,10 +5717,23 @@ func envMissingHint(content string) string {
 // classifyToolError 对失败的工具结果文本做分类 + recovery 提示。
 // 非失败文本（无 error 信号）返回 ("", "")。纯函数，便于测试。
 func classifyToolError(content string) (category, hint string) {
+	return classifyToolErrorFor("", content)
+}
+
+// appendToolErrorTag appends the structured failure category + recovery hint
+// to a failed tool result, leaving non-failure texts untouched.
+func appendToolErrorTag(toolName, content string) string {
+	if cat, hint := classifyToolErrorFor(toolName, content); cat != "" {
+		return content + "\n[失败类别: " + cat + "] [可恢复: " + hint + "]"
+	}
+	return content
+}
+
+func classifyToolErrorFor(toolName, content string) (category, hint string) {
 	c := strings.ToLower(content)
 	switch {
 	case missingCommand(c) || missingFile(c):
-		return "env_missing", envMissingHint(content)
+		return "env_missing", envMissingHintFor(toolName, content)
 	case strings.Contains(c, "permission denied") ||
 		strings.Contains(c, "access is denied") ||
 		strings.Contains(c, "access denied"):

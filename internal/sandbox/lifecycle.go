@@ -41,6 +41,10 @@ type LifecyclePool struct {
 	// lazy-creation re-hydrates from the durable store).
 	lastUsed map[string]time.Time
 	hydrated map[string]bool
+	// justRecreated marks keys torn down by the idle sweeper whose next
+	// Exec should tell the model that /tmp was wiped by the recreate (so
+	// it stops referencing dead scratch files).
+	justRecreated map[string]bool
 	// scopes maps the same composite key back to (agentID, sessionID) so
 	// flush + release paths can talk to the right workspace scope without
 	// re-parsing the key.
@@ -76,9 +80,10 @@ func NewLifecyclePool(inner ExecutorPool, idleTTL, sweep time.Duration) *Lifecyc
 		inner:    inner,
 		idleTTL:  idleTTL,
 		sweep:    sweep,
-		lastUsed: make(map[string]time.Time),
-		hydrated: make(map[string]bool),
-		scopes:   make(map[string]sandboxScope),
+		lastUsed:      make(map[string]time.Time),
+		hydrated:      make(map[string]bool),
+		justRecreated: make(map[string]bool),
+		scopes:        make(map[string]sandboxScope),
 		stopCh:   make(chan struct{}),
 		done:     make(chan struct{}),
 	}
@@ -167,6 +172,10 @@ func (p *LifecyclePool) evictIdle() {
 			slog.Warn("sandbox evict failed", "agent", sc.agentID, "session", sc.sessionID, "error", err)
 			continue
 		}
+		k := poolKey(sc.agentID, sc.projectID, sc.sessionID)
+		p.mu.Lock()
+		p.justRecreated[k] = true
+		p.mu.Unlock()
 		slog.Info("sandbox evicted (idle)", "agent", sc.agentID, "session", sc.sessionID, "idleTTL", p.idleTTL)
 	}
 }
@@ -237,7 +246,11 @@ func (p *LifecyclePool) syncSnapshot(ctx context.Context, sc sandboxScope, ex Ex
 //
 // Contract matches ExecutorPool.Get so LifecyclePool is a drop-in wrapper.
 func (p *LifecyclePool) Get(ctx context.Context, agentID, projectID, sessionID string) (Executor, error) {
-	return &lazyExecutor{pool: p, scope: sandboxScope{agentID: agentID, projectID: projectID, sessionID: sessionID}}, nil
+	return &lazyExecutor{
+		pool:  p,
+		key:   poolKey(agentID, projectID, sessionID),
+		scope: sandboxScope{agentID: agentID, projectID: projectID, sessionID: sessionID},
+	}, nil
 }
 
 // Release forwards to the inner pool and drops the lastUsed entry. Useful
@@ -248,6 +261,7 @@ func (p *LifecyclePool) Release(agentID, projectID, sessionID string) error {
 	p.mu.Lock()
 	delete(p.lastUsed, k)
 	delete(p.hydrated, k)
+	delete(p.justRecreated, k)
 	delete(p.scopes, k)
 	p.mu.Unlock()
 	return p.inner.Release(agentID, projectID, sessionID)
@@ -268,6 +282,7 @@ func (p *LifecyclePool) CloseAll() {
 	p.mu.Lock()
 	p.lastUsed = make(map[string]time.Time)
 	p.hydrated = make(map[string]bool)
+	p.justRecreated = make(map[string]bool)
 	p.scopes = make(map[string]sandboxScope)
 	p.mu.Unlock()
 }
@@ -313,6 +328,7 @@ func (p *LifecyclePool) getInner(ctx context.Context, sc sandboxScope) (Executor
 // the real sandbox if this is the first call since last eviction.
 type lazyExecutor struct {
 	pool  *LifecyclePool
+	key   string
 	scope sandboxScope
 	// workdir, when set, is (re-)applied to the inner executor on every
 	// call — bindSession sets it right after Get(), when the inner may
@@ -347,6 +363,20 @@ func (l *lazyExecutor) Exec(ctx context.Context, command string, timeout time.Du
 	}
 	l.applyWorkdir(ex)
 	out, execErr := ex.Exec(ctx, command, timeout)
+	l.pool.mu.Lock()
+	recreated := l.pool.justRecreated[l.key]
+	if recreated {
+		delete(l.pool.justRecreated, l.key)
+	}
+	l.pool.mu.Unlock()
+	if recreated {
+		notice := "[沙箱提示: 沙箱因空闲超时已重新创建，/tmp 等临时目录已清空，/workspace 下的文件已保留。请勿再引用此前放在 /tmp 的脚本或数据，后续脚本与产物请直接写入 /workspace。]"
+		if strings.TrimSpace(out) == "" {
+			out = notice
+		} else {
+			out = strings.TrimRight(out, "\n") + "\n" + notice
+		}
+	}
 	// Post-exec sync only for cloud sandboxes (RemoteWorkspace marker).
 	// Docker's /workspace is bind-mounted to host so files appear
 	// instantly with no sync needed; rerunning the snapshot+Put cycle

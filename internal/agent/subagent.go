@@ -316,9 +316,7 @@ func (a *Agent) runSubagentLoop(ctx context.Context, task string, maxIterations 
 			resultContent, meta := extractToolMeta(r.result)
 			resultContent = annotateReachability(r.toolName, resultContent, a.registry)
 			if isFailedToolResult(r.err, resultContent) {
-				if cat, hint := classifyToolError(resultContent); cat != "" {
-					resultContent = resultContent + "\n[失败类别: " + cat + "] [可恢复: " + hint + "]"
-				}
+				resultContent = appendToolErrorTag(r.toolName, resultContent)
 			} else {
 				roundAllFailed = false
 			}

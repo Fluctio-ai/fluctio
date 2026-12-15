@@ -401,6 +401,34 @@ func TestLifecycle_FlushOnEvict(t *testing.T) {
 	}
 }
 
+// TestLifecycle_RecreatedNoticeOnExec proves that after an idle eviction,
+// the first Exec on the recreated sandbox carries a one-shot notice that
+// /tmp was wiped, so the model stops referencing ephemeral scratch scripts.
+func TestLifecycle_RecreatedNoticeOnExec(t *testing.T) {
+	inner := newFakePool()
+	lp := NewLifecyclePool(inner, 40*time.Millisecond, 15*time.Millisecond)
+	lp.Start()
+	defer lp.CloseAll()
+
+	ex, _ := lp.Get(context.Background(), "erin", "", "s-1")
+	out, err := ex.Exec(context.Background(), "echo first", time.Second)
+	if err != nil || strings.Contains(out, "沙箱提示") {
+		t.Fatalf("first exec should not carry recreate notice: %v %q", err, out)
+	}
+
+	time.Sleep(120 * time.Millisecond) // past idle TTL → evicted
+
+	out, err = ex.Exec(context.Background(), "echo second", time.Second)
+	if err != nil || !strings.Contains(out, "沙箱提示") || !strings.Contains(out, "/tmp") {
+		t.Fatalf("first exec after eviction should carry /tmp wipe notice: %v %q", err, out)
+	}
+
+	out, err = ex.Exec(context.Background(), "echo third", time.Second)
+	if err != nil || strings.Contains(out, "沙箱提示") {
+		t.Fatalf("notice must be one-shot, got again on third exec: %v %q", err, out)
+	}
+}
+
 // TestLifecycle_CloseAll stops the sweeper and tears down everything.
 // Important on pod shutdown so we don't leak billable sandboxes.
 func TestLifecycle_CloseAll(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -166,6 +167,73 @@ func TestStdioCallToolReturnsOnContextCancel(t *testing.T) {
 	// would have closed the pipe and the write would fail.
 	if _, werr := c.stdin.Write([]byte("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n")); werr != nil {
 		t.Fatalf("stdin write after cancel failed — server was torn down: %v", werr)
+	}
+}
+
+// After a hung tools/call times out and tears the child down, the NEXT
+// CallTool must transparently restart the subprocess and succeed instead
+// of failing forever with "write to stdin: file already closed".
+func TestStdioReconnectsAfterTimeout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns a helper child")
+	}
+	old := mcpRequestTimeout
+	mcpRequestTimeout = 500 * time.Millisecond
+	defer func() { mcpRequestTimeout = old }()
+
+	marker := filepath.Join(t.TempDir(), "started.once")
+	var cmd string
+	var args []string
+	env := map[string]string{"FC_TEST_MARKER": marker}
+	switch runtime.GOOS {
+	case "windows":
+		script := `$mode = if (Test-Path $env:FC_TEST_MARKER) { 'ok' } else { 'hang'; New-Item -Path $env:FC_TEST_MARKER -ItemType File | Out-Null }
+while ($l = [Console]::In.ReadLine()) {
+  $id = [int][regex]::Match($l, '"id":(\d+)').Groups[1].Value
+  if ($l -match 'initialize') {
+    $resp = @{ jsonrpc = '2.0'; id = $id; result = @{} }
+  } elseif ($l -match 'tools/call') {
+    if ($mode -eq 'hang') { Start-Sleep -Seconds 20; continue }
+    $resp = @{ jsonrpc = '2.0'; id = $id; result = @{ content = @(@{ type = 'text'; text = 'recovered' }) } }
+  } else { continue }
+  [Console]::Out.WriteLine(($resp | ConvertTo-Json -Compress -Depth 5))
+  [Console]::Out.Flush()
+}`
+		cmd = "powershell"
+		args = []string{"-NoProfile", "-NonInteractive", "-Command", script}
+	default:
+		script := `if [ -f "$FC_TEST_MARKER" ]; then mode=ok; else mode=hang; touch "$FC_TEST_MARKER"; fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *initialize*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *tools/call*)
+      if [ "$mode" = hang ]; then sleep 20
+      else printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"recovered"}]}}\n' "$id"; fi ;;
+  esac
+done`
+		cmd = "sh"
+		args = []string{"-c", script}
+	}
+
+	c := NewStdioClient(cmd, args, env, "")
+	t.Cleanup(func() { _ = c.Close() })
+	ctx := context.Background()
+	if err := c.Connect(ctx); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+
+	if _, err := c.CallTool(ctx, "hang_once", []byte(`{}`)); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("first call: want timeout, got %v", err)
+	}
+
+	start := time.Now()
+	out, err := c.CallTool(ctx, "hang_once", []byte(`{}`))
+	if err != nil || out != "recovered" {
+		t.Fatalf("second call after timeout did not auto-reconnect: out=%q err=%v", out, err)
+	}
+	if time.Since(start) > 10*time.Second {
+		t.Fatalf("reconnect took too long: %s", time.Since(start))
 	}
 }
 

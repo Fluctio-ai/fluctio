@@ -10,15 +10,19 @@ import (
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	_ "golang.org/x/image/bmp"
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/tiff"
 	_ "golang.org/x/image/webp"
 
+	"github.com/fluctio-ai/fluctio/internal/httpclient"
 	"github.com/fluctio-ai/fluctio/internal/toolproviders"
 )
 
@@ -84,33 +88,47 @@ func RegisterVisionChain(r *Registry, chain *toolproviders.Chain) {
 		}
 		// The model reports paths as it sees them in the sandbox/host tool
 		// world: logical /workspace/<name>. This process runs on the host and
-		// has no /workspace dir — map the prefix back to UserRoot, same as
-		// deliver_file does.
-		//
-		// Default: inline data URL. Fallback: some vision endpoints (e.g.
-		// Agnes) only accept public http(s) image URLs and reject data:
-		// URLs with a 4xx. When a public image bridge is configured, retry
-		// once with a short-lived URL for the same file before giving up.
-		if img, ok := args["image"].(string); ok && !isImageURL(img) {
-			img = mapWorkspaceImagePath(r, img)
-			dataURL, err := ReadImageAsDataURL(img)
-			if err != nil {
-				return "", err
-			}
-			args["image"] = dataURL
-			resp, err := chain.Execute(ctx, args)
-			if err == nil {
-				return resp.Text, nil
-			}
-			if isHTTP4xx(err) {
-				if pubURL, perr := r.imagePublicURL(img); perr == nil {
-					args["image"] = pubURL
-					if resp, err = chain.Execute(ctx, args); err == nil {
-						return resp.Text, nil
+		// has no /workspace dir — map the prefix back to the mount root
+		// (MountRoot), same as deliver_file does.
+		if img, ok := args["image"].(string); ok {
+			if isHTTPURL(img) {
+				// Fetch remote images on the host and inline as JPEG base64:
+				// many OpenAI-compatible endpoints (Kimi, self-hosted
+				// gateways) reject remote URLs with "unsupported image url",
+				// and fetching from the host uses the host's network/proxy
+				// rather than the model provider's. SafeClient blocks SSRF
+				// targets (loopback, RFC1918, cloud metadata) — never fall
+				// back to forwarding a blocked URL to the provider.
+				dataURL, err := fetchRemoteImageAsDataURL(ctx, img)
+				if err != nil {
+					return "", err
+				}
+				args["image"] = dataURL
+			} else if !isImageURL(img) {
+				img = mapWorkspaceImagePath(r, img)
+				dataURL, err := ReadImageAsDataURL(img)
+				if err != nil {
+					return "", err
+				}
+				args["image"] = dataURL
+				resp, err := chain.Execute(ctx, args)
+				if err == nil {
+					return resp.Text, nil
+				}
+				// Fallback: some vision endpoints (e.g. Agnes) only accept
+				// public http(s) image URLs and reject data: URLs with a 4xx.
+				// When a public image bridge is configured, retry once with a
+				// short-lived URL for the same file before giving up.
+				if isHTTP4xx(err) {
+					if pubURL, perr := r.imagePublicURL(img); perr == nil {
+						args["image"] = pubURL
+						if resp, err = chain.Execute(ctx, args); err == nil {
+							return resp.Text, nil
+						}
 					}
 				}
+				return "", err
 			}
-			return "", err
 		}
 		resp, err := chain.Execute(ctx, args)
 		if err != nil {
@@ -120,20 +138,51 @@ func RegisterVisionChain(r *Registry, chain *toolproviders.Chain) {
 	})
 }
 
-// isImageURL reports whether s is already a form the provider can send
-// verbatim (http(s) URL the endpoint fetches, or an inline data: URL).
-// Anything else is treated as a file path and preprocessed on disk.
+// remoteVisionFetchClient applies the shared SSRF dial guards — the image
+// URL comes from the model and can be steered by untrusted page content.
+var remoteVisionFetchClient = httpclient.SafeClient(30 * time.Second)
+
+func fetchRemoteImageAsDataURL(ctx context.Context, rawURL string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", fmt.Errorf("vision: invalid image url %q: %w", rawURL, err)
+	}
+	resp, err := remoteVisionFetchClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("vision: fetch image %q: %w", rawURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("vision: fetch image %q: HTTP %d", rawURL, resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, visionMaxFileBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("vision: read image %q: %w", rawURL, err)
+	}
+	if len(data) > visionMaxFileBytes {
+		return "", fmt.Errorf("vision: image %q exceeds the %d byte limit — downscale or convert it first", rawURL, visionMaxFileBytes)
+	}
+	return jpegDataURL(data, rawURL)
+}
+
+func isHTTPURL(s string) bool {
+	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
+}
+
+// isImageURL reports whether s is already a URL form rather than a file
+// path (http(s) URL or inline data: URL). Remote http(s) URLs are still
+// downloaded and inlined by the caller; data: URLs pass through verbatim.
 func isImageURL(s string) bool {
-	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "data:")
+	return isHTTPURL(s) || strings.HasPrefix(s, "data:")
 }
 
 // mapWorkspaceImagePath rewrites the sandbox's logical /workspace prefix to
-// the host-side user workspace root, mirroring deliver_file: files reported
-// as /workspace/<name> live at UserRoot/<name> on the host (the sandbox
-// mounts UserRoot at /workspace, and host-mode file tools report the same
-// logical path). Paths without the prefix pass through unchanged.
+// the host-side mount root, mirroring deliver_file: files reported as
+// /workspace/<name> live at MountRoot()/<name> on the host (the project root
+// for project chats, UserRoot otherwise). Paths without the prefix pass
+// through unchanged.
 func mapWorkspaceImagePath(r *Registry, p string) string {
-	root := r.UserRoot()
+	root := r.MountRoot()
 	if root == "" {
 		return p
 	}
@@ -218,7 +267,12 @@ func ReadImageAsDataURL(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("vision: read image %q: %w", path, err)
 	}
-	out, err := reencodeJPEGBytes(data, visionMaxSide, 85, path)
+	return jpegDataURL(data, path)
+}
+
+// jpegDataURL transcodes raw image bytes to a downscaled JPEG data URL.
+func jpegDataURL(data []byte, label string) (string, error) {
+	out, err := reencodeJPEGBytes(data, visionMaxSide, 85, label)
 	if err != nil {
 		return "", err
 	}

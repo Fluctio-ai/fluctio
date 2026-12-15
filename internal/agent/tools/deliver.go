@@ -77,10 +77,10 @@ func makeDeliverFile(r *Registry) ToolFunc {
 		}
 
 		// src 通常是 agent 从工具结果里拿到的容器内逻辑路径 /workspace/<name>。
-		// 该文件已由 writeWorkspaceBytes 的 host 后端写到 visibleRoot；但
+		// 该文件已由 writeWorkspaceBytes 的 host 后端写到 MountRoot；但
 		// deliver_file 跑在宿主机 gateway 进程，没有 /workspace 顶层目录，
-		// 必须把 /workspace 前缀映射回 visibleRoot 才能读到。其它绝对路径
-		// （如 /www/fluctio/agents/...）维持原样直传 os.Open。
+		// 必须把 /workspace 前缀映射回 MountRoot（项目根或会话根）才能读到。
+		// 其它绝对路径（如 /www/fluctio/agents/...）维持原样直传 os.Open。
 		//
 		// Trust gate on the raw absolute path: the src is LLM-controlled,
 		// and an injected model can point it at operator secrets
@@ -93,9 +93,9 @@ func makeDeliverFile(r *Registry) ToolFunc {
 		// feature.
 		src := args.Src
 		if src == "/workspace" {
-			src = visibleRoot
+			src = r.MountRoot()
 		} else if strings.HasPrefix(src, "/workspace/") {
-			src = filepath.Join(visibleRoot, strings.TrimPrefix(src, "/workspace"))
+			src = filepath.Join(r.MountRoot(), strings.TrimPrefix(src, "/workspace"))
 		} else if filepath.IsAbs(src) && !r.bindState().callerHostTrusted {
 			// Host-untrusted callers may only deliver files from the system
 			// temp directory — the area exec/screenshot flows actually write

@@ -769,6 +769,29 @@ func (r *Registry) UserRoot() string {
 	return r.bindState().userRoot
 }
 
+// MountRoot returns the host directory exposed at the sandbox's /workspace:
+// the project root (visibleRoot) for project chats, UserRoot otherwise.
+func (r *Registry) MountRoot() string {
+	return r.bindState().mountRoot()
+}
+
+func (s bindSnapshot) mountRoot() string {
+	if s.visibleRoot != "" {
+		return s.visibleRoot
+	}
+	return s.userRoot
+}
+
+// splitWorkspaceMount reports whether an already-cleaned slash path
+// addresses the sandbox's /workspace mount root, returning the subpath
+// relative to that root ("" for "/workspace" itself).
+func splitWorkspaceMount(cleanSlash string) (string, bool) {
+	if cleanSlash == "/workspace" {
+		return "", true
+	}
+	return strings.CutPrefix(cleanSlash, "/workspace/")
+}
+
 // SetVisibleRoot overrides the visibility domain ReachabilityVerdict (and
 // only that) uses — bindSession points it at the project root for project
 // chats, where the user-root is the chat's own session dir but the
@@ -789,15 +812,22 @@ func (r *Registry) SetVisibleRoot(dir string) {
 // 不会被误标为"用户不可见"。
 func (r *Registry) ReachabilityVerdict(path string) (visible bool, visibleRoot string) {
 	st := r.bindState()
-	visibleRoot = st.userRoot
-	if st.visibleRoot != "" {
-		visibleRoot = st.visibleRoot
-	}
+	visibleRoot = st.mountRoot()
 	if visibleRoot == "" {
 		return false, ""
 	}
 	abs := path
-	if !filepath.IsAbs(abs) {
+	if rel, ok := splitWorkspaceMount(filepath.ToSlash(filepath.Clean(path))); ok {
+		// Logical sandbox mount path: /workspace maps to the project root
+		// for project chats and to UserRoot for loose chats (on both POSIX
+		// and Windows, where filepath.IsAbs("/workspace/...") differs).
+		if st.visibleRoot == "" {
+			if sid := st.scopeSessionID(); sid != "" {
+				rel = strings.TrimPrefix(rel, sid+"/")
+			}
+		}
+		abs = filepath.Join(visibleRoot, filepath.FromSlash(rel))
+	} else if !filepath.IsAbs(abs) {
 		abs = filepath.Join(visibleRoot, abs)
 	}
 	rel, err := filepath.Rel(visibleRoot, abs)
@@ -875,17 +905,32 @@ type wsScopePath struct {
 //
 // Callers feed the result to workspaceStore Get/Put/List and, for
 // executor fallbacks (store miss mid-turn), to executor ReadFile/WriteFile
-// with sandboxPath. Absolute paths never get here (isWorkspacePath /
-// routeFor route them to the sandbox first).
+// with sandboxPath. Logical "/workspace/..." paths are accepted too and
+// resolved against the same mount root; other absolute paths never get here
+// (isWorkspacePath / routeFor route them to the sandbox first).
 func (r *Registry) wsScope(p string) (wsScopePath, error) {
 	st := r.bindState()
-	out := wsScopePath{projectID: st.projectID, sessionID: st.scopeSessionID()}
+	sid := st.scopeSessionID()
+	out := wsScopePath{projectID: st.projectID, sessionID: sid}
 	clean := filepath.ToSlash(filepath.Clean(p))
 	clean = strings.TrimPrefix(clean, "./")
+	fromMount := false
+	if rel, ok := splitWorkspaceMount(clean); ok {
+		fromMount = true
+		clean = rel
+		if clean != "" && st.projectID != "" && sid != "" && !st.codingRootScope {
+			// Project chats mount the project root at /workspace: re-root
+			// through the same guard as "../" (rejects sibling session dirs).
+			clean = "../" + clean
+		} else if st.projectID == "" && sid != "" {
+			// Loose chats mount the session dir itself; tolerate the model
+			// echoing "/workspace/<sid>/..." as a redundant prefix.
+			clean = strings.TrimPrefix(clean, sid+"/")
+		}
+	}
 	if clean == "" || clean == "." {
 		return out, fmt.Errorf("path %q does not name a file or directory", p)
 	}
-	sid := st.scopeSessionID()
 	if clean == ".." || strings.HasPrefix(clean, "../") {
 		rest := strings.TrimPrefix(clean, "../")
 		switch {
@@ -906,7 +951,7 @@ func (r *Registry) wsScope(p string) (wsScopePath, error) {
 		return out, nil
 	}
 	mapped := clean
-	if st.codingSubdir != "" {
+	if st.codingSubdir != "" && !fromMount {
 		mapped = st.wsPath(clean)
 	}
 	out.storePath = mapped

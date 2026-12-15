@@ -107,6 +107,28 @@ func TestClassifyToolErrorNotFoundStaysExternal(t *testing.T) {
 	}
 }
 
+// TestClassifyToolErrorExecScratchMissing pins the distinction between a
+// host-side tool (vision/read_file) failing to read a sandbox-only /tmp path
+// vs. an `exec` running INSIDE the sandbox failing to find its own /tmp file
+// (almost always: the sandbox was idle-evicted and recreated between turns).
+// The latter must NOT blame cross-filesystem visibility — that misled the
+// model into `sed -i /tmp/gone.py` on the next turn.
+func TestClassifyToolErrorExecScratchMissing(t *testing.T) {
+	in := "Traceback (most recent call last):\n  File \"/tmp/sxd_flow.py\", line 9, in <module>\nFileNotFoundError: [Errno 2] No such file or directory: '/tmp/sxd_imgs/manifest.json'\nError: exit status 1"
+	cat, hint := classifyToolErrorFor("exec", in)
+	if cat != "env_missing" {
+		t.Fatalf("category = %q, want env_missing", cat)
+	}
+	for _, sub := range []string{"/tmp", "重建", "清空", "/workspace"} {
+		if !strings.Contains(hint, sub) {
+			t.Errorf("exec /tmp hint missing %q; got:\n%s", sub, hint)
+		}
+	}
+	if strings.Contains(hint, "沙盒外的工具") {
+		t.Errorf("exec /tmp hint must not blame host-side tools; got:\n%s", hint)
+	}
+}
+
 // TestEnvMissingHintNeverEmpty pins the contract classifyToolError relies on:
 // whenever a missing-dependency signal is present the hint is non-empty, and
 // with no signal at all the helper is never consulted with an empty result.

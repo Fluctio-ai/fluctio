@@ -675,7 +675,7 @@ func registerHostExec(r *Registry, envProvider SkillEnvProvider, skillDirs []str
 func registerSandboxedExec(r *Registry, ex sandbox.Executor) {
 	envProvider := r.envProvider
 	skillDirs := r.skillDirs
-	r.Register("exec", "Execute a shell command in the sandbox and return stdout/stderr. For binary or image output (PNG, JPEG, PDF, audio, video), write the file into the workspace (e.g. ./out.png) and reference it by relative path in your reply — do NOT base64-encode it into stdout, and do NOT inline data: URLs in your response. The workspace file will be surfaced to the user via the Files panel.", map[string]interface{}{
+	r.Register("exec", "Execute a shell command in the sandbox and return stdout/stderr. The sandbox may be recreated after idle timeout, wiping /tmp — keep scripts and intermediate files you need across steps in the workspace (e.g. ./script.py), not /tmp. For binary or image output (PNG, JPEG, PDF, audio, video), write the file into the workspace (e.g. ./out.png) and reference it by relative path in your reply — do NOT base64-encode it into stdout, and do NOT inline data: URLs in your response. The workspace file will be surfaced to the user via the Files panel.", map[string]interface{}{
 		"type": "object",
 		"properties": map[string]interface{}{
 			"command": map[string]interface{}{

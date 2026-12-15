@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,7 +104,9 @@ func (d *DockerExecutor) Exec(ctx context.Context, command string, timeout time.
 	}()
 	defer close(done)
 
-	out, err := d.sb.Exec(execCtx, wrapped, d.workdirOrDefault())
+	out, err := d.withRecreate(ctx, func() (string, error) {
+		return d.sb.Exec(execCtx, wrapped, d.workdirOrDefault())
+	})
 	// On normal exit, the goroutine never fires — clean the marker
 	// ourselves. On timeout, the goroutine already rm'd it.
 	if execCtx.Err() == nil {
@@ -111,6 +114,42 @@ func (d *DockerExecutor) Exec(ctx context.Context, command string, timeout time.
 			fmt.Sprintf("rm -f %s", shellQuote(pgidFile)), "")
 	}
 	return out, err
+}
+
+// isDeadContainerOutput reports whether docker's combined output says the
+// container itself is gone/stopped or the daemon bounced — as opposed to
+// the user's command exiting non-zero.
+func isDeadContainerOutput(out string) bool {
+	c := strings.ToLower(out)
+	for _, sig := range []string{
+		"no such container",
+		"is not running",
+		"container is dead",
+		"cannot connect to the docker daemon",
+		"error during connect",
+	} {
+		if strings.Contains(c, sig) {
+			return true
+		}
+	}
+	return false
+}
+
+// withRecreate rebuilds the container once when docker reports it missing
+// or stopped (daemon restart, OOM kill, external prune). /workspace is a
+// host bind mount so files survive; without this the session stays wedged
+// on a dead container ID until idle eviction.
+func (d *DockerExecutor) withRecreate(ctx context.Context, fn func() (string, error)) (string, error) {
+	out, err := fn()
+	if err == nil || ctx.Err() != nil || !isDeadContainerOutput(out) {
+		return out, err
+	}
+	slog.Warn("docker sandbox container lost, recreating", "workspace", d.sb.workspace, "error", err)
+	_ = d.sb.Close()
+	if cErr := d.sb.Create(); cErr != nil {
+		return out, fmt.Errorf("recreate docker sandbox: %w (original: %v)", cErr, err)
+	}
+	return fn()
 }
 
 // randomExecMarker returns 16 hex chars — sufficient to keep parallel
@@ -124,7 +163,9 @@ func randomExecMarker() string {
 }
 
 func (d *DockerExecutor) ReadFile(ctx context.Context, path string) (string, error) {
-	return d.sb.Exec(ctx, fmt.Sprintf("cat %s", shellQuote(path)), "/workspace")
+	return d.withRecreate(ctx, func() (string, error) {
+		return d.sb.Exec(ctx, fmt.Sprintf("cat %s", shellQuote(path)), "/workspace")
+	})
 }
 
 func (d *DockerExecutor) WriteFile(ctx context.Context, path, content string) (string, error) {
@@ -136,7 +177,9 @@ func (d *DockerExecutor) WriteFile(ctx context.Context, path, content string) (s
 	// argv limit entirely.
 	cmd := fmt.Sprintf("mkdir -p \"$(dirname %s)\" && cat > %s",
 		shellQuote(path), shellQuote(path))
-	out, err := d.sb.ExecWithStdin(ctx, cmd, "/workspace", strings.NewReader(content))
+	out, err := d.withRecreate(ctx, func() (string, error) {
+		return d.sb.ExecWithStdin(ctx, cmd, "/workspace", strings.NewReader(content))
+	})
 	if err != nil {
 		return out, err
 	}
@@ -144,7 +187,9 @@ func (d *DockerExecutor) WriteFile(ctx context.Context, path, content string) (s
 }
 
 func (d *DockerExecutor) ListDir(ctx context.Context, path string) (string, error) {
-	return d.sb.Exec(ctx, fmt.Sprintf("ls -la %s", shellQuote(path)), "/workspace")
+	return d.withRecreate(ctx, func() (string, error) {
+		return d.sb.Exec(ctx, fmt.Sprintf("ls -la %s", shellQuote(path)), "/workspace")
+	})
 }
 
 func (d *DockerExecutor) Close() error {

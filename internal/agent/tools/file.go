@@ -168,10 +168,17 @@ var systemFiles = map[string]bool{
 }
 
 // isWorkspacePath decides whether a write/read/list_dir path belongs in the
-// workspace store (vs. the agent's home / systemRoot on disk). Uses the same
-// rules as rootForPath: identity filenames, the `skills/` subtree, and
-// absolute paths stay on disk; everything else is workspace-scoped.
+// workspace store (vs. the agent's home / systemRoot on disk). Logical
+// "/workspace" mount paths and ordinary relative paths are workspace-scoped;
+// identity filenames, the `skills/` subtree, and other absolute paths stay
+// on disk.
 func (r *Registry) isWorkspacePath(path string) bool {
+	// The sandbox's logical mount root (/workspace/...) addresses the same
+	// durable files as workspace-relative paths; route it to the store too
+	// so abs and relative spellings can't diverge (or trip reachability).
+	if _, ok := splitWorkspaceMount(filepath.ToSlash(filepath.Clean(path))); ok {
+		return true
+	}
 	if filepath.IsAbs(path) {
 		return false
 	}
