@@ -3629,49 +3629,58 @@ function BtwPanel({ agentId, sessionId }: BtwPanelProps) {
     );
   }
   return (
-    <div className="mb-2 rounded-lg border border-border bg-card/60 p-3">
-      <div className="mb-2 flex items-center justify-between">
-        <span className="text-xs font-medium text-muted-foreground">{t("chat.btw.title")}</span>
-        <button
-          type="button"
-          onClick={close}
-          className="text-xs text-muted-foreground hover:text-foreground"
-          aria-label={t("common.close")}
-        >
-          <X className="h-3.5 w-3.5" />
-        </button>
-      </div>
-      {answer && (
-        <div className="mb-2 max-h-48 overflow-y-auto whitespace-pre-wrap text-sm">{answer}</div>
-      )}
-      {running && !answer && (
-        <div className="mb-2 text-xs text-muted-foreground">{t("chat.btw.running")}</div>
-      )}
-      {error && (
-        <div className="mb-2 text-xs text-destructive">{error}</div>
-      )}
-      <div className="flex items-center gap-2">
-        <input
-          value={question}
-          onChange={(e) => setQuestion(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              ask();
-            }
-          }}
-          placeholder={t("chat.btw.placeholder")}
-          className="h-8 flex-1 rounded-md border border-border bg-transparent px-2 text-sm outline-none placeholder:text-muted-foreground focus:border-primary/50"
-          disabled={running}
-        />
-        <button
-          type="button"
-          onClick={ask}
-          disabled={running || !question.trim()}
-          className="rounded-md border px-2 py-1 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground disabled:opacity-50"
-        >
-          {t("chat.btw.ask")}
-        </button>
+    // Match the composer's column so the panel is the same width as the
+    // normal chat dialog below instead of stretching across the chat area.
+    // The outer wrapper carries the horizontal insets (including the
+    // scrollbar-gutter inset the composer reserves), the inner one the
+    // max-w-2xl cap; only the innermost div draws the border/background.
+    <div className="shrink-0 pl-4 pr-[calc(1rem+6px)] pb-2">
+      <div className="mx-auto max-w-2xl">
+        <div className="rounded-lg border border-border bg-card/60 p-3">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="text-xs font-medium text-muted-foreground">{t("chat.btw.title")}</span>
+            <button
+              type="button"
+              onClick={close}
+              className="text-xs text-muted-foreground hover:text-foreground"
+              aria-label={t("common.close")}
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          {answer && (
+            <div className="mb-2 max-h-48 overflow-y-auto whitespace-pre-wrap text-sm">{answer}</div>
+          )}
+          {running && !answer && (
+            <div className="mb-2 text-xs text-muted-foreground">{t("chat.btw.running")}</div>
+          )}
+          {error && (
+            <div className="mb-2 text-xs text-destructive">{error}</div>
+          )}
+          <div className="flex items-center gap-2">
+            <input
+              value={question}
+              onChange={(e) => setQuestion(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  ask();
+                }
+              }}
+              placeholder={t("chat.btw.placeholder")}
+              className="h-8 flex-1 rounded-md border border-border bg-transparent px-2 text-sm outline-none placeholder:text-muted-foreground focus:border-primary/50"
+              disabled={running}
+            />
+            <button
+              type="button"
+              onClick={ask}
+              disabled={running || !question.trim()}
+              className="rounded-md border px-2 py-1 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground disabled:opacity-50"
+            >
+              {t("chat.btw.ask")}
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   );
