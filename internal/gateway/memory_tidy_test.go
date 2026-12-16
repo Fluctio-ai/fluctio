@@ -55,8 +55,10 @@ func TestTidyAppliesReplaceAndRemove(t *testing.T) {
 	memory := `# Memory
 
 ## Preferences
-- [2026-09-20] User uses Vim as their editor
 - [2026-10-01] User uses Neovim with a Lua config
+
+## Auto-persisted: 2026-01-01 15:04
+- [2026-09-20] User uses Vim as their editor
 - [2026-08-15] Installed tree-sitter plugin for the old Vim setup
 
 ## Facts
@@ -101,7 +103,7 @@ func TestTidyAppliesReplaceAndRemove(t *testing.T) {
 // no ops apply, so the file and archive stay untouched.
 func TestTidySkipsAmbiguousAndShortTargets(t *testing.T) {
 	dbs := openTidyStore(t)
-	memory := "- same fact repeated here\n- same fact repeated here\n- User lives in Shanghai\n"
+	memory := "## Auto-persisted: 2026-01-01 15:04\n- same fact repeated here\n- same fact repeated here\n- User lives in Shanghai\n"
 	resp := `{"ops":[
 	{"op":"remove","target":"same fact repeated here"},
 	{"op":"remove","target":"Shanghai"},
@@ -135,6 +137,7 @@ func TestTidyCapsOps(t *testing.T) {
 		"golf", "hotel", "india", "juliet", "kilo", "lima", "mike", "november", "oscar"}
 	var sb strings.Builder
 	var ops strings.Builder
+	sb.WriteString("## Auto-persisted: 2026-01-01 15:04\n")
 	for _, w := range words {
 		sb.WriteString("- stale entry about " + w + " project\n")
 		ops.WriteString(`{"op":"remove","target":"stale entry about ` + w + ` project"},`)
@@ -155,12 +158,16 @@ func TestTidyCapsOps(t *testing.T) {
 	}
 }
 
-// TestTidyRefusesToEmptyFile: ops that would wipe the whole file are
-// rejected — the write is skipped and nothing is archived.
+// TestTidyRefusesToEmptyFile: ops that would wipe the whole file (its only
+// entry plus the now-empty machine header) are rejected — the write is
+// skipped and nothing is archived.
 func TestTidyRefusesToEmptyFile(t *testing.T) {
 	dbs := openTidyStore(t)
-	memory := "- the only entry this agent ever recorded\n"
-	resp := `{"ops":[{"op":"remove","target":"the only entry this agent ever recorded"}]}`
+	memory := "## Auto-persisted: 2026-01-01 15:04\n- the only entry this agent ever recorded\n"
+	resp := `{"ops":[
+	{"op":"remove","target":"the only entry this agent ever recorded"},
+	{"op":"remove","target":"## Auto-persisted: 2026-01-01 15:04"}
+]}`
 	got := tidyFile(t, dbs, memory, resp)
 
 	if got != memory {
@@ -168,5 +175,73 @@ func TestTidyRefusesToEmptyFile(t *testing.T) {
 	}
 	if _, err := dbs.GetAgentFile(context.Background(), "agt_tidy", memoryArchiveFile); err == nil {
 		t.Fatalf("archive must not exist when the write was skipped")
+	}
+}
+
+// TestTidyFiltersCuratedOps: in a mixed pass, curated remove/replace ops are
+// dropped (their text survives byte-for-byte), only the machine-section op
+// applies, and the archive holds only that machine target.
+func TestTidyFiltersCuratedOps(t *testing.T) {
+	dbs := openTidyStore(t)
+	memory := "# Title\n\n## Preferences\n- curated entry A\n- curated entry B\n\n## Auto-persisted: 2026-01-01 15:04\n- machine entry one\n- machine entry two\n"
+	resp := `{"ops":[
+	{"op":"remove","target":"curated entry A"},
+	{"op":"replace","target":"curated entry B","new":"curated entry B edited"},
+	{"op":"remove","target":"machine entry one"}
+]}`
+	got := tidyFile(t, dbs, memory, resp)
+
+	if !strings.Contains(got, "## Preferences\n- curated entry A\n- curated entry B") {
+		t.Fatalf("curated text must survive byte-for-byte:\n%s", got)
+	}
+	if strings.Contains(got, "machine entry one") {
+		t.Fatalf("machine entry must be removed:\n%s", got)
+	}
+	if !strings.Contains(got, "machine entry two") {
+		t.Fatalf("untouched machine entry must survive:\n%s", got)
+	}
+
+	arch, err := dbs.GetAgentFile(context.Background(), "agt_tidy", memoryArchiveFile)
+	if err != nil {
+		t.Fatalf("archive missing: %v", err)
+	}
+	if !strings.Contains(string(arch), "- machine entry one") {
+		t.Fatalf("archive missing machine target:\n%s", arch)
+	}
+	if strings.Contains(string(arch), "curated") {
+		t.Fatalf("archive must not hold curated targets:\n%s", arch)
+	}
+}
+
+// TestTidyFiltersCuratedHeader: a curated header op is dropped, while the
+// machine header is removable once its section's entries are gone.
+func TestTidyFiltersCuratedHeader(t *testing.T) {
+	dbs := openTidyStore(t)
+	memory := "## Preferences\n- curated entry\n\n## Auto-persisted: 2026-01-01 15:04\n- machine entry\n"
+	resp := `{"ops":[
+	{"op":"remove","target":"## Preferences"},
+	{"op":"remove","target":"machine entry"},
+	{"op":"remove","target":"## Auto-persisted: 2026-01-01 15:04"}
+]}`
+	got := tidyFile(t, dbs, memory, resp)
+
+	if !strings.Contains(got, "## Preferences\n- curated entry") {
+		t.Fatalf("curated header must survive:\n%s", got)
+	}
+	if strings.Contains(got, "Auto-persisted") || strings.Contains(got, "machine entry") {
+		t.Fatalf("emptied machine section must be removed:\n%s", got)
+	}
+
+	arch, err := dbs.GetAgentFile(context.Background(), "agt_tidy", memoryArchiveFile)
+	if err != nil {
+		t.Fatalf("archive missing: %v", err)
+	}
+	for _, want := range []string{"- machine entry", "- ## Auto-persisted: 2026-01-01 15:04"} {
+		if !strings.Contains(string(arch), want) {
+			t.Fatalf("archive missing %q:\n%s", want, arch)
+		}
+	}
+	if strings.Contains(string(arch), "## Preferences") {
+		t.Fatalf("archive must not hold the curated header:\n%s", arch)
 	}
 }

@@ -130,6 +130,7 @@ Rules:
 - A target must appear exactly once in the file or the operation is skipped — quote enough of the entry to be unambiguous.
 - At most %d operations. Proposing none is a valid, successful outcome.
 - Preserve the markdown structure (## sections, bullet lists).
+- Only entries located under a ## Auto-persisted: section header are yours to edit. Entries anywhere else were written by the agent's owner or by the agent itself — never remove or replace them. You may remove a ## Auto-persisted: header once its entries are gone; never remove any other header.
 
 Output STRICT JSON only — no markdown fences, no commentary:
 {"ops": [{"op": "replace", "target": "<exact unique substring of the old entry>", "new": "<rewritten entry>"}, {"op": "remove", "target": "<exact unique substring of the entry>"}]}`,
@@ -199,7 +200,19 @@ Output STRICT JSON only — no markdown fences, no commentary:
 		return
 	}
 
-	tidied, archived := agent.ApplyEntryEdits(string(original), res.Ops, maxTidyOpsPerRun)
+	// The prompt is advisory; the filter is the guarantee. Only ops whose
+	// target sits inside a "## Auto-persisted:" section may touch the file
+	// — owner/agent-written curated content is never auto-edited.
+	ops, dropped := agent.FilterEntryEditsToAutoPersisted(string(original), res.Ops)
+	for _, e := range dropped {
+		slog.Info("memory tidy: dropped op outside auto-persisted section", "agent", agentID, "op", e.Op, "target", e.Target)
+	}
+	if len(ops) == 0 {
+		slog.Info("memory tidy: no ops target auto-persisted sections", "agent", agentID, "proposed", len(res.Ops))
+		return
+	}
+
+	tidied, archived := agent.ApplyEntryEdits(string(original), ops, maxTidyOpsPerRun)
 	if len(archived) == 0 {
 		slog.Info("memory tidy: no applicable operations", "agent", agentID, "proposed", len(res.Ops))
 		return
