@@ -444,10 +444,9 @@ func entryDuplicates(item string, existing []string) bool {
 			shorter, longer = longer, shorter
 			shorterR, longerR = longerR, shorterR
 		}
-		if shorterR >= 6 && shorterR*5 >= longerR*3 && strings.Contains(longer, shorter) {
-			if hasLetterOrDigit(strings.Replace(longer, shorter, "", 1)) {
-				return true
-			}
+		if shorterR >= 6 && shorterR*5 >= longerR*3 && strings.Contains(longer, shorter) &&
+			hasLetterOrDigit(strings.Replace(longer, shorter, "", 1)) {
+			return true
 		}
 	}
 	return false
@@ -455,23 +454,20 @@ func entryDuplicates(item string, existing []string) bool {
 
 // dropDuplicateEntries filters items that literally duplicate what is
 // already stored: a cross-file duplicate (against sibling) or an in-file
-// duplicate (against own plus the items already kept this batch). Kept
-// items join the dedup baseline so batch-internal duplicates are dropped
-// too.
+// duplicate (against own or an item already kept this batch). Checking out
+// alongside own drops batch-internal duplicates without copying own.
 func dropDuplicateEntries(items, sibling, own []string, file, siblingName string) []string {
 	out := make([]string, 0, len(items))
-	seen := append([]string(nil), own...)
 	for _, item := range items {
 		if entryDuplicates(item, sibling) {
 			slog.Info("auto-persist: dropped cross-file duplicate", "file", file, "dupe_of", siblingName, "entry", item)
 			continue
 		}
-		if entryDuplicates(item, seen) {
+		if entryDuplicates(item, own) || entryDuplicates(item, out) {
 			slog.Info("auto-persist: dropped duplicate already in file", "file", file, "entry", item)
 			continue
 		}
 		out = append(out, item)
-		seen = append(seen, item)
 	}
 	return out
 }

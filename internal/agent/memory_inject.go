@@ -102,14 +102,14 @@ func isMemoryEntryStart(line string) bool {
 func findLastEntryStart(text string, limit int) int {
 	last := 0
 	for start := 0; start <= limit && start < len(text); {
+		nl := strings.IndexByte(text[start:], '\n')
 		line := text[start:]
-		if nl := strings.IndexByte(line, '\n'); nl >= 0 {
+		if nl >= 0 {
 			line = line[:nl]
 		}
 		if isMemoryEntryStart(line) {
 			last = start
 		}
-		nl := strings.IndexByte(text[start:], '\n')
 		if nl < 0 {
 			break
 		}

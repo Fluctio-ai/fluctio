@@ -112,10 +112,11 @@ func (g *Gateway) tidyAgentMemory(ctx context.Context, agentID string, minChars 
 // MEMORY.archive.md. Split from tidyAgentMemory so tests can pass a stub
 // provider instead of a store-resolved one.
 func tidyMemoryWithProvider(ctx context.Context, st store.Store, agentID string, prov provider.Provider, model string, original []byte) {
+	originalText := string(original)
 	// Nothing outside an auto-persisted section is editable (see
 	// agent.FilterEntryEditsToAutoPersisted), so a file without one would
 	// only buy an LLM pass whose every op is dropped.
-	if !agent.HasAutoPersistedSection(string(original)) {
+	if !agent.HasAutoPersistedSection(originalText) {
 		slog.Debug("memory tidy: no auto-persisted section, nothing editable", "agent", agentID)
 		return
 	}
@@ -210,7 +211,7 @@ Output STRICT JSON only — no markdown fences, no commentary:
 	// The prompt is advisory; the filter is the guarantee. Only ops whose
 	// target sits inside a "## Auto-persisted:" section may touch the file
 	// — owner/agent-written curated content is never auto-edited.
-	ops, dropped := agent.FilterEntryEditsToAutoPersisted(string(original), res.Ops)
+	ops, dropped := agent.FilterEntryEditsToAutoPersisted(originalText, res.Ops)
 	for _, e := range dropped {
 		slog.Info("memory tidy: dropped op outside auto-persisted section", "agent", agentID, "op", e.Op, "target", e.Target)
 	}
@@ -219,7 +220,7 @@ Output STRICT JSON only — no markdown fences, no commentary:
 		return
 	}
 
-	tidied, archived := agent.ApplyEntryEdits(string(original), ops, maxTidyOpsPerRun)
+	tidied, archived := agent.ApplyEntryEdits(originalText, ops, maxTidyOpsPerRun)
 	if len(archived) == 0 {
 		slog.Info("memory tidy: no applicable operations", "agent", agentID, "proposed", len(res.Ops))
 		return
