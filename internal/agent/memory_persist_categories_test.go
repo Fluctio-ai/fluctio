@@ -49,6 +49,9 @@ func TestAgentIntroStatesMemoryOwnership(t *testing.T) {
 	mustContain(t, agentPrompt, "never store the same fact in both files")
 	mustContain(t, agentPrompt, "never under a ## Auto-persisted: section")
 	mustNotContain(t, agentPrompt, "MEMORY.md = long-term facts worth remembering across turns.")
+	// The self-update module used to send preferences to MEMORY.md too.
+	mustNotContain(t, agentPrompt, "MEMORY.md: Update when you learn important facts, user preferences")
+	mustContain(t, agentPrompt, "User preferences and profile details belong in USER.md, not here.")
 
 	cb.SetPromptMode(config.PromptModeChatbot)
 	chatbotPrompt := cb.BuildSystemPromptAs(chatterUID, chatterMem, time.Now())

@@ -1091,7 +1091,7 @@ with what you know, marked clearly as unverified.`
 
 var workspaceUpdateContent = `# Workspace Self-Update
 You have the ability to update workspace files to maintain knowledge over time:
-- MEMORY.md: Update when you learn important facts, user preferences, or key decisions. This file is loaded into your context every conversation.
+- MEMORY.md: Update when you learn important facts about what is going on (ongoing goals and their progress, decisions made together, open questions). This file is loaded into your context every conversation. User preferences and profile details belong in USER.md, not here.
 - USER.md: Update when you learn new information about the user (role, preferences, communication style).
 - HEARTBEAT.md: a scratchpad for conditional self-checks that you re-evaluate yourself when relevant (e.g. "if MEMORY.md exceeds 500 lines, compress it"). It is NOT a scheduler and there is NO automatic tick — nothing in it runs unless you happen to re-check the condition during a conversation. Do not put time-bound reminders here.
 - TOOLS.md: Update if you discover new tool usage patterns worth documenting.
