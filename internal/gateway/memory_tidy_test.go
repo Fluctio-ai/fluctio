@@ -9,10 +9,15 @@ import (
 	"github.com/fluctio-ai/fluctio/internal/store"
 )
 
-// tidyStubProvider fakes provider.Provider: Chat returns a canned body.
-type tidyStubProvider struct{ resp string }
+// tidyStubProvider fakes provider.Provider: Chat returns a canned body and
+// counts its calls.
+type tidyStubProvider struct {
+	resp  string
+	calls int
+}
 
 func (p *tidyStubProvider) Chat(ctx context.Context, messages []provider.Message, tools []provider.Tool, model string, maxTokens int, temperature float64) (*provider.Response, error) {
+	p.calls++
 	return &provider.Response{Content: p.resp}, nil
 }
 
@@ -175,6 +180,34 @@ func TestTidyRefusesToEmptyFile(t *testing.T) {
 	}
 	if _, err := dbs.GetAgentFile(context.Background(), "agt_tidy", memoryArchiveFile); err == nil {
 		t.Fatalf("archive must not exist when the write was skipped")
+	}
+}
+
+// TestTidySkipsFileWithoutMachineSections: when nothing is editable there
+// is no LLM pass at all — the file and the archive stay untouched.
+func TestTidySkipsFileWithoutMachineSections(t *testing.T) {
+	dbs := openTidyStore(t)
+	memory := "## Preferences\n- [2026-09-20] User uses Vim as their editor\n"
+	stub := &tidyStubProvider{resp: `{"ops":[{"op":"remove","target":"User uses Vim as their editor"}]}`}
+	ctx := context.Background()
+	if err := dbs.SaveAgentFile(ctx, "agt_tidy", "MEMORY.md", []byte(memory)); err != nil {
+		t.Fatalf("seed MEMORY.md: %v", err)
+	}
+
+	tidyMemoryWithProvider(ctx, dbs, "agt_tidy", stub, "stub", []byte(memory))
+
+	if stub.calls != 0 {
+		t.Fatalf("LLM must not be called when no section is editable, got %d call(s)", stub.calls)
+	}
+	got, err := dbs.GetAgentFile(ctx, "agt_tidy", "MEMORY.md")
+	if err != nil {
+		t.Fatalf("read MEMORY.md: %v", err)
+	}
+	if string(got) != memory {
+		t.Fatalf("file must be unchanged:\ngot:  %q\nwant: %q", got, memory)
+	}
+	if _, err := dbs.GetAgentFile(ctx, "agt_tidy", memoryArchiveFile); err == nil {
+		t.Fatalf("archive must not exist when no pass ran")
 	}
 }
 

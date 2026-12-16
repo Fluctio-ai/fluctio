@@ -16,6 +16,7 @@ func TestMemorySectionsRoundTrip(t *testing.T) {
 		{"no headers", "- a\n- b\n"},
 		{"only level-1 header", "# Title\n\n- a\n- b\n"},
 		{"no trailing newline", "## Auto-persisted: 2026-01-01 15:04\n- a\n- b"},
+		{"BOM and indented header", "\uFEFF# Title\n\n- a\n  ## Section\n- b\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -114,6 +115,66 @@ func TestFilterEntryEditsCrossSectionTarget(t *testing.T) {
 	})
 	if len(kept) != 1 || len(dropped) != 0 {
 		t.Fatalf("target spanning two machine sections must be kept: kept=%v dropped=%v", kept, dropped)
+	}
+}
+
+// TestFilterEntryEditsSandwichTarget: a multiline target that starts and
+// ends in machine sections but runs through a curated one in between is
+// dropped — judging only the two endpoints would let it through, and the
+// removal would take the curated section along.
+func TestFilterEntryEditsSandwichTarget(t *testing.T) {
+	text := "## Auto-persisted: 2026-01-01 15:04\n- machine start\n\n## Preferences\n- curated entry\n\n## Auto-persisted: 2026-01-02 15:04\n- machine end\n"
+	kept, dropped := FilterEntryEditsToAutoPersisted(text, []EntryEdit{
+		{Op: "remove", Target: "machine start\n\n## Preferences\n- curated entry\n\n## Auto-persisted: 2026-01-02 15:04\n- machine end"},
+	})
+	if len(kept) != 0 || len(dropped) != 1 {
+		t.Fatalf("sandwich target must be dropped: kept=%v dropped=%v", kept, dropped)
+	}
+}
+
+// TestFilterEntryEditsHeaderShape: only a "## Auto-persisted:" header that
+// carries the timestamp auto-persist writes marks a machine section. A
+// fenced example or a hand-typed variant leaves the entries after it
+// curated; an indented curated header ends the machine section above it; a
+// BOM in front of the first header does not hide it.
+func TestFilterEntryEditsHeaderShape(t *testing.T) {
+	cases := []struct {
+		name, text, target string
+		keep               bool
+	}{
+		{"fenced example header is not machine-owned",
+			"## Notes\n```\n## Auto-persisted: example\n```\n- owner rule\n",
+			"owner rule", false},
+		{"header without timestamp is not machine-owned",
+			"## Auto-persisted: misc\n- hand-written entry\n",
+			"hand-written entry", false},
+		{"indented curated header ends the machine section",
+			"## Auto-persisted: 2026-01-01 15:04\n- machine entry\n  ## Owner\n- owner rule\n",
+			"owner rule", false},
+		{"BOM before the first machine header",
+			"\uFEFF## Auto-persisted: 2026-01-01 15:04\n- machine entry\n",
+			"machine entry", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kept, dropped := FilterEntryEditsToAutoPersisted(tc.text, []EntryEdit{{Op: "remove", Target: tc.target}})
+			if tc.keep && (len(kept) != 1 || len(dropped) != 0) {
+				t.Fatalf("op must be kept: kept=%v dropped=%v", kept, dropped)
+			}
+			if !tc.keep && (len(kept) != 0 || len(dropped) != 1) {
+				t.Fatalf("op must be dropped: kept=%v dropped=%v", kept, dropped)
+			}
+		})
+	}
+}
+
+// TestHasAutoPersistedSection: the tidy skips files with nothing editable.
+func TestHasAutoPersistedSection(t *testing.T) {
+	if HasAutoPersistedSection("## Preferences\n- hand-written entry\n") {
+		t.Fatalf("a file without a machine section has nothing editable")
+	}
+	if !HasAutoPersistedSection("## Preferences\n- hand-written entry\n\n## Auto-persisted: 2026-01-01 15:04\n- machine entry\n") {
+		t.Fatalf("a file with a machine section is editable")
 	}
 }
 

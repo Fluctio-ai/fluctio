@@ -112,6 +112,13 @@ func (g *Gateway) tidyAgentMemory(ctx context.Context, agentID string, minChars 
 // MEMORY.archive.md. Split from tidyAgentMemory so tests can pass a stub
 // provider instead of a store-resolved one.
 func tidyMemoryWithProvider(ctx context.Context, st store.Store, agentID string, prov provider.Provider, model string, original []byte) {
+	// Nothing outside an auto-persisted section is editable (see
+	// agent.FilterEntryEditsToAutoPersisted), so a file without one would
+	// only buy an LLM pass whose every op is dropped.
+	if !agent.HasAutoPersistedSection(string(original)) {
+		slog.Debug("memory tidy: no auto-persisted section, nothing editable", "agent", agentID)
+		return
+	}
 	// Output is a bounded ops list, not the whole file; the budget still
 	// scales with input so long entries can be quoted verbatim in targets.
 	maxTokens := 2048 + len(original)/4
