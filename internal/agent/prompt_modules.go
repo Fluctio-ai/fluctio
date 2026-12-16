@@ -2,6 +2,7 @@ package agent
 
 import (
 	"fmt"
+	"log/slog"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -519,6 +520,11 @@ func modChatterProfile(p *promptCtx) string {
 // knows MEMORY.md is a writable target.
 func modMemory(p *promptCtx) string {
 	mem := p.chatterMem.LoadMemory()
+	if p.mode == config.PromptModeAgent {
+		mem = capMemoryInjection(mem)
+	} else if len(mem) > memoryInjectMaxBytes {
+		slog.Warn("MEMORY.md exceeds injection budget; this mode has no read_file escape hatch, injecting in full", "mode", p.mode, "bytes", len(mem))
+	}
 	if mem != "" {
 		return fmt.Sprintf(
 			"<chatter_long_term_memory source=\"MEMORY.md\">\n"+
