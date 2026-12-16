@@ -45,6 +45,9 @@ func capMemoryInjection(mem string) string {
 // sections survive byte-for-byte.
 func dropAutoPersistedSections(mem string, budget int) (dropped int, kept string) {
 	sections := memorySections(mem)
+	if sections == nil { // untrustworthy layout: nothing counts as machine-written
+		return 0, mem
+	}
 	remaining := len(mem)
 	keptParts := make([]string, 0, len(sections))
 	for _, sec := range sections {

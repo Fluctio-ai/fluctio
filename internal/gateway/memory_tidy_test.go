@@ -124,12 +124,26 @@ func TestTidySkipsAmbiguousAndShortTargets(t *testing.T) {
 	}
 }
 
-// TestTidyNoOpsIsNoop: an empty ops list is a normal success — no write.
+// TestTidyNoOpsIsNoop: an empty ops list is a normal success — the LLM is
+// called (the file has an editable section) and nothing is written.
 func TestTidyNoOpsIsNoop(t *testing.T) {
 	dbs := openTidyStore(t)
-	memory := "- User lives in Shanghai\n- User works on Go projects\n"
-	got := tidyFile(t, dbs, memory, `{"ops":[]}`)
-	if got != memory {
+	memory := "## Auto-persisted: 2026-01-01 15:04\n- User lives in Shanghai\n- User works on Go projects\n"
+	ctx := context.Background()
+	if err := dbs.SaveAgentFile(ctx, "agt_tidy", "MEMORY.md", []byte(memory)); err != nil {
+		t.Fatalf("seed MEMORY.md: %v", err)
+	}
+	stub := &tidyStubProvider{resp: `{"ops":[]}`}
+	tidyMemoryWithProvider(ctx, dbs, "agt_tidy", stub, "stub", []byte(memory))
+
+	if stub.calls != 1 {
+		t.Fatalf("an editable file must reach the LLM, got %d call(s)", stub.calls)
+	}
+	got, err := dbs.GetAgentFile(ctx, "agt_tidy", "MEMORY.md")
+	if err != nil {
+		t.Fatalf("read MEMORY.md: %v", err)
+	}
+	if string(got) != memory {
 		t.Fatalf("file must be unchanged:\ngot:  %q\nwant: %q", got, memory)
 	}
 }

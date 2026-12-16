@@ -546,9 +546,8 @@ func AutoPersistMemory(ctx context.Context, mem *Memory, prov provider.Provider,
 	// self-duplicates) and whatever tidy last pruned. Surface both so the
 	// extractor stops re-proposing them as new.
 	memoryTail := ""
-	if len(currentMemory) > persistWindowBytes {
-		memoryTail = "\nLatest entries already stored at the end of MEMORY.md (not fully shown in the window above — do NOT propose any of them again as a new fact; to extend one, use memory_updates):\n" +
-			tailEntries(currentMemory, persistWindowBytes, 1500)
+	if tail := tailEntries(currentMemory, persistWindowBytes, 1500); tail != "" {
+		memoryTail = "\nLatest entries already stored at the end of MEMORY.md (not fully shown in the window above — do NOT propose any of them again as a new fact; to extend one, use memory_updates):\n" + tail
 	}
 	archiveTail := ""
 	if pruned := tailEntries(mem.LoadMemoryArchive(), 0, 1000); pruned != "" {

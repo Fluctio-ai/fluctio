@@ -17,6 +17,7 @@ func TestMemorySectionsRoundTrip(t *testing.T) {
 		{"only level-1 header", "# Title\n\n- a\n- b\n"},
 		{"no trailing newline", "## Auto-persisted: 2026-01-01 15:04\n- a\n- b"},
 		{"BOM and indented header", "\uFEFF# Title\n\n- a\n  ## Section\n- b\n"},
+		{"balanced fence", "## A\n```\n## B\n- inside\n```\n- after\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -145,11 +146,17 @@ func TestFilterEntryEditsHeaderShape(t *testing.T) {
 		{"fenced example header is not machine-owned",
 			"## Notes\n```\n## Auto-persisted: example\n```\n- owner rule\n",
 			"owner rule", false},
+		{"fenced example with a real timestamp is not machine-owned",
+			"## Notes\n```\n## Auto-persisted: 2006-01-02 15:04\n```\n- owner rule\n",
+			"owner rule", false},
 		{"header without timestamp is not machine-owned",
 			"## Auto-persisted: misc\n- hand-written entry\n",
 			"hand-written entry", false},
 		{"indented curated header ends the machine section",
 			"## Auto-persisted: 2026-01-01 15:04\n- machine entry\n  ## Owner\n- owner rule\n",
+			"owner rule", false},
+		{"tab-indented curated header ends the machine section",
+			"## Auto-persisted: 2026-01-01 15:04\n- machine entry\n\t## Owner\n- owner rule\n",
 			"owner rule", false},
 		{"BOM before the first machine header",
 			"\uFEFF## Auto-persisted: 2026-01-01 15:04\n- machine entry\n",
@@ -165,6 +172,39 @@ func TestFilterEntryEditsHeaderShape(t *testing.T) {
 				t.Fatalf("op must be dropped: kept=%v dropped=%v", kept, dropped)
 			}
 		})
+	}
+}
+
+// TestFencedHeaderIsNotStructure: a header inside a balanced code fence is
+// an example, while a real machine section after the fence still counts.
+func TestFencedHeaderIsNotStructure(t *testing.T) {
+	text := "## Notes\n```\n## Auto-persisted: 2006-01-02 15:04\n- example entry\n```\n- owner rule\n\n## Auto-persisted: 2026-01-01 15:04\n- machine entry\n"
+	if got := strings.Join(memorySections(text), ""); got != text {
+		t.Fatalf("round-trip mismatch:\ngot:  %q\nwant: %q", got, text)
+	}
+	kept, dropped := FilterEntryEditsToAutoPersisted(text, []EntryEdit{
+		{Op: "remove", Target: "example entry"},
+		{Op: "remove", Target: "owner rule"},
+		{Op: "remove", Target: "machine entry"},
+	})
+	if len(kept) != 1 || kept[0].Target != "machine entry" || len(dropped) != 2 {
+		t.Fatalf("only the real machine entry may be edited: kept=%v dropped=%v", kept, dropped)
+	}
+}
+
+// TestUnclosedFenceFailsClosed: a fence left open makes the layout
+// untrustworthy, so nothing counts as machine-written.
+func TestUnclosedFenceFailsClosed(t *testing.T) {
+	text := "```\n## Auto-persisted: 2026-01-01 15:04\n- machine entry\n"
+	if sections := memorySections(text); sections != nil {
+		t.Fatalf("an unclosed fence must yield no sections, got %q", sections)
+	}
+	if HasAutoPersistedSection(text) {
+		t.Fatalf("an unclosed fence leaves nothing editable")
+	}
+	kept, dropped := FilterEntryEditsToAutoPersisted(text, []EntryEdit{{Op: "remove", Target: "machine entry"}})
+	if len(kept) != 0 || len(dropped) != 1 {
+		t.Fatalf("every op must be dropped: kept=%v dropped=%v", kept, dropped)
 	}
 }
 

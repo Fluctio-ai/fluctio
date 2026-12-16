@@ -138,6 +138,23 @@ func TestCapMemoryInjectionAllCurated(t *testing.T) {
 	assertEntriesWhole(t, got)
 }
 
+// TestCapMemoryInjectionUnclosedFenceKeepsMachineSections: a fence left
+// open makes the layout untrustworthy, so no section is dropped as
+// machine-written; the file is only elided head/tail.
+func TestCapMemoryInjectionUnclosedFenceKeepsMachineSections(t *testing.T) {
+	got := capMemoryInjection("```\n" + largeMemoryWithMachineSections())
+
+	if len(got) > memoryInjectMaxBytes {
+		t.Fatalf("capped output over budget: %d > %d", len(got), memoryInjectMaxBytes)
+	}
+	if !strings.Contains(got, memoryInjectMarker) {
+		t.Fatalf("capped output missing marker")
+	}
+	if !strings.Contains(got, "## Auto-persisted: 2026-01-01 15:04\n- 机器条目甲") {
+		t.Fatalf("machine sections must not be dropped first on an untrustworthy layout:\n…%s", got[:min(400, len(got))])
+	}
+}
+
 // TestCapMemoryInjectionNoOrphanHeader: when the head cut lands right
 // before a section's first entry, that section's header is not left
 // stranded at the end of the head looking empty. The entry sizes put the

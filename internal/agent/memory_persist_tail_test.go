@@ -128,6 +128,24 @@ func TestLoadMemoryArchiveViaStore(t *testing.T) {
 	}
 }
 
+// TestAutoPersistPromptNoTailBlockWithoutEntries: a file longer than the
+// window whose remainder holds no bullet gets no empty tail list.
+func TestAutoPersistPromptNoTailBlockWithoutEntries(t *testing.T) {
+	mem := NewMemory(t.TempDir())
+	big := "- " + strings.Repeat("x", 3900) + "\n" + strings.Repeat("plain paragraph line\n", 20)
+	if err := mem.SaveMemory(big); err != nil {
+		t.Fatalf("seed big: %v", err)
+	}
+	prov := &persistStubProvider{resp: emptyExtraction}
+	AutoPersistMemory(context.Background(), mem, prov, "stub", []provider.Message{
+		{Role: "user", Content: "hi"},
+	})
+
+	if strings.Contains(prov.bodies[0], "Latest entries already stored") {
+		t.Fatalf("prompt must omit the tail block when no entry lies beyond the window")
+	}
+}
+
 // TestAutoPersistPromptArchiveTail pins the archive negative list: it
 // appears only when MEMORY.archive.md has bullet entries, and it carries
 // the archive's last entry.
