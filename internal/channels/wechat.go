@@ -597,10 +597,11 @@ func (w *WeChat) SendMessage(msg bus.OutboundMessage) error {
 	text := wechatWrapCopyFriendlyLines(wechatNormalizeMarkdownBlocks(msg.Text))
 	// Skip the text leg when the body is empty/whitespace — e.g. a
 	// multi-bubble split chunk whose visible content is all in its media.
+	// A text failure is reported after the media leg rather than aborting
+	// before attachments get their chance to upload.
+	var firstErr error
 	if strings.TrimSpace(text) != "" {
-		if err := w.sendTextOnly(msg.ChatID, text); err != nil {
-			return err
-		}
+		firstErr = w.sendTextOnly(msg.ChatID, text)
 	}
 	for _, item := range msg.MediaItems {
 		if len(item.Bytes) == 0 {
@@ -610,9 +611,12 @@ func (w *WeChat) SendMessage(msg bus.OutboundMessage) error {
 			slog.Warn("wechat send media failed",
 				"account", w.accountID, "chat", msg.ChatID,
 				"filename", item.Filename, "error", err)
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
-	return nil
+	return firstErr
 }
 
 // sendTextOnly is the simple text-message path used by SendMessage when
@@ -1146,6 +1150,10 @@ func classifyWeChatMedia(item bus.MediaItem) (cdnMediaType int, itemType int) {
 	ct := strings.ToLower(item.ContentType)
 	if ct == "" {
 		ct = strings.ToLower(mime.TypeByExtension(filepath.Ext(item.Filename)))
+	}
+	if ct == "image/svg+xml" {
+		// WeChat image bubbles can't render SVG — deliver it as a file.
+		return wechatCDNMediaTypeFile, wechatItemTypeFile
 	}
 	if strings.HasPrefix(ct, "image/") || isWeChatImageExt(item.Filename) {
 		return wechatCDNMediaTypeImage, wechatItemTypeImage

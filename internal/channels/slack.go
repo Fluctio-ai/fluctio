@@ -106,9 +106,15 @@ func (s *Slack) SendMessage(msg bus.OutboundMessage) error {
 		}
 	}
 	for _, item := range msg.MediaItems {
+		if len(item.Bytes) == 0 {
+			continue
+		}
 		params := slack.UploadFileParameters{
 			Channel:  msg.ChatID,
 			Filename: item.Filename,
+			// slack-go's UploadFileContext (files.getUploadURLExternal)
+			// rejects FileSize == 0 outright — every upload failed without it.
+			FileSize: len(item.Bytes),
 			Reader:   bytes.NewReader(item.Bytes),
 		}
 		if _, err := s.client.UploadFile(params); err != nil {

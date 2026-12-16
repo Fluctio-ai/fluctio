@@ -392,6 +392,7 @@ func (q *QQChannel) buildTextBody(msg bus.OutboundMessage) ([]byte, error) {
 // (mirrors WeChat/Discord semantics).
 func (q *QQChannel) sendMedia(ctx context.Context, scope, openid string, msg bus.OutboundMessage) error {
 	textAttached := false
+	var firstErr error
 	for _, item := range msg.MediaItems {
 		fileInfo, err := q.uploadMediaBase64(ctx, scope, openid, item)
 		if err != nil {
@@ -400,6 +401,9 @@ func (q *QQChannel) sendMedia(ctx context.Context, scope, openid string, msg bus
 				"chat", msg.ChatID,
 				"filename", item.Filename,
 				"error", err)
+			if firstErr == nil {
+				firstErr = err
+			}
 			continue
 		}
 
@@ -414,7 +418,6 @@ func (q *QQChannel) sendMedia(ctx context.Context, scope, openid string, msg bus
 		// Attach caption to the first successful send.
 		if !textAttached && msg.Text != "" {
 			body.Content = msg.Text
-			textAttached = true
 		}
 		raw, err := json.Marshal(body)
 		if err != nil {
@@ -425,14 +428,28 @@ func (q *QQChannel) sendMedia(ctx context.Context, scope, openid string, msg bus
 		if err != nil {
 			slog.Warn("qq media send http failed",
 				"account", q.accountID, "chat", msg.ChatID, "error", err)
+			if firstErr == nil {
+				firstErr = err
+			}
 			continue
 		}
 		if status >= 400 {
+			sendErr := qqBuildSendError(status, respBody)
 			slog.Warn("qq media send non-2xx",
 				"account", q.accountID,
 				"chat", msg.ChatID,
 				"status", status,
 				"body", qqSnippet(respBody))
+			if firstErr == nil {
+				firstErr = sendErr
+			}
+			continue
+		}
+		// Only mark the caption attached once the send actually succeeded —
+		// otherwise a failed first item strips the caption from later items
+		// AND suppresses the text-only fallback below, losing the text.
+		if msg.Text != "" {
+			textAttached = true
 		}
 	}
 
@@ -443,7 +460,7 @@ func (q *QQChannel) sendMedia(ctx context.Context, scope, openid string, msg bus
 			"account", q.accountID, "chat", msg.ChatID)
 		return q.sendText(ctx, scope, openid, msg)
 	}
-	return nil
+	return firstErr
 }
 
 // uploadMediaBase64 POSTs one MediaItem to /v2/{scope}/{openid}/files
@@ -606,6 +623,9 @@ func qqFileTypeFromContentType(contentType, filename string) int {
 		ct = mime.TypeByExtension(qqEnsureDotExt(filename))
 	}
 	switch {
+	case ct == "image/svg+xml":
+		// QQ image messages only accept raster formats; send SVG as a file.
+		return qqFileTypeFile
 	case strings.HasPrefix(ct, "image/"):
 		return qqFileTypeImage
 	case strings.HasPrefix(ct, "video/"):

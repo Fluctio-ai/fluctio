@@ -120,9 +120,10 @@ func (l *LINE) Send(chatID, text string) error {
 // SendMessage delivers Text to a LINE chat. Uses replyToken when one is
 // cached and unexpired (free); otherwise falls back to the push API
 // (consumes the bot's free quota — 200 msgs/month/account at the time
-// of writing). MediaItems are deferred — LINE supports image messages
-// but they require a public CDN URL or upload via /v2/bot/message/...,
-// neither of which we plumb yet.
+// of writing). LINE image/file messages require a public HTTPS URL
+// rather than raw bytes, which isn't plumbed here yet — when MediaItems
+// are present we tell the user which files couldn't be delivered instead
+// of silently dropping them.
 // lineMaxTextChars is LINE's hard limit for a text message. Longer
 // replies used to be sent as-is and rejected by the API with the whole
 // message lost — chunk them so every part lands.
@@ -158,9 +159,23 @@ func (l *LINE) SendMessage(msg bus.OutboundMessage) error {
 	if msg.Text == "" && len(msg.MediaItems) == 0 {
 		return nil
 	}
+	if len(msg.MediaItems) > 0 {
+		var names []string
+		for _, item := range msg.MediaItems {
+			if item.Filename != "" {
+				names = append(names, item.Filename)
+			}
+		}
+		slog.Warn("line send: attachments unsupported on this channel — noting in reply",
+			"account", l.accountID, "chat", msg.ChatID, "files", names)
+		note := "\n\n⚠️ 本次回复包含附件，但 LINE 渠道暂不支持接收文件"
+		if len(names) > 0 {
+			note += "：" + strings.Join(names, "、")
+		}
+		note += "。请在 Fluctio 网页端查看。"
+		msg.Text = strings.TrimSpace(strings.TrimSpace(msg.Text) + note)
+	}
 	if msg.Text == "" {
-		slog.Debug("line send: media-only message dropped (image upload not implemented)",
-			"account", l.accountID, "chat", msg.ChatID)
 		return nil
 	}
 

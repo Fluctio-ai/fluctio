@@ -94,3 +94,62 @@ func TestFeishuInboundFileIsDownloadedAndForwarded(t *testing.T) {
 		t.Fatalf("media = %#v", got.MediaItems)
 	}
 }
+
+func TestFeishuSVGUploadsAsFile(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-apis/im/v1/files":
+			_, _ = w.Write([]byte(`{"code":0,"data":{"file_key":"fk_svg"}}`))
+		case "/open-apis/im/v1/messages":
+			_, _ = w.Write([]byte(`{"code":0}`))
+		default:
+			t.Fatalf("unexpected path %s (SVG must not go to /images)", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	l := &Feishu{httpClient: server.Client(), apiBaseURL: server.URL, accessTok: "token", accessTokExp: time.Now().Add(time.Hour)}
+	err := l.SendMessage(bus.OutboundMessage{
+		ChatID:     "chat_1",
+		MediaItems: []bus.MediaItem{{Filename: "diagram.svg", ContentType: "image/svg+xml", Bytes: []byte("<svg/>")}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFeishuContinuesAfterAttachmentFailure(t *testing.T) {
+	var sentKeys []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-apis/im/v1/files":
+			_ = r.ParseMultipartForm(1024)
+			if r.FormValue("file_name") == "bad.pdf" {
+				http.Error(w, "boom", http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0,"data":{"file_key":"fk_good"}}`))
+		case "/open-apis/im/v1/messages":
+			var payload map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			sentKeys = append(sentKeys, payload["content"])
+			_, _ = w.Write([]byte(`{"code":0}`))
+		}
+	}))
+	defer server.Close()
+
+	l := &Feishu{httpClient: server.Client(), apiBaseURL: server.URL, accessTok: "token", accessTokExp: time.Now().Add(time.Hour)}
+	err := l.SendMessage(bus.OutboundMessage{
+		ChatID: "chat_1",
+		MediaItems: []bus.MediaItem{
+			{Filename: "bad.pdf", Bytes: []byte("bad")},
+			{Filename: "good.pdf", Bytes: []byte("good")},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected first attachment failure to be reported")
+	}
+	if len(sentKeys) != 1 || sentKeys[0] != `{"file_key":"fk_good"}` {
+		t.Fatalf("sentKeys = %v, want second attachment still delivered", sentKeys)
+	}
+}

@@ -36,6 +36,7 @@ import (
 	"github.com/fluctio-ai/fluctio/internal/sandbox"
 	"github.com/fluctio-ai/fluctio/internal/memoryindex"
 	"github.com/fluctio-ai/fluctio/internal/scope"
+	"github.com/fluctio-ai/fluctio/internal/session"
 	"github.com/fluctio-ai/fluctio/internal/store"
 	"github.com/fluctio-ai/fluctio/internal/taskqueue"
 	"github.com/fluctio-ai/fluctio/internal/toolproviders"
@@ -540,6 +541,9 @@ func New(env *config.EnvConfig) (*Gateway, error) {
 		if ag == nil {
 			return "", fmt.Errorf("agent %q not found", task.AgentID)
 		}
+		// Resolve the internal session_key (not the channel chat_id) for
+		// inbound attachment writes and the pre-turn workspace snapshot.
+		preSessionKey := workspaceSessionID(ag.Sessions(), task.Message)
 		if len(task.Message.MediaItems) > 0 {
 			atts := make([]agent.Attachment, 0, len(task.Message.MediaItems))
 			for _, item := range task.Message.MediaItems {
@@ -552,20 +556,7 @@ func New(env *config.EnvConfig) (*Gateway, error) {
 					URL:  "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(item.Bytes),
 				})
 			}
-			// Resolve the sessionKey (not the channel chatId) before writing.
-			// WriteSessionAttachments host-writes to sessions/<sessionID>/ and
-			// the docker sandbox bind-mounts sessions/<sessionKey>/ — they must
-			// be the SAME key or the file lands in a directory the container
-			// can't see. task.Message.ChatID is the IM/chat identifier
-			// (e.g. "o9cq8...@im.wechat"), NOT the internal session key
-			// ("s-1786...-xxx") that bindSession + the sandbox pool use.
-			// sessions.Get is idempotent — the same Get HandleMessage runs
-			// later returns this session, so pre-creating it here is safe.
-			attachmentSessionID := task.Message.ChatID
-			if sess := ag.Sessions().Get(task.Message.Channel, task.Message.AccountID, task.Message.ChatID, task.Message.ProjectID); sess != nil {
-				attachmentSessionID = sess.SessionKey()
-			}
-			paths := ag.WriteSessionAttachments(ctx, attachmentSessionID, task.Message.ProjectID, atts)
+			paths := ag.WriteSessionAttachments(ctx, preSessionKey, task.Message.ProjectID, atts)
 			if len(paths) > 0 {
 				var refs strings.Builder
 				for _, p := range paths {
@@ -601,7 +592,7 @@ func New(env *config.EnvConfig) (*Gateway, error) {
 		// fallback must only attach files created by this turn; sandbox
 		// hydration/sync can refresh the mtime of every historical file,
 		// so a timestamp-only filter can resend the whole workspace.
-		workspaceBefore, workspaceSnapshotOK := snapshotWorkspacePaths(ctx, g.workspace, task.AgentID, task.Message.ProjectID, task.Message.ChatID)
+		workspaceBefore, workspaceSnapshotOK := snapshotWorkspacePaths(ctx, g.workspace, task.AgentID, task.Message.ProjectID, preSessionKey)
 
 		// Attach a stream pipeline for web-channel bus-fired turns so
 		// events reach the same SSE hub the user-typed path uses. No-op
@@ -618,18 +609,23 @@ func New(env *config.EnvConfig) (*Gateway, error) {
 
 		reply := ag.HandleMessage(ctx, task.Message)
 		close(typingDone)
+		// Re-resolve after HandleMessage: a brand-new IM conversation only
+		// persists its minted session_key when the turn appends its first
+		// message, so the pre-turn key can differ from the scope bindSession
+		// actually wrote this turn's files under.
+		sessionKey := workspaceSessionID(ag.Sessions(), task.Message)
 		// Extract `![alt](workspace/relative/path)` markdown image refs
 		// from the agent's reply, resolve their bytes via the
 		// workspace.Store, and ship them as MediaItems so IM channels
 		// can upload as photos. The textual placeholders are stripped
 		// from the body so users don't see the raw `![](...)` syntax.
-		text, items := splitMediaFromReply(ctx, g.workspace, task.AgentID, task.Message.ProjectID, task.Message.ChatID, reply)
+		text, items := splitMediaFromReply(ctx, g.workspace, task.AgentID, task.Message.ProjectID, sessionKey, reply)
 		// Ordinary markdown links are how agents expose non-image final
 		// deliverables (`[report](/workspace/report.pdf)`). Resolve those
 		// explicitly as attachments too. Besides fixing document delivery,
 		// this makes the final reply authoritative: when it names one or more
 		// outputs, the fallback below does not sweep up draft/process files.
-		text, fileItems := splitFilesFromReply(ctx, g.workspace, task.AgentID, task.Message.ProjectID, task.Message.ChatID, text)
+		text, fileItems := splitFilesFromReply(ctx, g.workspace, task.AgentID, task.Message.ProjectID, sessionKey, text)
 		items = append(items, fileItems...)
 		// Quick-reply options: strip ```options fenced blocks from the
 		// delivered text — unconditionally, so even a malformed block
@@ -664,7 +660,7 @@ func New(env *config.EnvConfig) (*Gateway, error) {
 		// the system prompt requires the agent to link each final deliverable.
 		// Other channels retain the legacy safety net for compatibility.
 		if len(items) == 0 && task.Message.Channel != "wechat" {
-			items = appendNewWorkspaceMedia(ctx, g.workspace, task.AgentID, task.Message.ProjectID, task.Message.ChatID, workspaceBefore, workspaceSnapshotOK, items)
+			items = appendNewWorkspaceMedia(ctx, g.workspace, task.AgentID, task.Message.ProjectID, sessionKey, workspaceBefore, workspaceSnapshotOK, items)
 		}
 		// Web-streamed turns already delivered the reply via the hub.
 		// Skip the outbound push entirely when there's no media; with
@@ -1572,9 +1568,28 @@ func decodeBase64Tolerant(s string) ([]byte, error) {
 // through.
 const maxAttachmentBytes = 25 * 1024 * 1024
 
-// snapshotWorkspacePaths records the paths present before an agent turn.
-// A failed snapshot disables the implicit fallback for that turn: sending
-// no inferred attachment is safer than resending every historical artifact.
+// workspaceSessionID resolves the workspace.Store session scope for a
+// turn. bindSession keys every turn's file writes (write_file, exec,
+// image_gen) on the internal session_key ("s-<ms>-<rand>"), NOT the
+// platform chat_id ("o9cq8...@im.wechat") — IM channels mint an opaque
+// session_key per conversation so /new can fork siblings, while web chats
+// happen to use chatID == session_key. Passing msg.ChatID to workspace
+// reads therefore misses every IM artifact: images get stripped without
+// upload and [file](/workspace/…) links stay behind as unclickable
+// relative paths in IM clients. Mirrors Agent.sessionForTurn.
+func workspaceSessionID(mgr *session.Manager, msg bus.InboundMessage) string {
+	if msg.SessionKey != "" {
+		return msg.SessionKey
+	}
+	if mgr != nil {
+		ch, acc, cid := msg.SessionTriple()
+		if sess := mgr.Get(ch, acc, cid, msg.ProjectID); sess != nil {
+			return sess.SessionKey()
+		}
+	}
+	return msg.ChatID
+}
+
 // resolveWorkspaceKey maps a /workspace-relative key from agent markdown
 // onto the (projectID, sessionID) tuple the store expects. Keys are
 // mount-root-relative in project chats (the sandbox mounts the project
@@ -1639,6 +1654,9 @@ func listVisibleWorkspace(ctx context.Context, ws workspace.Store, agentID, proj
 	return out
 }
 
+// snapshotWorkspacePaths records the paths present before an agent turn.
+// A failed snapshot disables the implicit fallback for that turn: sending
+// no inferred attachment is safer than resending every historical artifact.
 func snapshotWorkspacePaths(ctx context.Context, ws workspace.Store, agentID, projectID, sessionID string) (map[string]struct{}, bool) {
 	if ws == nil {
 		return nil, false

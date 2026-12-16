@@ -1,9 +1,15 @@
 package channels
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/fluctio-ai/fluctio/internal/bus"
 )
 
 func TestWechatNormalizeMarkdownBlocks(t *testing.T) {
@@ -83,5 +89,60 @@ func TestWechatAESECBRoundTrip(t *testing.T) {
 			t.Errorf("case %d: round-trip mismatch (got %d bytes, want %d)",
 				i, len(got), len(pt))
 		}
+	}
+}
+
+func TestWechatTextFailureStillAttemptsMedia(t *testing.T) {
+	var uploadURLCalls, mediaSendCalls atomic.Int32
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/ilink/bot/sendmessage":
+			var req wechatSendRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if len(req.Msg.ItemList) > 0 && req.Msg.ItemList[0].Type == wechatItemTypeFile {
+				mediaSendCalls.Add(1)
+				_, _ = w.Write([]byte(`{"ret":0}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"ret":-1,"errmsg":"context_token expired"}`))
+		case "/ilink/bot/getuploadurl":
+			uploadURLCalls.Add(1)
+			_, _ = w.Write([]byte(`{"ret":0,"upload_full_url":"` + server.URL + `/cdn/upload"}`))
+		case "/cdn/upload":
+			w.Header().Set("X-Encrypted-Param", "param-1")
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	w := &WeChat{
+		accountID:  "bot-1",
+		baseURL:    server.URL,
+		httpClient: server.Client(),
+		ctxTokens:  make(map[string]string),
+	}
+	err := w.SendMessage(bus.OutboundMessage{
+		ChatID:     "user-1",
+		Text:       "here is the file",
+		MediaItems: []bus.MediaItem{{Filename: "report.pdf", ContentType: "application/pdf", Bytes: []byte("pdf")}},
+	})
+	if err == nil {
+		t.Fatal("expected text send error to be returned")
+	}
+	if uploadURLCalls.Load() == 0 || mediaSendCalls.Load() == 0 {
+		t.Fatalf("text send failure aborted media delivery: uploadURL=%d mediaSend=%d",
+			uploadURLCalls.Load(), mediaSendCalls.Load())
+	}
+}
+
+func TestWechatClassifySVGAsFile(t *testing.T) {
+	cdnType, itemType := classifyWeChatMedia(bus.MediaItem{Filename: "diagram.svg", ContentType: "image/svg+xml"})
+	if cdnType != wechatCDNMediaTypeFile || itemType != wechatItemTypeFile {
+		t.Fatalf("classifyWeChatMedia(svg) = (%d, %d), want file (%d, %d)",
+			cdnType, itemType, wechatCDNMediaTypeFile, wechatItemTypeFile)
 	}
 }

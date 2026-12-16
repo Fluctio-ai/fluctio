@@ -353,11 +353,15 @@ func (t *Telegram) SendMessage(msg bus.OutboundMessage) error {
 	body := convertMarkdownForTelegram(text, msg.ParseMode)
 
 	// Send the text body first (chunked if long).
+	var firstErr error
 	if body != "" {
 		chunks := splitTelegramMessage(body)
 		for i, chunk := range chunks {
 			if err := t.sendSingleMessage(id, chunk, msg, i == 0); err != nil {
 				slog.Warn("telegram send chunk failed", "i", i, "error", err)
+				if firstErr == nil {
+					firstErr = err
+				}
 			}
 			if i < len(chunks)-1 {
 				time.Sleep(100 * time.Millisecond)
@@ -387,9 +391,12 @@ func (t *Telegram) SendMessage(msg bus.OutboundMessage) error {
 		if _, err := t.bot.Send(c); err != nil {
 			slog.Warn("telegram media upload failed",
 				"filename", item.Filename, "content_type", item.ContentType, "error", err)
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
-	return nil
+	return firstErr
 }
 
 // telegramMediaKind picks photo / video / audio / document for a
@@ -404,6 +411,9 @@ func telegramMediaKind(item bus.MediaItem) string {
 		ct = strings.ToLower(mime.TypeByExtension(filepath.Ext(item.Filename)))
 	}
 	switch {
+	case ct == "image/svg+xml":
+		// sendPhoto only accepts raster formats; SVG must go as a document.
+		return "document"
 	case strings.HasPrefix(ct, "image/"):
 		return "photo"
 	case strings.HasPrefix(ct, "video/"):
@@ -499,6 +509,13 @@ func (t *Telegram) sendSingleMessage(chatID int64, text string, msg bus.Outbound
 			tgMsg.Text = text
 			_, err = t.bot.Send(tgMsg)
 		}
+	} else if err != nil && msg.ParseMode == "Markdown" {
+		// Legacy Markdown has no escaper — an unclosed `*` / `_` / `[` from
+		// the LLM makes Telegram reject the whole message with `can't parse
+		// entities`. Resend as plain text so the body isn't silently lost.
+		slog.Warn("telegram Markdown failed, sending plain", "error", err)
+		tgMsg.ParseMode = ""
+		_, err = t.bot.Send(tgMsg)
 	}
 	return err
 }

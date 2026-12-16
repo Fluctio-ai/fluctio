@@ -208,6 +208,8 @@ func TestQQFileTypeFromContentType(t *testing.T) {
 		{"png explicit", "image/png", "x.txt", qqFileTypeImage},
 		{"jpeg explicit", "image/jpeg", "", qqFileTypeImage},
 		{"gif explicit", "image/gif", "", qqFileTypeImage},
+		{"svg explicit", "image/svg+xml", "diagram.svg", qqFileTypeFile},
+		{"empty ct + svg filename", "", "diagram.svg", qqFileTypeFile},
 		{"video mp4", "video/mp4", "", qqFileTypeVideo},
 		{"audio silk", "audio/silk", "", qqFileTypeVoice},
 		{"audio wav", "audio/wav", "", qqFileTypeVoice},
@@ -900,6 +902,78 @@ func TestQQMediaFallbackToTextOnAllFailures(t *testing.T) {
 	}
 	if !hasTextSend {
 		t.Errorf("expected fallback /messages call, got urls=%v", urls)
+	}
+}
+
+func TestQQMediaCaptionSurvivesFirstSendFailure(t *testing.T) {
+	qqResetFileInfoCacheForTest()
+	defer qqResetFileInfoCacheForTest()
+	restoreTok := installTokenForSend(t, "TOK")
+	defer restoreTok()
+	cap := &capturedSend{}
+
+	msgSendCount := 0
+	qqSendDoMu.Lock()
+	prev := qqSendDo
+	qqSendDo = func(_ context.Context, _, _ string, _ *http.Client, method, url string, body []byte) (int, http.Header, []byte, error) {
+		cap.record(method, url, body)
+		if strings.Contains(url, "/files") {
+			return 200, http.Header{"Content-Type": []string{"application/json"}},
+				[]byte(`{"file_info":"FI_1"}`), nil
+		}
+		msgSendCount++
+		if msgSendCount == 1 {
+			return 500, http.Header{"Content-Type": []string{"application/json"}},
+				[]byte(`{"code":1,"msg":"send failed"}`), nil
+		}
+		return 200, http.Header{"Content-Type": []string{"application/json"}},
+			[]byte(`{"id":"MSG_OUT"}`), nil
+	}
+	qqSendDoMu.Unlock()
+	defer func() {
+		qqSendDoMu.Lock()
+		qqSendDo = prev
+		qqSendDoMu.Unlock()
+	}()
+
+	q, _ := newTestQQ(t)
+	item := bus.MediaItem{Filename: "a.png", ContentType: "image/png", Bytes: []byte("png-1")}
+	_ = q.SendMessage(bus.OutboundMessage{
+		ChatID:     "U_CAP",
+		Text:       "important caption",
+		MediaItems: []bus.MediaItem{item, item},
+	})
+
+	_, bodies := cap.snapshot()
+	var captions []string
+	for i, u := range cap.urls {
+		if strings.Contains(u, "/messages") {
+			var body qqMediaRequestBody
+			if err := json.Unmarshal(bodies[i], &body); err == nil {
+				captions = append(captions, body.Content)
+			}
+		}
+	}
+	if len(captions) != 2 || captions[0] != "important caption" || captions[1] != "important caption" {
+		t.Fatalf("media captions = %q, want caption carried on retry item after first send failed", captions)
+	}
+}
+
+func TestQQMediaOnlyFailureReturnsError(t *testing.T) {
+	qqResetFileInfoCacheForTest()
+	defer qqResetFileInfoCacheForTest()
+	restoreTok := installTokenForSend(t, "TOK")
+	defer restoreTok()
+	_, restore := installStubSendDo(500, []byte(`{"code":1,"msg":"upload failed"}`))
+	defer restore()
+
+	q, _ := newTestQQ(t)
+	err := q.SendMessage(bus.OutboundMessage{
+		ChatID:     "U_MEDIA_ONLY",
+		MediaItems: []bus.MediaItem{{Filename: "a.png", ContentType: "image/png", Bytes: []byte("png-1")}},
+	})
+	if err == nil {
+		t.Fatal("expected error when media-only message fails to send, got nil")
 	}
 }
 

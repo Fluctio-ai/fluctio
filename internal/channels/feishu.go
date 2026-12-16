@@ -162,16 +162,22 @@ func (l *Feishu) SendMessage(msg bus.OutboundMessage) error {
 			}
 		}
 	}
+	var firstErr error
 	for _, item := range msg.MediaItems {
 		if err := l.sendMediaItem(tok, msg.ChatID, item); err != nil {
-			return fmt.Errorf("feishu send attachment %q: %w", item.Filename, err)
+			slog.Warn("feishu send attachment failed",
+				"chat", msg.ChatID, "filename", item.Filename, "error", err)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("feishu send attachment %q: %w", item.Filename, err)
+			}
 		}
 	}
-	return nil
+	return firstErr
 }
 
 func (l *Feishu) sendMediaItem(tok, chatID string, item bus.MediaItem) error {
-	isImage := strings.HasPrefix(item.ContentType, "image/")
+	// Feishu's image API only accepts raster formats; SVG goes via /files.
+	isImage := strings.HasPrefix(item.ContentType, "image/") && !strings.EqualFold(item.ContentType, "image/svg+xml")
 	endpoint, field, kind := "/open-apis/im/v1/files", "file", "file"
 	fields := map[string]string{"file_type": "stream", "file_name": item.Filename}
 	if isImage {
