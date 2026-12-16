@@ -10,14 +10,18 @@ import (
 )
 
 // tidyStubProvider fakes provider.Provider: Chat returns a canned body and
-// counts its calls.
+// records its call count and last prompt.
 type tidyStubProvider struct {
-	resp  string
-	calls int
+	resp       string
+	calls      int
+	lastPrompt string
 }
 
 func (p *tidyStubProvider) Chat(ctx context.Context, messages []provider.Message, tools []provider.Tool, model string, maxTokens int, temperature float64) (*provider.Response, error) {
 	p.calls++
+	if len(messages) > 0 {
+		p.lastPrompt = messages[len(messages)-1].Content
+	}
 	return &provider.Response{Content: p.resp}, nil
 }
 
@@ -194,6 +198,30 @@ func TestTidyRefusesToEmptyFile(t *testing.T) {
 	}
 	if _, err := dbs.GetAgentFile(context.Background(), "agt_tidy", memoryArchiveFile); err == nil {
 		t.Fatalf("archive must not exist when the write was skipped")
+	}
+}
+
+// TestTidyPromptStatesSectionRule pins the advisory half of the guard:
+// the prompt itself tells the model only auto-persisted sections are its
+// to edit (raw string literal, so no inline-code backticks).
+func TestTidyPromptStatesSectionRule(t *testing.T) {
+	dbs := openTidyStore(t)
+	ctx := context.Background()
+	memory := "## Auto-persisted: 2026-01-01 15:04\n- a transient one-off task state entry\n"
+	if err := dbs.SaveAgentFile(ctx, "agt_tidy", "MEMORY.md", []byte(memory)); err != nil {
+		t.Fatalf("seed MEMORY.md: %v", err)
+	}
+	stub := &tidyStubProvider{resp: `{"ops":[]}`}
+	tidyMemoryWithProvider(ctx, dbs, "agt_tidy", stub, "stub", []byte(memory))
+
+	for _, want := range []string{
+		"Only entries located under a ## Auto-persisted: section header are yours to edit.",
+		"never remove or replace them",
+		"never remove any other header",
+	} {
+		if !strings.Contains(stub.lastPrompt, want) {
+			t.Fatalf("tidy prompt missing %q:\n%s", want, stub.lastPrompt)
+		}
 	}
 }
 

@@ -1,11 +1,15 @@
 package agent
 
 import (
+	"bytes"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/fluctio-ai/fluctio/internal/config"
 )
 
 // twoLineEntry returns a numbered entry — a bullet plus an indented
@@ -210,16 +214,48 @@ func TestAgentPromptCapsMemory(t *testing.T) {
 	mustContain(t, prompt, "最后一条记忆。")
 }
 
-// TestChatbotPromptDoesNotCapMemory: chatbot mode has no read_file escape
-// hatch, so the same oversized MEMORY.md is injected in full.
-func TestChatbotPromptDoesNotCapMemory(t *testing.T) {
-	store := newFakeMemoryStore()
-	store.put(testAgentID, chatterUID, "MEMORY.md", largeCuratedMemory())
-	cb := newChatbotBuilder(store)
-	chatterMem := cb.memory.WithUserID(chatterUID)
+// TestNonAgentPromptDoesNotCapMemory: chatbot and customize modes have no
+// read_file escape hatch, so the same oversized MEMORY.md is injected in
+// full and the over-budget condition is logged as a warning instead.
+func TestNonAgentPromptDoesNotCapMemory(t *testing.T) {
+	for _, mode := range []string{config.PromptModeChatbot, config.PromptModeCustomize} {
+		t.Run(mode, func(t *testing.T) {
+			var logs bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(prev) })
 
-	prompt := cb.BuildSystemPromptAs(chatterUID, chatterMem, time.Now())
+			store := newFakeMemoryStore()
+			store.put(testAgentID, chatterUID, "MEMORY.md", largeCuratedMemory())
+			cb := newChatbotBuilder(store)
+			cb.SetPromptMode(mode)
+			chatterMem := cb.memory.WithUserID(chatterUID)
 
-	mustNotContain(t, prompt, memoryInjectMarker)
-	mustContain(t, prompt, twoLineEntry(200))
+			prompt := cb.BuildSystemPromptAs(chatterUID, chatterMem, time.Now())
+
+			mustNotContain(t, prompt, memoryInjectMarker)
+			mustContain(t, prompt, twoLineEntry(200))
+			if !strings.Contains(logs.String(), "MEMORY.md exceeds injection budget") || !strings.Contains(logs.String(), "mode="+mode) {
+				t.Fatalf("missing over-budget warning for %s:\n%s", mode, logs.String())
+			}
+		})
+	}
+}
+
+// TestCapMemoryInjectionLogsCapping: capping an oversized file emits the
+// structured observability line with before/after sizes and drop count.
+func TestCapMemoryInjectionLogsCapping(t *testing.T) {
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	capMemoryInjection(largeMemoryWithMachineSections())
+
+	got := logs.String()
+	for _, want := range []string{"msg=\"memory injection capped\"", "dropped_sections=1"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %q in cap log:\n%s", want, got)
+		}
+	}
 }
