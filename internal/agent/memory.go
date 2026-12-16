@@ -328,13 +328,22 @@ Empty arrays when nothing survives.`,
 	// ("用户偏好…" vs "用户希望…"), and the previous exact-match
 	// intersection silently dropped every reworded item — in LIFT-style
 	// evaluation this killed 100% of proposed user_notes.
+	normalize := func(s string) string {
+		var b strings.Builder
+		for _, r := range strings.ToLower(s) {
+			if unicode.IsLetter(r) || unicode.IsDigit(r) {
+				b.WriteRune(r)
+			}
+		}
+		return b.String()
+	}
 	match := func(item string, allowed []string) bool {
-		ni := normalizeMemoryText(item)
+		ni := normalize(item)
 		if ni == "" {
 			return false
 		}
 		for _, cand := range allowed {
-			nc := normalizeMemoryText(cand)
+			nc := normalize(cand)
 			if nc == "" {
 				continue
 			}
@@ -387,17 +396,12 @@ Empty arrays when nothing survives.`,
 	}, nil
 }
 
-// normalizeMemoryText lowercases s and keeps only letters and digits — the
-// fuzzy key shared by the verify gate's proposal intersection and the
-// write-time literal-duplicate checks.
-func normalizeMemoryText(s string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(s) {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
+// dedupKey is the comparison key for the write-time duplicate gate. Unlike
+// the verify gate's normalize it keeps punctuation and symbols inside the
+// line — "C++" and "C", or "3.11" and "3.1.1", are different facts — and
+// folds only case, whitespace and trailing sentence punctuation.
+func dedupKey(s string) string {
+	return strings.TrimRight(strings.ToLower(strings.Join(strings.Fields(s), " ")), "。．.！!?？；;，,")
 }
 
 // memoryLines returns the non-empty lines of text with a leading
@@ -416,17 +420,18 @@ func memoryLines(text string) []string {
 }
 
 // entryDuplicates reports whether item duplicates any entry in existing
-// after normalization: an exact match, or one contains the other with the
+// under dedupKey: an exact match, or one contains the other with the
 // shorter side at least 6 runes and at least 60% as long as the longer
 // side. The ratio gate keeps a progress fact that merely quotes a short
-// profile phrase from counting as a duplicate.
+// profile phrase from counting as a duplicate; so does the symbol rule —
+// "C" inside "C++" leaves only "++", which marks a different fact.
 func entryDuplicates(item string, existing []string) bool {
-	ni := normalizeMemoryText(item)
+	ni := dedupKey(item)
 	if ni == "" {
 		return false
 	}
 	for _, cand := range existing {
-		nc := normalizeMemoryText(cand)
+		nc := dedupKey(cand)
 		if nc == "" {
 			continue
 		}
@@ -440,7 +445,9 @@ func entryDuplicates(item string, existing []string) bool {
 			shorterR, longerR = longerR, shorterR
 		}
 		if shorterR >= 6 && shorterR*5 >= longerR*3 && strings.Contains(longer, shorter) {
-			return true
+			if hasLetterOrDigit(strings.Replace(longer, shorter, "", 1)) {
+				return true
+			}
 		}
 	}
 	return false
@@ -651,8 +658,13 @@ If nothing worth saving, output: {"memory_facts": [], "user_notes": [], "memory_
 	// any write — cross-file (MEMORY.md vs USER.md) and in-file, including
 	// duplicates within this batch. Literal/near-identical only: reworded
 	// duplicates are the extract prompt's job, not this gate.
-	result.MemoryFacts = dropDuplicateEntries(result.MemoryFacts, memoryLines(currentUser), memoryLines(currentMemory), "MEMORY.md", "USER.md")
-	result.UserNotes = dropDuplicateEntries(result.UserNotes, memoryLines(currentMemory), memoryLines(currentUser), "USER.md", "MEMORY.md")
+	// Notes are resolved first so an item proposed for both files lands in
+	// USER.md — its owner under the single-file rule — and the facts then
+	// see the kept notes as sibling lines.
+	userLines, memLines := memoryLines(currentUser), memoryLines(currentMemory)
+	userNotes := dropDuplicateEntries(result.UserNotes, memLines, userLines, "USER.md", "MEMORY.md")
+	result.MemoryFacts = dropDuplicateEntries(result.MemoryFacts, append(userLines, userNotes...), memLines, "MEMORY.md", "USER.md")
+	result.UserNotes = userNotes
 
 	// In-place updates first (mem0-style UPDATE): merge fresh conversation
 	// information into existing entries so near-duplicates never get

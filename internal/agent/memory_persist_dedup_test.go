@@ -89,6 +89,45 @@ func TestAutoPersistKeepsUnderRatioContainment(t *testing.T) {
 	}
 }
 
+// TestAutoPersistKeepsPunctuationOnlyDifference: symbols inside a line are
+// part of the fact — "C" is not a duplicate of "C++", so it is written.
+func TestAutoPersistKeepsPunctuationOnlyDifference(t *testing.T) {
+	mem := NewMemory(t.TempDir())
+	if err := mem.SaveUserFile("- User codes in C++\n", "seed"); err != nil {
+		t.Fatalf("seed USER.md: %v", err)
+	}
+	proposal := `{"memory_facts": [], "user_notes": ["User codes in C"], "memory_updates": [], "user_updates": []}`
+	prov := &persistStubProvider{resps: []string{proposal, proposal}}
+
+	AutoPersistMemory(context.Background(), mem, prov, "stub", []provider.Message{
+		{Role: "user", Content: "I also write C."},
+	})
+
+	if got := mem.LoadUserFile(); !strings.Contains(got, "User codes in C\n") {
+		t.Fatalf("a fact that differs only by symbols must be kept: %q", got)
+	}
+}
+
+// TestAutoPersistSameItemInBothArraysLandsInUserFile: one item proposed as
+// both a fact and a note is written once, to USER.md.
+func TestAutoPersistSameItemInBothArraysLandsInUserFile(t *testing.T) {
+	mem := NewMemory(t.TempDir())
+	item := "User prefers concise replies"
+	proposal := `{"memory_facts": ["` + item + `"], "user_notes": ["` + item + `"], "memory_updates": [], "user_updates": []}`
+	prov := &persistStubProvider{resps: []string{proposal, proposal}}
+
+	AutoPersistMemory(context.Background(), mem, prov, "stub", []provider.Message{
+		{Role: "user", Content: "keep replies short please"},
+	})
+
+	if got := mem.LoadUserFile(); strings.Count(got, item) != 1 {
+		t.Fatalf("the shared item must land in USER.md exactly once: %q", got)
+	}
+	if got := mem.LoadMemory(); strings.Contains(got, item) {
+		t.Fatalf("the shared item must not also land in MEMORY.md: %q", got)
+	}
+}
+
 // TestAutoPersistKeepsRewordedNoOverlap: a paraphrase with no literal
 // overlap is outside this gate's reach (the extract prompt handles those)
 // and must be kept.
