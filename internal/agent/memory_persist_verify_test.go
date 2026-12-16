@@ -20,12 +20,14 @@ type persistStubProvider struct {
 	err      error
 	calls    int
 	lastBody string
+	bodies   []string
 }
 
 func (p *persistStubProvider) Chat(_ context.Context, messages []provider.Message, _ []provider.Tool, _ string, _ int, _ float64) (*provider.Response, error) {
 	p.calls++
 	if len(messages) > 0 {
 		p.lastBody = messages[len(messages)-1].Content
+		p.bodies = append(p.bodies, messages[len(messages)-1].Content)
 	}
 	if p.err != nil {
 		return nil, p.err

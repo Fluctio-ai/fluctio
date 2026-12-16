@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -205,6 +206,27 @@ func (m *Memory) LoadUserFile() string {
 		return ""
 	}
 	data, err := os.ReadFile(filepath.Join(m.workspace, "USER.md"))
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+// LoadMemoryArchive reads MEMORY.archive.md — the tidy sweep's archive of
+// pruned entries — with the same path rules as LoadUserFile. Any failure
+// returns "" (the caller treats it as "nothing was pruned").
+func (m *Memory) LoadMemoryArchive() string {
+	if m.store != nil {
+		if m.userID == "" {
+			return ""
+		}
+		data, err := m.store.GetWorkspaceFileExact(m.ctx(), m.agentID, m.userID, "MEMORY.archive.md")
+		if err == nil {
+			return string(data)
+		}
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(m.workspace, "MEMORY.archive.md"))
 	if err != nil {
 		return ""
 	}
@@ -439,6 +461,20 @@ func AutoPersistMemory(ctx context.Context, mem *Memory, prov provider.Provider,
 	currentMemory := mem.LoadMemory()
 	currentUser := mem.LoadUserFile()
 
+	// The head windows below cannot show what sits at the end of the file:
+	// auto-persist's own recent writes (the observed source of
+	// self-duplicates) and whatever tidy last pruned. Surface both so the
+	// extractor stops re-proposing them as new.
+	memoryTail := ""
+	if len(currentMemory) > persistWindowBytes {
+		memoryTail = "\nLatest entries already stored at the end of MEMORY.md (not fully shown in the window above — do NOT propose any of them again as a new fact; to extend one, use memory_updates):\n" +
+			tailEntries(currentMemory, persistWindowBytes, 1500)
+	}
+	archiveTail := ""
+	if pruned := tailEntries(mem.LoadMemoryArchive(), 0, 1000); pruned != "" {
+		archiveTail = "\nRecently pruned by consolidation — do NOT re-propose these unless the conversation contains genuinely new information about them:\n" + pruned
+	}
+
 	extractPrompt := fmt.Sprintf(`Analyze this conversation and extract:
 1. Key facts, decisions, or learnings worth remembering (for MEMORY.md)
 2. User preferences, profile details, or work style notes (for USER.md)
@@ -450,10 +486,10 @@ func AutoPersistMemory(ctx context.Context, mem *Memory, prov provider.Provider,
    language as the old entry.
 
 Current MEMORY.md:
-%s
+%s%s
 
 Current USER.md:
-%s
+%s%s
 
 Recent conversation:
 %s
@@ -467,8 +503,10 @@ If nothing worth saving, output: {"memory_facts": [], "user_notes": [], "memory_
 		// the extractor can only skip facts it can see are already stored,
 		// and a blind window is what kept duplicates accumulating. The daily
 		// tidy sweep keeps the files bounded so this window stays affordable.
-		truncateStr(currentMemory, 4000),
-		truncateStr(currentUser, 4000),
+		truncateStr(currentMemory, persistWindowBytes),
+		memoryTail,
+		truncateStr(currentUser, persistWindowBytes),
+		archiveTail,
 		sb.String(),
 	)
 
@@ -669,6 +707,42 @@ func truncateStr(s string, n int) string {
 		return s
 	}
 	return s[:n] + "..."
+}
+
+// persistWindowBytes is how much of each current file the extract prompt
+// shows from the top; what sits beyond it is surfaced by tailEntries.
+const persistWindowBytes = 4000
+
+// tailEntries returns, in file order, the bullet lines ("- " / "* ") whose
+// content ends after byte offset afterOffset — the entries a head window of
+// afterOffset bytes did not show in full (0 = every entry) — taken from the
+// bottom of the file until maxBytes is reached. The file's last entry is
+// cut on a rune boundary when it alone exceeds the budget. Returns "" when
+// nothing qualifies.
+func tailEntries(text string, afterOffset, maxBytes int) string {
+	var rev []string
+	// end is where the current line's content stops (on its "\n", or at
+	// the end of the file); it moves down to the previous "\n" each round.
+	size, end := 0, len(text)
+	for end > afterOffset && size < maxBytes {
+		nl := strings.LastIndexByte(text[:end], '\n')
+		line := strings.TrimSpace(text[nl+1 : end])
+		end = nl
+		if !strings.HasPrefix(line, "- ") && !strings.HasPrefix(line, "* ") {
+			continue
+		}
+		sep := min(len(rev), 1) // newline between entries
+		if size+sep+len(line) > maxBytes {
+			if len(rev) > 0 {
+				break
+			}
+			line = strings.ToValidUTF8(line[:maxBytes], "") // drops a partial trailing rune
+		}
+		rev = append(rev, line)
+		size += sep + len(line)
+	}
+	slices.Reverse(rev)
+	return strings.Join(rev, "\n")
 }
 
 // tryAutoTitle fires the auto-title summariser when the current session
