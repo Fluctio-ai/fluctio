@@ -253,7 +253,7 @@ func TestCapMemoryInjectionLogsCapping(t *testing.T) {
 	capMemoryInjection(largeMemoryWithMachineSections())
 
 	got := logs.String()
-	for _, want := range []string{"msg=\"memory injection capped\"", "dropped_sections=1"} {
+	for _, want := range []string{"msg=\"memory injection capped\"", "before=", "after=", "dropped_sections=1"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %q in cap log:\n%s", want, got)
 		}
