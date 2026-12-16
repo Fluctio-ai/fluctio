@@ -328,22 +328,13 @@ Empty arrays when nothing survives.`,
 	// ("用户偏好…" vs "用户希望…"), and the previous exact-match
 	// intersection silently dropped every reworded item — in LIFT-style
 	// evaluation this killed 100% of proposed user_notes.
-	normalize := func(s string) string {
-		var b strings.Builder
-		for _, r := range strings.ToLower(s) {
-			if unicode.IsLetter(r) || unicode.IsDigit(r) {
-				b.WriteRune(r)
-			}
-		}
-		return b.String()
-	}
 	match := func(item string, allowed []string) bool {
-		ni := normalize(item)
+		ni := normalizeMemoryText(item)
 		if ni == "" {
 			return false
 		}
 		for _, cand := range allowed {
-			nc := normalize(cand)
+			nc := normalizeMemoryText(cand)
 			if nc == "" {
 				continue
 			}
@@ -394,6 +385,88 @@ Empty arrays when nothing survives.`,
 		MemoryUpdates: filterUpdates(kept.MemoryUpdates, proposed.MemoryUpdates),
 		UserUpdates:   filterUpdates(kept.UserUpdates, proposed.UserUpdates),
 	}, nil
+}
+
+// normalizeMemoryText lowercases s and keeps only letters and digits — the
+// fuzzy key shared by the verify gate's proposal intersection and the
+// write-time literal-duplicate checks.
+func normalizeMemoryText(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// memoryLines returns the non-empty lines of text with a leading
+// "- " / "* " bullet marker stripped.
+func memoryLines(text string) []string {
+	var out []string
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		line = strings.TrimPrefix(strings.TrimPrefix(line, "- "), "* ")
+		out = append(out, line)
+	}
+	return out
+}
+
+// entryDuplicates reports whether item duplicates any entry in existing
+// after normalization: an exact match, or one contains the other with the
+// shorter side at least 6 runes and at least 60% as long as the longer
+// side. The ratio gate keeps a progress fact that merely quotes a short
+// profile phrase from counting as a duplicate.
+func entryDuplicates(item string, existing []string) bool {
+	ni := normalizeMemoryText(item)
+	if ni == "" {
+		return false
+	}
+	for _, cand := range existing {
+		nc := normalizeMemoryText(cand)
+		if nc == "" {
+			continue
+		}
+		if ni == nc {
+			return true
+		}
+		shorter, longer := ni, nc
+		shorterR, longerR := utf8.RuneCountInString(ni), utf8.RuneCountInString(nc)
+		if longerR < shorterR {
+			shorter, longer = longer, shorter
+			shorterR, longerR = longerR, shorterR
+		}
+		if shorterR >= 6 && shorterR*5 >= longerR*3 && strings.Contains(longer, shorter) {
+			return true
+		}
+	}
+	return false
+}
+
+// dropDuplicateEntries filters items that literally duplicate what is
+// already stored: a cross-file duplicate (against sibling) or an in-file
+// duplicate (against own plus the items already kept this batch). Kept
+// items join the dedup baseline so batch-internal duplicates are dropped
+// too.
+func dropDuplicateEntries(items, sibling, own []string, file, siblingName string) []string {
+	out := make([]string, 0, len(items))
+	seen := append([]string(nil), own...)
+	for _, item := range items {
+		if entryDuplicates(item, sibling) {
+			slog.Info("auto-persist: dropped cross-file duplicate", "file", file, "dupe_of", siblingName, "entry", item)
+			continue
+		}
+		if entryDuplicates(item, seen) {
+			slog.Info("auto-persist: dropped duplicate already in file", "file", file, "entry", item)
+			continue
+		}
+		out = append(out, item)
+		seen = append(seen, item)
+	}
+	return out
 }
 
 // persistLocks serializes AutoPersistMemory's Load→extract→Save
@@ -573,6 +646,13 @@ If nothing worth saving, output: {"memory_facts": [], "user_notes": [], "memory_
 				len(verified.MemoryUpdates)+len(verified.UserUpdates)))
 	}
 	result = verified
+
+	// Drop items that literally duplicate what is already on disk before
+	// any write — cross-file (MEMORY.md vs USER.md) and in-file, including
+	// duplicates within this batch. Literal/near-identical only: reworded
+	// duplicates are the extract prompt's job, not this gate.
+	result.MemoryFacts = dropDuplicateEntries(result.MemoryFacts, memoryLines(currentUser), memoryLines(currentMemory), "MEMORY.md", "USER.md")
+	result.UserNotes = dropDuplicateEntries(result.UserNotes, memoryLines(currentMemory), memoryLines(currentUser), "USER.md", "MEMORY.md")
 
 	// In-place updates first (mem0-style UPDATE): merge fresh conversation
 	// information into existing entries so near-duplicates never get
