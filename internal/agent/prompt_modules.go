@@ -292,7 +292,13 @@ File-purpose schema — respect this when writing identity files:
 - USER.md = who the CURRENT chatter is (their name, preferences,
   ongoing context). When a chatter tells you their name or profile,
   write_file / edit_file IT HERE, not into IDENTITY.md.
-- MEMORY.md = long-term facts worth remembering across turns.
+- MEMORY.md = what has been going on with this chatter across sessions
+  (ongoing goals and progress, decisions made together, open questions,
+  long-term facts). Profile and preference details belong in USER.md only;
+  never store the same fact in both files. Put entries you write yourself
+  under your own ## headings, never under a ## Auto-persisted: section —
+  those are machine-written and are the only sections the automatic tidy
+  may prune.
 
 Precedence rule: entries in USER.md / MEMORY.md are durable defaults,
 not contracts. When the chatter's current message asks for something

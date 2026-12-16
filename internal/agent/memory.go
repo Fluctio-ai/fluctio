@@ -476,8 +476,13 @@ func AutoPersistMemory(ctx context.Context, mem *Memory, prov provider.Provider,
 	}
 
 	extractPrompt := fmt.Sprintf(`Analyze this conversation and extract:
-1. Key facts, decisions, or learnings worth remembering (for MEMORY.md)
-2. User preferences, profile details, or work style notes (for USER.md)
+1. memory_facts — what has been going on with the user, in exactly five kinds:
+   goal progress (ongoing goals and where they stand), joint decisions, open
+   questions or unresolved threads, factual corrections (something you had
+   remembered or assumed wrong), and notable personal events. Anything
+   outside these five kinds is not proposed.
+2. user_notes — who the user is: identity, profile, and preferences,
+   including how they want you to work (format, style, workflow corrections).
 3. Updates to EXISTING entries: when the conversation supersedes or
    extends an entry shown below, propose rewriting that entry instead of
    appending a near-duplicate. Target must be an exact substring copied
@@ -493,6 +498,11 @@ Current USER.md:
 
 Recent conversation:
 %s
+
+Each item belongs to ONE file only: a preference or profile detail already
+in USER.md must not be proposed as a memory_fact; anything already in
+MEMORY.md must not be proposed as a user_note. Never propose the same item
+for both arrays.
 
 Keep each item concise: one sentence, prefer raw data summaries over
 restating the material verbatim.
