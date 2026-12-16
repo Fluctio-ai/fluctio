@@ -553,6 +553,7 @@ function InstallSkillDialog({
       const resp = await installSkill({
         source: "skillssh",
         name: r.skillId,
+        repo: r.source,
         agent: agentId,
       });
       if (!resp.ok) {
@@ -670,7 +671,7 @@ function InstallSkillDialog({
                         <div className="flex items-center gap-2">
                           <p className="text-sm font-medium truncate">{r.skillId}</p>
                           <span className="text-2xs text-muted-foreground">
-                            {r.installs.toLocaleString()} {t("skills.installs")}
+                            {t("skills.installs", { n: r.installs.toLocaleString() })}
                           </span>
                         </div>
                         <a

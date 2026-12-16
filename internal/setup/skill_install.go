@@ -226,6 +226,16 @@ func runInstall(source, name, repo, targetDir string) (*skills.Result, error) {
 	case "clawhub":
 		return skills.InstallFromClawHub(name, targetDir)
 	case "skillssh", "skills.sh":
+		// Prefer the exact repo the user picked in search results: skillId
+		// alone is ambiguous (many repos publish the same folder name), and
+		// re-searching would silently install whichever entry ranks first.
+		if repo != "" {
+			return skills.InstallFromSkillsSh(skills.SkillsShResult{
+				ID:      strings.TrimSuffix(repo, "/") + "/" + name,
+				SkillID: name,
+				Source:  repo,
+			}, targetDir)
+		}
 		results, err := skills.SearchSkillsSh(name)
 		if err != nil {
 			return nil, err

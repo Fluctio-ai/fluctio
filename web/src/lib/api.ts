@@ -3169,6 +3169,9 @@ export async function searchSkills(query: string): Promise<SkillSearchResult[]> 
 export interface InstallSkillRequest {
   name: string;
   source?: "skillssh" | "clawhub" | "github" | "auto";
+  // github: "owner/repo[/subpath]" to clone; skillssh: the chosen result's
+  // source ("owner/repo[/subpath]") so same-named skills from other repos
+  // aren't picked by a name-only lookup.
   repo?: string;
   agent?: string;  // omit for global install (admin only)
 }

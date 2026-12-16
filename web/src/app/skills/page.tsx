@@ -351,7 +351,7 @@ function InstallSkillDialog({
   const handleInstall = async (r: SkillSearchResult) => {
     setInstallError(null); setInstallingId(r.id);
     try {
-      const resp = await installSkill({ source: "skillssh", name: r.skillId });
+      const resp = await installSkill({ source: "skillssh", name: r.skillId, repo: r.source });
       if (!resp.ok) { setInstallError(resp.error || tt("skills.installFailed")); return; }
       if (resp.warnings && resp.warnings.length > 0) {
         setInstallError(`⚠️ ${tt("skills.installedButPathWarn")} ` + resp.warnings.join(", "));
