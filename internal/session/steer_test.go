@@ -52,6 +52,23 @@ func TestEndTurnReturnsLeftoverAndClosesWindow(t *testing.T) {
 	}
 }
 
+// CloseSteer closes the push window while the turn is still in its
+// post-turn phase (turnDepth > 0); the next BeginTurn reopens it.
+func TestCloseSteerClosesWindowUntilNextTurn(t *testing.T) {
+	s := &Session{}
+	s.BeginTurn()
+	s.CloseSteer()
+	if s.PushSteerIfActive(um("late")) {
+		t.Fatal("push after CloseSteer should return false even before EndTurn")
+	}
+	s.EndTurn()
+	s.BeginTurn()
+	if !s.PushSteerIfActive(um("next")) {
+		t.Fatal("BeginTurn should reopen the steer window")
+	}
+	s.EndTurn()
+}
+
 func TestNestedTurnsDoNotStrandActiveFlag(t *testing.T) {
 	s := &Session{}
 	s.BeginTurn()

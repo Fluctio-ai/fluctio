@@ -881,10 +881,12 @@ func (a *Agent) RollbackPendingUserWeb(sessionId, projectIDHint string) bool {
 // given session. Returns true if a turn was active and the message was
 // buffered (the running loop will fold it in between tool rounds and
 // emit a "steer" event on the existing SSE), false if no turn is
-// running — in which case the caller should fall back to a normal send.
-// Session resolution mirrors HandleWebChatStream exactly so we land on
-// the same *session.Session pointer the running turn holds.
-func (a *Agent) SteerWeb(sessionId, projectIDHint, text string) bool {
+// running (or it has already emitted `done`) — in which case the caller
+// should fall back to a normal send. imageURLs carries optional inline
+// vision attachments, built through the same buildUserMessage path as a
+// normal turn. Session resolution mirrors HandleWebChatStream exactly so
+// we land on the same *session.Session pointer the running turn holds.
+func (a *Agent) SteerWeb(sessionId, projectIDHint, text string, imageURLs []string) bool {
 	if sessionId == "" {
 		sessionId = "web-ui"
 	}
@@ -893,11 +895,28 @@ func (a *Agent) SteerWeb(sessionId, projectIDHint, text string) bool {
 		projectID = projectIDHint
 	}
 	sess := a.sessions.Get(channel, accountID, chatID, projectID)
-	return sess.PushSteerIfActive(provider.Message{
-		Role:      "user",
-		Content:   text,
-		Timestamp: time.Now().UnixMilli(),
-	})
+	return sess.PushSteerIfActive(buildUserMessage(bus.InboundMessage{
+		Channel:   channel,
+		AccountID: accountID,
+		ChatID:    chatID,
+		ProjectID: projectID,
+		Text:      text,
+		PeerKind:  "dm",
+		PhotoURLs: imageURLs,
+	}, a.model))
+}
+
+// WebTurnInFlight reports whether the web session currently has a turn
+// running (including a cross-space copy tracked by the process-wide
+// registry). Lets /api/chat/history tell a freshly loaded client that a
+// turn is still in flight even though this tab never called handleSend.
+// Resolves the key without Manager.Get so a status probe never reloads
+// and unmarshals the session's full message history.
+func (a *Agent) WebTurnInFlight(sessionId string) bool {
+	if sessionId == "" {
+		sessionId = "web-ui"
+	}
+	return a.sessions.InFlight(a.sessions.ResolveSessionKey(sessionId))
 }
 
 // SteerInbound buffers a steering message for an in-flight turn keyed by
@@ -3035,8 +3054,17 @@ func (a *Agent) handlePlanMode(ctx context.Context, msg bus.InboundMessage) stri
 		"content":  resp.Content,
 		"metadata": planMeta,
 	}})
+	sess.CloseSteer()
 	emitEvent(ctx, ChatEvent{Type: "done"})
 	return resp.Content
+}
+
+// emitDone closes the turn's steer window right before publishing `done`
+// (see Session.CloseSteer), so every terminal path pairs the two in one
+// call.
+func (a *Agent) emitDone(ctx context.Context, sess *session.Session) {
+	sess.CloseSteer()
+	emitEvent(ctx, ChatEvent{Type: "done"})
 }
 
 // appendSteer folds drained steer messages into the running turn: each
@@ -3285,6 +3313,7 @@ func firstErrorLine(err error) string {
 // persisted "context canceled" bubble after the UI already rendered
 // "(Stopped)", and would make a disconnect look like a replayable failure.
 func (a *Agent) failTurn(ctx context.Context, sess *session.Session, lang string, err error, toolsExecuted int) string {
+	sess.CloseSteer()
 	if errors.Is(err, context.Canceled) {
 		slog.Info("LLM chat canceled", "agent", a.name)
 		emitEvent(ctx, ChatEvent{Type: "done"})
@@ -4431,7 +4460,7 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 				messages = append(messages, *reminder)
 				continue
 			}
-			emitEvent(ctx, ChatEvent{Type: "done"})
+			a.emitDone(ctx, sess)
 			a.runPostTurn(ctx, msg, messages, messages[turnBase:], totalToolCalls, chatterMem)
 			return joinReplyParts(replyParts)
 		}
@@ -4692,6 +4721,13 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 			allFailedRounds = 0
 		}
 
+		// Stop was pressed (or the caller went away) while tools ran: end
+		// the turn now instead of folding steers and burning another LLM
+		// call that llmRetry will immediately reject with context.Canceled.
+		if ctx.Err() != nil {
+			return a.failTurn(ctx, sess, msg.Lang, ctx.Err(), totalToolCalls)
+		}
+
 		// Auth-prompted round: end the turn here. The auth_prompt event
 		// already rendered tappable /yes /no /auto /yolo buttons in the
 		// UI; calling the LLM again would just relay the holding
@@ -4701,7 +4737,7 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 		// and the LLM picks up with all results (allowed + authorized)
 		// in context.
 		if authPrompted {
-			emitEvent(ctx, ChatEvent{Type: "done"})
+			a.emitDone(ctx, sess)
 			a.runPostTurn(ctx, msg, messages, messages[turnBase:], totalToolCalls, chatterMem)
 			return joinReplyParts(replyParts)
 		}
@@ -4749,7 +4785,7 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	if finalContent != "" {
 		replyParts = append(replyParts, finalContent)
 	}
-	emitEvent(ctx, ChatEvent{Type: "done"})
+	a.emitDone(ctx, sess)
 	a.runPostTurn(ctx, msg, messages, messages[turnBase:], totalToolCalls, chatterMem)
 	return joinReplyParts(replyParts)
 }
@@ -5077,9 +5113,16 @@ func (a *Agent) runPostTurn(ctx context.Context, msg bus.InboundMessage, message
 // the final text response uses ChatStream for true SSE streaming.
 func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage) *provider.StreamReader {
 	// Same per-agent turn serialization as HandleMessage — the streaming
-	// path runs the same bindSession rebind against shared state.
+	// path runs the same bindSession rebind against shared state. handedOff
+	// transfers turnMu + EndTurn ownership to streamFinalDeliveryAfterCap's
+	// goroutine so they stay held until its final message is persisted.
 	a.turnMu.Lock()
-	defer a.turnMu.Unlock()
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			a.turnMu.Unlock()
+		}
+	}()
 
 	a.persistInboundImages(&msg)
 	// Same lift-and-remove as HandleMessage's popLang site: recognized
@@ -5172,7 +5215,11 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 	} else {
 		sess.BeginTurn()
 	}
-	defer a.flushLeftoverSteer(sess)
+	defer func() {
+		if !handedOff {
+			a.flushLeftoverSteer(sess)
+		}
+	}()
 
 	// Reset per-turn tool failure tracking — see the StartTurn note in
 	// HandleMessage: without it, PriorFailure short-circuits leak across
@@ -5363,6 +5410,17 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 		a.maybeRecoverToolCalls(resp)
 
 		if !resp.HasToolCalls() {
+			asstMsg := provider.Message{Role: "assistant", Content: resp.Content, Thinking: resp.Thinking, Metadata: kbSourcesMetadata(kbSources), Timestamp: time.Now().UnixMilli(), RawAssistant: resp.RawAssistant}
+			// End-of-turn steer race (mirrors HandleMessage): a message
+			// buffered while the final Chat ran folds in and keeps the loop
+			// going instead of being parked unseen after the answer.
+			if steer := sess.DrainSteer(); len(steer) > 0 {
+				if resp.Content != "" {
+					messages = append(messages, asstMsg)
+				}
+				messages = a.appendSteer(ctx, sess, messages, steer)
+				continue
+			}
 			// Final response. The answer was ALREADY fully generated by
 			// the pre-call Chat above — feeding the same messages through
 			// ChatStream regenerated the entire answer a second time,
@@ -5373,43 +5431,17 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 			// resp.RawAssistant also replays byte-identically next turn,
 			// which the stream-chunk path could not guarantee for
 			// DeepSeek thinking mode).
-			// Capture inbound msg + per-turn state out here — the goroutine
-			// below shadows `msg` with the local assistant Message, and
-			// runPostTurn needs the inbound (channel / chat_id / source).
-			inboundMsg := msg
-			messagesAtTurnStart := messages
-			capturedToolCalls := totalToolCalls
-			capturedChatterMem := chatterMem
-			outCh := make(chan provider.StreamChunk, 2)
-			outReader := provider.NewStreamReader(outCh)
-			go func() {
-				defer close(outCh)
-				msg := provider.Message{Role: "assistant", Content: resp.Content, Thinking: resp.Thinking, Metadata: kbSourcesMetadata(kbSources), Timestamp: time.Now().UnixMilli(), RawAssistant: resp.RawAssistant}
-				select {
-				case outCh <- provider.StreamChunk{Content: resp.Content}:
-				case <-ctx.Done():
-					return
-				}
-				select {
-				case outCh <- provider.StreamChunk{Done: true}:
-				case <-ctx.Done():
-					return
-				}
-				sess.Append(msg)
-				// Runtime half of the todo.md lifecycle, archive only: a
-				// terminal checklist is snapshotted and cleared so the
-				// progress panel hides. No reconciliation round on this
-				// endpoint — its single stream can only carry one answer —
-				// so a list with open items is left as the record of what
-				// is not done. Runs after the chunks are sent so the
-				// caller's stream is not held back by the file writes.
-				a.archiveTodoIfTerminal(ctx, chatterUID)
-				// Fire PostTurn now that the assistant message is
-				// persisted. Auto-persist (memory.go) lives behind
-				// runPostTurn; without this call the streaming path
-				// silently skipped it — see the FIXME at runPostTurn.
-				a.runPostTurn(ctx, inboundMsg, append(messagesAtTurnStart, msg), []provider.Message{msg}, capturedToolCalls, capturedChatterMem)
-			}()
+			//
+			// Persist + run PostTurn BEFORE HandleMessageStream's defers
+			// release turnMu and EndTurn (stringStream's channel is
+			// buffered, so it never blocks on the caller draining first).
+			outReader := a.stringStream(resp.Content)
+			sess.Append(asstMsg)
+			// Runtime half of the todo.md lifecycle, archive only (no
+			// reconciliation round on this endpoint — its single stream
+			// can only carry one answer).
+			a.archiveTodoIfTerminal(ctx, chatterUID)
+			a.runPostTurn(ctx, msg, append(messages, asstMsg), []provider.Message{asstMsg}, totalToolCalls, chatterMem)
 			return outReader
 		}
 
@@ -5519,28 +5551,42 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 			messages = append(messages, toolMsg)
 		}
 
+		if ctx.Err() != nil {
+			return a.stringStream(a.failTurn(ctx, sess, msg.Lang, ctx.Err(), totalToolCalls))
+		}
+
 		// Auth-prompted round: end the turn here. The auth_prompt event
 		// already rendered tappable /yes /no /auto /yolo buttons in the
 		// UI; calling the LLM again would just relay the holding
 		// tool_result as "请回复 /yes" text — burying the buttons under
 		// a redundant agent bubble. Mirrors the HandleMessage fix.
 		if authPrompted {
-			emitEvent(ctx, ChatEvent{Type: "done"})
+			a.emitDone(ctx, sess)
 			a.runPostTurn(ctx, msg, messages, messages[turnBase:], totalToolCalls, chatterMem)
 			return a.stringStream("")
+		}
+
+		// Between-rounds steering, mirroring HandleMessage.
+		if steer := sess.DrainSteer(); len(steer) > 0 {
+			messages = a.appendSteer(ctx, sess, messages, steer)
 		}
 	}
 
 	slog.Warn("max tool iterations reached — streaming forced final delivery", "agent", a.name, "max", a.maxToolIterations)
-	return a.streamFinalDeliveryAfterCap(ctx, msg, messages, messages[turnBase:], sess, totalToolCalls, chatterMem)
+	handedOff = true
+	return a.streamFinalDeliveryAfterCap(ctx, msg, messages, messages[turnBase:], sess, totalToolCalls, chatterMem, func() {
+		a.flushLeftoverSteer(sess)
+		a.turnMu.Unlock()
+	})
 }
 
 // streamFinalDeliveryAfterCap runs one extra ChatStream with tools
 // disabled and a synthesis nudge, then persists the assistant message
 // with iteration-cap metadata so the chat UI can badge the bubble.
-// Returned StreamReader matches the contract of the normal "final
-// response" branch above so callers don't need a special case.
-func (a *Agent) streamFinalDeliveryAfterCap(ctx context.Context, inboundMsg bus.InboundMessage, messages, newMsgs []provider.Message, sess *session.Session, toolCallCount int, chatterMem *Memory) *provider.StreamReader {
+// onDone releases the caller's turn claim once the background stream
+// goroutine has persisted the final message (or immediately on the
+// synchronous fallback path).
+func (a *Agent) streamFinalDeliveryAfterCap(ctx context.Context, inboundMsg bus.InboundMessage, messages, newMsgs []provider.Message, sess *session.Session, toolCallCount int, chatterMem *Memory, onDone func()) *provider.StreamReader {
 	capMeta := iterationCapMetadata(a.maxToolIterations)
 	finalMessages := append(messages, capReachedNudge(a.maxToolIterations))
 	// Under the first-token watchdog: a stalled stream used to hold this
@@ -5562,13 +5608,18 @@ func (a *Agent) streamFinalDeliveryAfterCap(ctx context.Context, inboundMsg bus.
 		fallbackMsg := provider.Message{Role: "assistant", Content: fallback, Metadata: capMeta, Timestamp: time.Now().UnixMilli()}
 		sess.Append(fallbackMsg)
 		emitEvent(ctx, ChatEvent{Type: "content", Data: map[string]any{"content": fallback, "metadata": capMeta}})
+		sess.CloseSteer()
 		a.runPostTurn(ctx, inboundMsg, append(messages, fallbackMsg), append(newMsgs, fallbackMsg), toolCallCount, chatterMem)
+		onDone()
 		return a.stringStream(fallback)
 	}
 
 	outCh := make(chan provider.StreamChunk, 64)
 	outReader := provider.NewStreamReader(outCh)
 	go func() {
+		// Registered first so it runs LAST (LIFO): turnMu + EndTurn stay
+		// held until the final message is persisted and PostTurn finishes.
+		defer onDone()
 		defer close(outCh)
 		defer watchdog.stop()
 		defer cancelStream()
@@ -5642,6 +5693,7 @@ func (a *Agent) streamFinalDeliveryAfterCap(ctx context.Context, inboundMsg bus.
 			"content":  "",
 			"metadata": capMeta,
 		}})
+		sess.CloseSteer()
 		// Fire PostTurn so AutoPersist (and any future PostTurn hook)
 		// runs on the streaming path too — see the no-tool-calls
 		// branch in HandleMessageStream for the rationale.

@@ -2,10 +2,13 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fluctio-ai/fluctio/internal/bus"
+	"github.com/fluctio-ai/fluctio/internal/config"
 	"github.com/fluctio-ai/fluctio/internal/provider"
 	"github.com/fluctio-ai/fluctio/internal/session"
 )
@@ -49,5 +52,92 @@ func TestAppendSteerAddsNudgeAfterBatch(t *testing.T) {
 		if m.Role != "user" || strings.Contains(m.Content, "while you were working") {
 			t.Fatalf("history must keep raw user text only, got %+v", m)
 		}
+	}
+}
+
+// TestHandleMessageStreamSteersAndPersistsBeforeReturn pins the OpenAI
+// /v1 streaming loop: mid-turn steers fold in between tool rounds, and
+// the final assistant message is persisted BEFORE HandleMessageStream
+// returns its StreamReader (turnMu / EndTurn must not release early).
+func TestHandleMessageStreamSteersAndPersistsBeforeReturn(t *testing.T) {
+	t.Setenv("FLUCTIO_HOME", t.TempDir())
+	home := t.TempDir()
+	prov := &scriptedProvider{script: []provider.Response{
+		{ToolCalls: []provider.ToolCall{{
+			ID: "tc-stream-1", Type: "function",
+			Function: provider.FunctionCall{Name: "stream_slow", Arguments: "{}"},
+		}}},
+		{Content: "stream answer"},
+	}}
+	a := NewAgent(config.ResolvedAgent{
+		ID: "stream-steer", Home: home, Workspace: home, Model: "test/model",
+		MaxTokens: 1024, MaxToolIterations: 4,
+	}, prov, nil, home)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	a.Registry().Register("stream_slow", "slow", map[string]any{"type": "object"},
+		func(context.Context, json.RawMessage) (string, error) {
+			close(started)
+			<-release
+			return "ok", nil
+		})
+
+	type result struct{ sr *provider.StreamReader }
+	resCh := make(chan result, 1)
+	go func() {
+		resCh <- result{a.HandleMessageStream(context.Background(), bus.InboundMessage{
+			Channel: "web", ChatID: "chat-s1", Text: "start",
+		})}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream_slow did not start")
+	}
+	if !a.SteerWeb("chat-s1", "", "stream steer", nil) {
+		t.Fatal("SteerWeb returned false during HandleMessageStream tool round")
+	}
+	close(release)
+
+	var sr *provider.StreamReader
+	select {
+	case r := <-resCh:
+		sr = r.sr
+	case <-time.After(5 * time.Second):
+		t.Fatal("HandleMessageStream did not return")
+	}
+
+	sess := a.sessions.Get("web", "", "chat-s1", "")
+	if sess.TurnInFlight() {
+		t.Fatal("turn still marked in-flight after HandleMessageStream returned")
+	}
+	hist := sess.GetMessages()
+	if len(hist) == 0 || hist[len(hist)-1].Role != "assistant" || hist[len(hist)-1].Content != "stream answer" {
+		t.Fatalf("assistant reply must be persisted before returning StreamReader, got %+v", hist)
+	}
+	if prov.calls() != 2 {
+		t.Fatalf("expected 2 LLM calls, got %d", prov.calls())
+	}
+	sawSteer := false
+	for _, m := range prov.request(1) {
+		if m.Role == "user" && m.Content == "stream steer" {
+			sawSteer = true
+		}
+	}
+	if !sawSteer {
+		t.Fatal("HandleMessageStream did not fold steer into the next LLM round")
+	}
+	var out strings.Builder
+	for {
+		chunk, ok := sr.Next()
+		if !ok {
+			break
+		}
+		out.WriteString(chunk.Content)
+	}
+	if out.String() != "stream answer" {
+		t.Fatalf("streamed content = %q", out.String())
 	}
 }

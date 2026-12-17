@@ -1231,7 +1231,7 @@ func (s *Server) handleChatSteer(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusBadRequest, map[string]any{"error": "empty message"})
 		return
 	}
-	if ag.SteerWeb(req.SessionID, req.ProjectID, req.Message) {
+	if ag.SteerWeb(req.SessionID, req.ProjectID, req.Message, req.inlineImageURLs()) {
 		jsonResponse(w, http.StatusOK, map[string]any{"buffered": true})
 		return
 	}
@@ -1240,24 +1240,28 @@ func (s *Server) handleChatSteer(w http.ResponseWriter, r *http.Request) {
 
 // turnCancelEntry boxes the cancel func so unregister can compare map
 // entries by pointer identity (func values aren't comparable in Go).
-type turnCancelEntry struct{ cancel context.CancelFunc }
+// done closes when the owning turn's HandleWebChatStream returns.
+type turnCancelEntry struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
 
 // registerTurnCancel remembers the cancel func of an in-flight turn so
-// handleChatStop can target it. Returns an unregister func the stream
-// handler defers. If a second turn registers for the same (agent,
-// session) before the first unregisters (overlapping sends on one
-// session), the unregister only deletes its own entry, so the newer
-// cancel survives.
-func (s *Server) registerTurnCancel(agentID, sessionID string, cancel context.CancelFunc) func() {
+// handleChatStop can target it. Returns the entry (whose done channel
+// signals turn completion) and an unregister func the stream handler
+// defers. If a second turn registers for the same (agent, session) before
+// the first unregisters (a queued follow-up), the unregister only deletes
+// its own entry, so the newer cancel survives.
+func (s *Server) registerTurnCancel(agentID, sessionID string, cancel context.CancelFunc) (*turnCancelEntry, func()) {
 	key := agentID + "|" + sessionID
-	entry := &turnCancelEntry{cancel: cancel}
+	entry := &turnCancelEntry{cancel: cancel, done: make(chan struct{})}
 	s.turnCancelsMu.Lock()
 	if s.turnCancels == nil {
 		s.turnCancels = make(map[string]*turnCancelEntry)
 	}
 	s.turnCancels[key] = entry
 	s.turnCancelsMu.Unlock()
-	return func() {
+	return entry, func() {
 		s.turnCancelsMu.Lock()
 		if s.turnCancels[key] == entry {
 			delete(s.turnCancels, key)
@@ -1266,10 +1270,22 @@ func (s *Server) registerTurnCancel(agentID, sessionID string, cancel context.Ca
 	}
 }
 
+// turnDoneCh returns the completion channel of the currently registered
+// web turn for (agentID, sessionID), or nil when none is registered.
+func (s *Server) turnDoneCh(agentID, sessionID string) <-chan struct{} {
+	key := agentID + "|" + sessionID
+	s.turnCancelsMu.Lock()
+	defer s.turnCancelsMu.Unlock()
+	if entry, ok := s.turnCancels[key]; ok {
+		return entry.done
+	}
+	return nil
+}
+
 // cancelTurn ends the in-flight turn for (agent, session), if any.
-// Returns whether a turn was actually cancelled. Called by
-// handleChatStop and by a fresh send superseding a lingering turn from
-// a previous connection.
+// Returns whether a turn was actually cancelled. Called ONLY by explicit
+// stop paths (handleChatStop / team stop) — never by a fresh send, which
+// must steer or queue instead of killing in-flight work.
 func (s *Server) cancelTurn(agentID, sessionID string) bool {
 	key := agentID + "|" + sessionID
 	s.turnCancelsMu.Lock()
@@ -1282,6 +1298,52 @@ func (s *Server) cancelTurn(agentID, sessionID string) bool {
 		entry.cancel()
 	}
 	return ok
+}
+
+// steerOrWaitActiveTurn handles a fresh chat-stream request arriving while
+// a previous web stream still owns (agentID, sessionID):
+//   - If the running turn is still accepting steers, fold msgText+imageURLs
+//     into it and stream the rest of that turn's events until done.
+//   - Otherwise (the turn already emitted `done` and is in post-turn, or is
+//     still queued on turnMu before BeginTurn), wait for the previous turn
+//     to finish BEFORE the caller subscribes to the hub, so the old turn's
+//     trailing `done` can never close the new turn's stream (which used to
+//     fire defer cancel() and kill the new turn before its first LLM call).
+//
+// Returns true when the request was fully handled (steered, or the client
+// disconnected while waiting); false when the caller should start a turn.
+func (s *Server) steerOrWaitActiveTurn(w http.ResponseWriter, flusher http.Flusher, r *http.Request, ag AgentHandle, uid, sessionID, msgText string, imageURLs []string, allowSteer bool) bool {
+	agentID := ag.Name()
+	prevDone := s.turnDoneCh(agentID, sessionID)
+	if prevDone == nil {
+		return false
+	}
+	if allowSteer && strings.TrimSpace(msgText) != "" {
+		sub, unsubscribe := s.chatEventHub().Subscribe(uid, agentID, sessionID)
+		if ag.SteerWeb(sessionID, "", msgText, imageURLs) {
+			slog.Info("web chat message steered into in-flight turn",
+				"agent", agentID, "session", sessionID)
+			waitCtx, cancel := detachedTimeout(r.Context(), agentTurnTimeout)
+			defer cancel()
+			s.pumpChatSSE(w, flusher, r.Context().Done(), prevDone, waitCtx.Done(), sub)
+			unsubscribe()
+			return true
+		}
+		unsubscribe()
+	}
+	keepalive := time.NewTicker(30 * time.Second)
+	defer keepalive.Stop()
+	for {
+		select {
+		case <-prevDone:
+			return false
+		case <-r.Context().Done():
+			return true
+		case <-keepalive.C:
+			fmt.Fprintf(w, ": ping\n\n")
+			flusher.Flush()
+		}
+	}
 }
 
 // handleChatStop deliberately ends the in-flight turn for (agent,
@@ -1376,6 +1438,14 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		msgText = annotateMessageWithAttachments(req.Message, paths)
 	}
 
+	// A mid-turn send must never cancel the running turn (clients lose
+	// their local `sending` flag on refresh / scroll / reconnect and would
+	// otherwise kill the very task they are adding to). Steer into the
+	// active turn, or wait for it to finish before starting a queued turn.
+	if s.steerOrWaitActiveTurn(w, flusher, r, ag, uid, req.SessionID, msgText, imageURLs, !req.RollbackPendingUser) {
+		return
+	}
+
 	// Subscribe to the hub BEFORE starting the agent so we don't race
 	// the first emitted event. The hub buffers in-flight events so
 	// dispatch from emitEvent never blocks even if we're slow to drain.
@@ -1395,12 +1465,7 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	// return, and inner-scope cancel would tear down agentCtx before the
 	// continuation's events can reach this handler's safety-net check.
 	defer cancel()
-	// Supersede any turn still running on this session from a previous
-	// connection (user refreshed instead of stopping). Both turns would
-	// interleave appends on the same session history; cancel the old one
-	// — its events are persisted up to the cancel point.
-	s.cancelTurn(agentID, req.SessionID)
-	unregister := s.registerTurnCancel(agentID, req.SessionID, cancel)
+	entry, unregister := s.registerTurnCancel(agentID, req.SessionID, cancel)
 	defer unregister()
 	agentCtx = agent.ContextWithStream(agentCtx, nil, s.dataStore, hub, uid, agentID, req.SessionID)
 
@@ -1412,22 +1477,29 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 		ag.RollbackPendingUserWeb(req.SessionID, req.ProjectID)
 	}
 
-	agentDone := make(chan struct{})
 	go func() {
-		defer close(agentDone)
+		defer close(entry.done)
 		// events param stays nil — emitEvent now fans out via the
 		// streamCtx attached above (persist + hub). The legacy channel
 		// path is no longer needed for this handler.
 		_ = ag.HandleWebChatStream(agentCtx, req.SessionID, req.ProjectID, uid, msgText, imageURLs, req.Params, nil)
 	}()
 
+	s.pumpChatSSE(w, flusher, r.Context().Done(), entry.done, agentCtx.Done(), sub)
+}
+
+// pumpChatSSE forwards hub events on sub to w until `done` arrives, the
+// owning turn's turnDone closes without a queued continuation, or
+// timeoutDone fires. For a steered request, turnDone is the running
+// turn's completion channel (sub was subscribed before SteerWeb succeeded,
+// so that turn's `done` is guaranteed to arrive on sub).
+func (s *Server) pumpChatSSE(w http.ResponseWriter, flusher http.Flusher, clientGone <-chan struct{}, turnDone, timeoutDone <-chan struct{}, sub <-chan agent.EventEnvelope) {
 	// Heartbeat keeps proxies (nginx 60s default, Cloudflare 100s, ELB
 	// 60s) from killing an idle SSE connection while the agent is
 	// thinking but not yet emitting content.
 	keepalive := time.NewTicker(30 * time.Second)
 	defer keepalive.Stop()
 
-	clientGone := r.Context().Done()
 	forwardedAny := false
 	// turnPending flips on when the slash handler reports it queued a
 	// continuation via bus.Inbound (`turn_pending` event). The POST
@@ -1453,13 +1525,13 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 			// dead connection.
 			clientGone = nil
 			continue
-		case <-agentDone:
+		case <-turnDone:
 			// Race: HandleMessage publishes `turn_pending` to the hub
-			// AND `defer close(agentDone)` fires from the same goroutine.
-			// Go's select picks at random when both are ready, so
-			// agentDone can win even when a turn_pending event is
-			// sitting in the sub buffer. Drain pending events first to
-			// make the decision deterministic.
+			// AND closes turnDone from the same goroutine. Go's select
+			// picks at random when both are ready, so turnDone can win
+			// even when a turn_pending event is sitting in the sub
+			// buffer. Drain pending events first to make the decision
+			// deterministic.
 		drain:
 			for {
 				select {
@@ -1471,13 +1543,11 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 						turnPending = true
 						continue
 					}
-					if env.Event.Type == "done" {
-						forwardEvent(w, flusher, env)
-						forwardedAny = true
-						return
-					}
 					forwardEvent(w, flusher, env)
 					forwardedAny = true
+					if env.Event.Type == "done" {
+						return
+					}
 				default:
 					break drain
 				}
@@ -1485,9 +1555,9 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 			if turnPending {
 				// HandleMessage returned silent after queueing a
 				// continuation. Don't close; wait for the continuation's
-				// `done` event over the hub instead. agentCtx.Done()
-				// (15-min timeout) is the upper bound if it never lands.
-				agentDone = nil
+				// `done` event over the hub instead. timeoutDone is the
+				// upper bound if it never lands.
+				turnDone = nil
 				continue
 			}
 			if !forwardedAny {
@@ -1497,10 +1567,9 @@ func (s *Server) handleChatStream(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 			return
-		case <-agentCtx.Done():
+		case <-timeoutDone:
 			// Safety net for the turnPending path above: bail out at
-			// the agent context's hard timeout even if no `done` event
-			// ever arrives.
+			// the hard timeout even if no `done` event ever arrives.
 			return
 		case <-keepalive.C:
 			fmt.Fprintf(w, ": ping\n\n")
@@ -1931,6 +2000,11 @@ func (s *Server) handleChatHistory(w http.ResponseWriter, r *http.Request) {
 		"history":     history,
 		"earliestSeq": earliestSeq,
 		"hasMore":     hasMore,
+		// turnInFlight lets a freshly loaded / reconnected client restore
+		// its "agent is working" indicator and route follow-ups to steer
+		// even when this tab never called handleSend (or a cron / goal /
+		// another device's turn is running on the session).
+		"turnInFlight": s.turnDoneCh(ag.Name(), sessionID) != nil || ag.WebTurnInFlight(sessionID),
 	}
 	// latestEventSeq is the resume cursor for /api/chat/subscribe — the
 	// client opens that endpoint with `since=<latestEventSeq>` so a

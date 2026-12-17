@@ -183,27 +183,28 @@ func (s *Server) runTeamAgentTurn(w http.ResponseWriter, flusher http.Flusher, r
 	}
 
 	hub := s.chatEventHub()
+	// Same discipline as handleChatStream: steer into an in-flight member
+	// turn (or wait for it to finish) rather than cancelling it on a fresh
+	// send; only an explicit /api/chat/stop cancels.
+	if s.steerOrWaitActiveTurn(w, flusher, r, member.Handle, uid, member.SessionID, msgText, imageURLs, true) {
+		return true
+	}
 	sub, unsubscribe := hub.Subscribe(uid, member.AgentID, member.SessionID)
 	defer unsubscribe()
 
 	agentCtx, cancel := detachedTimeout(r.Context(), agentTurnTimeout)
 	defer cancel()
-	// Same discipline as handleChatStream: register the cancel so
-	// POST /api/chat/stop can end this turn explicitly, and supersede
-	// any lingering turn on the member session from a previous
-	// connection so two loops can't interleave history appends.
-	s.cancelTurn(member.AgentID, member.SessionID)
-	unregister := s.registerTurnCancel(member.AgentID, member.SessionID, cancel)
+	entry, unregister := s.registerTurnCancel(member.AgentID, member.SessionID, cancel)
 	defer unregister()
 	agentCtx = agent.ContextWithStream(agentCtx, nil, s.dataStore, hub, uid, member.AgentID, member.SessionID)
 
-	agentDone := make(chan struct{})
+	agentDone := entry.done
 	// Captured so a failed turn (provider config error, quota rejection,
 	// agent crash) can surface as an error event instead of the stream
 	// just ending with no explanation. Non-empty string = failure.
 	var turnErr string
 	go func() {
-		defer close(agentDone)
+		defer close(entry.done)
 		turnErr = member.Handle.HandleWebChatStream(agentCtx, member.SessionID, req.TeamID, uid, msgText, imageURLs, req.Params, nil)
 	}()
 

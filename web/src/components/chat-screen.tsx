@@ -758,6 +758,18 @@ export function ChatScreen() {
   // one session's finally reset another session's Stop button.
   const [sendingSessions, setSendingSessions] = useState<ReadonlySet<string>>(new Set());
   const sending = sessionId !== null && sendingSessions.has(sessionId);
+  // setSessionInFlight reconciles one session's working flag from server
+  // truth (history `turnInFlight`, subscribe `turn_pending` / `done`)
+  // without clobbering other sessions' in-flight turns.
+  const setSessionInFlight = useCallback((sid: string, active: boolean) => {
+    setSendingSessions((prev) => {
+      if (prev.has(sid) === active) return prev;
+      const next = new Set(prev);
+      if (active) next.add(sid);
+      else next.delete(sid);
+      return next;
+    });
+  }, []);
   // Awaiting-first-delta: true from send until the turn's first streamed
   // content/tool event arrives. Drives the composer brain chip's blink —
   // the web twin of the android composer's thinking badge.
@@ -777,6 +789,13 @@ export function ChatScreen() {
     phase?: "thinking" | "running" | "final-delivery" | "done";
     tools?: string[];
   }>(null);
+  // clearWorkingIndicators retires the viewed-session turn-end flags
+  // shared by the POST stream's finally and the subscribe `done` frame.
+  const clearWorkingIndicators = useCallback((sid: string) => {
+    setSessionInFlight(sid, false);
+    setAwaitingFirstDelta(false);
+    setSubagentProgress(null);
+  }, [setSessionInFlight]);
   // Backend connection-retry tier is riding out a network outage — shown
   // as a transient pill under the message list. State, not a message:
   // it must never persist into history. Any subsequent progress event
@@ -1272,7 +1291,9 @@ export function ChatScreen() {
             // own stream closes with turn_pending instead of done, and
             // the real reply arrives on the next bus-fired turn. Show
             // the same transient pill the backend reconnecting tier uses
-            // so the user knows the agent is still coming back.
+            // and keep the session marked in-flight so the composer and
+            // header still show the agent is working.
+            setSessionInFlight(sessionId, true);
             setReconnecting({});
             break;
           }
@@ -1415,6 +1436,9 @@ export function ChatScreen() {
           }
           case "done": {
             claim();
+            // A turn that ran without a local POST (refresh, another tab,
+            // cron / goal continuation) ends here — retire its working flag.
+            clearWorkingIndicators(sessionId);
             // Defensive clear — content events should already have
             // sealed the streaming bubble, but a turn that errors out
             // before the trailing `content` event lands would leave
@@ -1548,7 +1572,7 @@ export function ChatScreen() {
     return () => {
       es.close();
     };
-  }, [selectedAgent, sessionId, loadedSessionId, subscribeRetryNonce]);
+  }, [selectedAgent, sessionId, loadedSessionId, subscribeRetryNonce, setSessionInFlight, clearWorkingIndicators]);
 
   // Reactively swap sessionId when the URL changes underneath us.
   // Three URL transitions matter, all handled by the same branch logic:
@@ -1700,6 +1724,31 @@ export function ChatScreen() {
     [selectedAgent, sessionId, sessionTitle, loadSessions],
   );
 
+  // Live working label shared by the sticky header subtitle and the
+  // pinned status strip above the composer. Derived from existing stream
+  // state (retry > subagent > running tool > typing) — no extra per-chunk
+  // state needed.
+  const runningToolName = (() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.role === "user") break;
+      if (m.role === "tool-group" && m.toolCalls) {
+        const running = m.toolCalls.find((c) => c.result === undefined);
+        return running ? running.name : null;
+      }
+    }
+    return null;
+  })();
+  const workingLabel = reconnecting
+    ? t(reconnecting.reason === "rate_limit" ? "chat.rateLimited" : "chat.reconnecting", {
+        attempt: reconnecting.attempt ?? "…",
+      })
+    : subagentProgress && subagentProgress.phase !== "done"
+      ? t("chat.agentSubagent")
+      : runningToolName
+        ? t("chat.agentUsingTool", { name: runningToolName })
+        : t("chat.agentTyping");
+
   // Render the editable title + the workspace-panel toggle into the
   // global sticky header (the chat container injects whatever JSX it
   // wants here, next to the sidebar toggle). The toggle stays wired
@@ -1708,11 +1757,19 @@ export function ChatScreen() {
   const headerSlot = useMemo(
     () => (
       <div className="flex flex-1 items-center justify-between gap-2 min-w-0">
-        <ChatHeaderTitle
-          title={sessionTitle}
-          fallback={t("chat.chatWith", { name: agentName || selectedAgent })}
-          onSave={handleRenameTitle}
-        />
+        <div className="flex min-w-0 flex-col justify-center">
+          <ChatHeaderTitle
+            title={sessionTitle}
+            fallback={t("chat.chatWith", { name: agentName || selectedAgent })}
+            onSave={handleRenameTitle}
+          />
+          {sending && (
+            <div className="flex items-center gap-1.5 px-2 text-xs leading-4 text-muted-foreground" role="status">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" aria-hidden="true" />
+              <span className="truncate">{workingLabel}</span>
+            </div>
+          )}
+        </div>
         <button
           type="button"
           onClick={() => setFilesSheetOpen((v) => !v)}
@@ -1729,7 +1786,7 @@ export function ChatScreen() {
         </button>
       </div>
     ),
-    [sessionTitle, agentName, selectedAgent, handleRenameTitle, filesSheetOpen, t],
+    [sessionTitle, agentName, selectedAgent, handleRenameTitle, filesSheetOpen, sending, workingLabel, t],
   );
   usePageHeader(headerSlot, [headerSlot]);
 
@@ -1773,8 +1830,12 @@ export function ChatScreen() {
     lastMsgSeqRef.current = -1;
     let aborted = false;
     getChatHistoryWithCursor(selectedAgent, sessionId, { limit: HISTORY_PAGE })
-      .then(async ({ history, latestEventSeq, earliestSeq, hasMore }) => {
+      .then(async ({ history, latestEventSeq, earliestSeq, hasMore, turnInFlight }) => {
         if (aborted) return;
+        // Server is the source of truth for whether a turn is running on
+        // this session (covers refresh, session switch, cron/goal turns).
+        // A local POST already in flight for this session stays marked.
+        setSessionInFlight(sessionId, turnInFlight || inFlightSendSessionRef.current === sessionId);
         if (!sessionHasActivePost && latestEventSeq > maxSeqRef.current) {
           maxSeqRef.current = latestEventSeq;
         }
@@ -1843,7 +1904,7 @@ export function ChatScreen() {
     return () => {
       aborted = true;
     };
-  }, [selectedAgent, sessionId, urlProjectId]);
+  }, [selectedAgent, sessionId, urlProjectId, setSessionInFlight]);
 
   // fetchOlderPage pulls one older page of history with the shared
   // cursor chain (before: earliestSeqRef) and prepends the rebuilt
@@ -1957,6 +2018,9 @@ export function ChatScreen() {
       .then((pre) => {
         // Stale-response guard (same rationale as loadMoreOlder).
         if (viewedSessionRef.current !== sessionId || viewedAgentRef.current !== selectedAgent) return null;
+        if (inFlightSendSessionRef.current !== sessionId) {
+          setSessionInFlight(sessionId, pre.turnInFlight);
+        }
         if (latestHistorySeq(pre.history || []) <= lastMsgSeqRef.current) return null;
         return getChatHistoryWithCursor(selectedAgent, sessionId, { limit: HISTORY_PAGE });
       })
@@ -1983,7 +2047,7 @@ export function ChatScreen() {
       .finally(() => {
         loadingNewerRef.current = false;
       });
-  }, [selectedAgent, sessionId]);
+  }, [selectedAgent, sessionId, setSessionInFlight]);
 
   useEffect(() => {
     if (!stickToBottomRef.current) return;
@@ -2267,11 +2331,7 @@ export function ChatScreen() {
     // the stale failed user bubble AND any trailing error bubbles before
     // adding the fresh one — otherwise the UI shows both until a refresh.
     setMessages((prev) => appendUserTurn(prev, rollbackId, text, userBubbleAttachments));
-    setSendingSessions((prev) => {
-      const next = new Set(prev);
-      next.add(sessionId);
-      return next;
-    });
+    setSessionInFlight(sessionId, true);
     // Brain chip starts blinking until the turn's first streamed event.
     setAwaitingFirstDelta(true);
     const ac = new AbortController();
@@ -2447,26 +2507,18 @@ export function ChatScreen() {
         deltaFlushTimerRef.current = null;
       }
       pendingDeltaRef.current = "";
-      if (inFlightSendSessionRef.current === sessionId) {
-        inFlightSendSessionRef.current = null;
+      // Only retire THIS request's bookkeeping if it is still the
+      // session's active request. When a steer-409 fallback (or rapid
+      // resend) already installed a newer controller, an older stream's
+      // `done` / finally must NOT wipe the newer turn's sending flag,
+      // AbortController, or in-flight marker.
+      if (abortMapRef.current.get(sessionId) === ac) {
+        if (inFlightSendSessionRef.current === sessionId) {
+          inFlightSendSessionRef.current = null;
+        }
+        abortMapRef.current.delete(sessionId);
+        clearWorkingIndicators(sessionId);
       }
-      // Per-session cleanup: only THIS session's controller and sending
-      // flag are retired — the old global reset let one session's turn
-      // end flip another session's Stop button and composer state. The
-      // map entry drop also releases the controller for GC.
-      abortMapRef.current.delete(sessionId);
-      setSendingSessions((prev) => {
-        if (!prev.has(sessionId)) return prev;
-        const next = new Set(prev);
-        next.delete(sessionId);
-        return next;
-      });
-      // Turn over (done, error, or stop) — the brain chip rests.
-      setAwaitingFirstDelta(false);
-      // Belt-and-suspenders: the subagent's done event clears this on
-      // the happy path, but if a network blip drops that event we don't
-      // want a stale "iteration 5/20" sitting under a finished turn.
-      setSubagentProgress(null);
       // Re-fetch todo.md at turn end as a defensive resync. The runtime
       // archives and clears todo.md when the plan is terminal
       // (internal/agent/todo.go); the per-tool_result refetch at ~L1959
@@ -2479,7 +2531,7 @@ export function ChatScreen() {
         .catch(() => {});
       textareaRef.current?.focus();
     }
-  }, [input, attachments, selectedAgent, sessionId, sending, isReadOnlyView, isReadOnlySafeSlashCommand, loadSessions, pathname, router, urlProjectId, chatOnly, thinkingEnabled, resendTarget, t]);
+  }, [input, attachments, selectedAgent, sessionId, sending, isReadOnlyView, isReadOnlySafeSlashCommand, loadSessions, pathname, router, urlProjectId, chatOnly, thinkingEnabled, resendTarget, setSessionInFlight, clearWorkingIndicators, t]);
 
   // Dismiss the progress checklist. The agent is asked to tick and archive
   // todo.md itself (and the runtime reconciles it at end of turn), but a
@@ -3081,20 +3133,6 @@ export function ChatScreen() {
 
             })()}
 
-            {sending && (
-              <div className="flex justify-start">
-                <div className="bg-muted rounded-2xl rounded-bl-md px-4 py-3">
-                  {/* Surge-cyan droplets phasing like the logo's wave
-                      bands — flowing water, not a gray IM ellipsis. */}
-                  <div className="flex items-center gap-1">
-                    <span className="typing-dot inline-block h-2 w-2 rounded-full bg-primary/80" style={{ animationDelay: "0ms" }} />
-                    <span className="typing-dot inline-block h-2 w-2 rounded-full bg-primary/80" style={{ animationDelay: "200ms" }} />
-                    <span className="typing-dot inline-block h-2 w-2 rounded-full bg-primary/80" style={{ animationDelay: "400ms" }} />
-                  </div>
-                </div>
-              </div>
-            )}
-
             <div ref={messagesEndRef} />
           </div>
         </div>
@@ -3126,6 +3164,22 @@ export function ChatScreen() {
             own state; no effect syncing needed. */}
         {sending && !isReadOnlyView && Boolean(sessionId) && (
           <BtwPanel key={sessionId} agentId={selectedAgent} sessionId={sessionId} />
+        )}
+
+        {/* Pinned working indicator: unlike a bubble at the end of the
+            transcript, this stays visible while scrolled up reading older
+            history, so a long turn never looks idle. */}
+        {sending && (
+          <div className="shrink-0 pl-4 pr-[calc(1rem+6px)] pt-1" role="status">
+            <div className="mx-auto flex max-w-2xl items-center gap-2 text-xs text-muted-foreground">
+              <span className="flex items-center gap-1" aria-hidden="true">
+                <span className="typing-dot inline-block h-1.5 w-1.5 rounded-full bg-primary/80" style={{ animationDelay: "0ms" }} />
+                <span className="typing-dot inline-block h-1.5 w-1.5 rounded-full bg-primary/80" style={{ animationDelay: "200ms" }} />
+                <span className="typing-dot inline-block h-1.5 w-1.5 rounded-full bg-primary/80" style={{ animationDelay: "400ms" }} />
+              </span>
+              <span className="truncate">{workingLabel}</span>
+            </div>
+          </div>
         )}
 
         {/* Input — right inset matches the messages' reserved scrollbar gutter

@@ -992,6 +992,10 @@ export interface ChatHistoryResult {
   latestEventSeq: number; // -1 when there's nothing logged yet
   earliestSeq: number; // oldest seq in this page (0 if empty); feed back as `before`
   hasMore: boolean; // older messages remain beyond this page
+  // turnInFlight reports whether the server still has a turn running for
+  // this session — lets a refreshed / reconnected tab restore the working
+  // indicator and steer follow-ups instead of starting an overlapping send.
+  turnInFlight: boolean;
 }
 
 export async function getChatHistoryWithCursor(
@@ -1003,7 +1007,7 @@ export async function getChatHistoryWithCursor(
   if (opts?.before && opts.before > 0) params.set("before", String(opts.before));
   if (opts?.limit && opts.limit > 0) params.set("limit", String(opts.limit));
   const res = await apiFetch(`/api/chat/history?${params.toString()}`);
-  if (!res.ok) return { history: [], latestEventSeq: -1, earliestSeq: 0, hasMore: false };
+  if (!res.ok) return { history: [], latestEventSeq: -1, earliestSeq: 0, hasMore: false, turnInFlight: false };
   const data = await res.json();
   const history: ChatHistoryMessage[] = Array.isArray(data?.history)
     ? data.history
@@ -1012,7 +1016,8 @@ export async function getChatHistoryWithCursor(
   const latestEventSeq = typeof seqRaw === "number" ? seqRaw : -1;
   const earliestSeq = typeof data?.earliestSeq === "number" ? data.earliestSeq : 0;
   const hasMore = !!data?.hasMore;
-  return { history, latestEventSeq, earliestSeq, hasMore };
+  const turnInFlight = data?.turnInFlight === true;
+  return { history, latestEventSeq, earliestSeq, hasMore, turnInFlight };
 }
 
 export interface ChatSessionEntry {

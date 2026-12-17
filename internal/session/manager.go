@@ -79,11 +79,14 @@ type Session struct {
 	// session (a counter, not a bool, so re-entrant/overlapping turns
 	// don't strand the active flag). steerBuf holds user messages that
 	// arrived mid-turn; the running ReAct loop drains them between tool
-	// iterations. Both are guarded by mu. getByKey never touches these,
-	// so a Manager.Get reload (which overwrites Messages) can't clobber a
-	// pending steer.
-	turnDepth int
-	steerBuf  []provider.Message
+	// iterations. steerClosed flips on when the loop emits `done` (before
+	// the post-turn pipeline) so a late message starts a fresh turn rather
+	// than being parked unseen. All three are guarded by mu. getByKey never
+	// touches these, so a Manager.Get reload (which overwrites Messages)
+	// can't clobber a pending steer.
+	turnDepth   int
+	steerBuf    []provider.Message
+	steerClosed bool
 
 	// mutSeq counts local writes to Messages (append, replace, rollback,
 	// undo, repair). getByKey's store reload snapshots it before the read
@@ -1036,6 +1039,14 @@ func SessionInFlight(agentID, sessionKey string) bool {
 	return inFlightSessions.m[inFlightKey(agentID, sessionKey)] > 0
 }
 
+// InFlight reports whether any Session in this process (including a copy
+// cached by another Manager) is running a turn for sessionKey under this
+// Manager's agentID. Probes the registry directly without Get()'s store
+// reload + full Messages unmarshal, so status checks stay O(1).
+func (m *Manager) InFlight(sessionKey string) bool {
+	return SessionInFlight(m.agentID, sessionKey)
+}
+
 // AnyTurnActive reports whether any session anywhere in this process
 // has a turn in-flight. Advisory probe (the DB maintenance coordinator's
 // idle window) — not a synchronization primitive: a false negative just
@@ -1059,6 +1070,9 @@ func (s *Session) TurnInFlight() bool {
 func (s *Session) BeginTurn() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.turnDepth == 0 {
+		s.steerClosed = false
+	}
 	s.turnDepth++
 	activeTurns.Add(1)
 	markSessionTurn(s.agentID, s.sessionKey, +1)
@@ -1078,6 +1092,7 @@ func (s *Session) TryBeginTurn() bool {
 	if s.turnDepth > 0 || SessionInFlight(s.agentID, s.sessionKey) {
 		return false
 	}
+	s.steerClosed = false
 	s.turnDepth++
 	activeTurns.Add(1)
 	markSessionTurn(s.agentID, s.sessionKey, +1)
@@ -1112,11 +1127,23 @@ func (s *Session) EndTurn() []provider.Message {
 func (s *Session) PushSteerIfActive(msg provider.Message) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.turnDepth == 0 {
+	if s.turnDepth == 0 || s.steerClosed {
 		return false
 	}
 	s.steerBuf = append(s.steerBuf, msg)
 	return true
+}
+
+// CloseSteer stops accepting steering messages for the current turn while
+// keeping turnDepth intact for the post-turn pipeline. Called right before
+// the loop emits `done`: a message pushed during runPostTurn would never be
+// drained, yet PushSteerIfActive would report success — parking the message
+// unseen while its caller waits for a `done` that already fired. Rejecting
+// pushes from this point lets callers dispatch a normal follow-up turn.
+func (s *Session) CloseSteer() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.steerClosed = true
 }
 
 // DrainSteer atomically returns and clears the buffered steer messages.

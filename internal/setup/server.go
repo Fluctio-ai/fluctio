@@ -44,9 +44,12 @@ type AgentHandle interface {
 	HandleWebChat(ctx context.Context, sessionId, projectIdHint, userID, text string, imageURLs []string, params map[string]any) string
 	HandleWebChatStream(ctx context.Context, sessionId, projectIdHint, userID, text string, imageURLs []string, params map[string]any, events chan<- agent.ChatEvent) string
 	// SteerWeb buffers a message into an in-flight turn for the session;
-	// returns false when no turn is running (caller falls back to a
-	// normal send).
-	SteerWeb(sessionId, projectIDHint, text string) bool
+	// returns false when no turn is running (or it already emitted `done`),
+	// in which case the caller falls back to a normal send.
+	SteerWeb(sessionId, projectIDHint, text string, imageURLs []string) bool
+	// WebTurnInFlight reports whether the session currently has a turn
+	// running, so a freshly loaded client can restore its working indicator.
+	WebTurnInFlight(sessionId string) bool
 	// RollbackPendingUserWeb drops the trailing unanswered user turn
 	// (no assistant reply) from the session — in-memory working set,
 	// sessions.messages JSONB, and the session_messages archive row.
