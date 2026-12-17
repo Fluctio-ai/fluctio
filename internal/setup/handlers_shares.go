@@ -128,10 +128,22 @@ func (s *Server) handleSharedFile(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusForbidden, map[string]any{"error": "refused: skill manifests are not downloadable"})
 		return
 	}
+	// The share URL is an opaque token (/f/{token}) with no filename in its
+	// path, so a browser that can't render the file inline would otherwise
+	// name the download after the bare hex token — no extension, won't open.
+	// Always advertise the real filename. `inline` keeps viewable files
+	// (images, audio, PDFs, sandboxed HTML) rendering in-page and smart
+	// speakers playing audio, while still giving "Save as" and forced
+	// downloads the correct name/extension; ?download=1 keeps the explicit
+	// forced-download behaviour. mime.FormatMediaType quotes the value and
+	// emits an RFC 2231 filename*= form for non-ASCII (e.g. Chinese) names.
+	name := filepath.Base(filepath.Clean(rec.Path))
+	disposition := "inline"
 	if r.URL.Query().Get("download") == "1" {
-		w.Header().Set("Content-Disposition",
-			mime.FormatMediaType("attachment", map[string]string{"filename": filepath.Base(filepath.Clean(rec.Path))}))
+		disposition = "attachment"
 	}
+	w.Header().Set("Content-Disposition",
+		mime.FormatMediaType(disposition, map[string]string{"filename": name}))
 	s.serveFileFromWorkspaceStore(w, r, rec.AgentID, rec.Path)
 }
 

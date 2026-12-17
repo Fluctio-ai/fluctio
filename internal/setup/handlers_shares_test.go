@@ -26,9 +26,10 @@ func bootShareServer(t *testing.T) (*Server, string, string) {
 	}
 	ws := workspace.NewLocalFS(wsRoot)
 	for name, content := range map[string]string{
-		"sessions/s-1/news.mp3":   "id3-audio-bytes",
-		"sessions/s-1/page.html":  "<html><body>hi</body></html>",
-		"sessions/s-1/SKILL.md":   "# do not share me",
+		"sessions/s-1/news.mp3":  "id3-audio-bytes",
+		"sessions/s-1/page.html": "<html><body>hi</body></html>",
+		"sessions/s-1/SKILL.md":  "# do not share me",
+		"sessions/s-1/新闻播报.mp3":  "id3-audio-bytes-utf8",
 	} {
 		if err := ws.Put(ctx, "agt_share", "", "", name, strings.NewReader(content), 0, ""); err != nil {
 			t.Fatalf("put %s: %v", name, err)
@@ -90,6 +91,13 @@ func TestFileShareRoutes(t *testing.T) {
 	}
 	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "audio/mpeg") {
 		t.Fatalf("content-type: %q", ct)
+	}
+	// Even without ?download=1 the real filename must reach the browser:
+	// share URLs are opaque tokens, so this is what keeps downloads from
+	// being saved as a bare, extension-less hex string that won't open.
+	if cd := resp.Header.Get("Content-Disposition"); !strings.Contains(cd, "inline") ||
+		!strings.Contains(cd, "news.mp3") {
+		t.Fatalf("inline disposition: %q", cd)
 	}
 	// Anonymous fetch #2 → 410 (maxUses=1 consumed).
 	if resp, err = setupRouteTestHTTPClient.Get(baseURL + "/f/" + shareToken); err != nil {
@@ -158,5 +166,29 @@ func TestFileShareRoutes(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusGone {
 		t.Fatalf("expired fetch: %d, want 410", resp.StatusCode)
+	}
+}
+
+// Non-ASCII names must reach the browser too: mime.FormatMediaType emits an
+// RFC 2231 filename*= form with the UTF-8 bytes percent-encoded.
+func TestSharedFileUTF8Filename(t *testing.T) {
+	s, baseURL, _ := bootShareServer(t)
+	if err := s.dataStore.CreateFileShare(context.Background(), &store.FileShareRecord{
+		Token: "utf8name", AgentID: "agt_share", Path: "sessions/s-1/新闻播报.mp3",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := setupRouteTestHTTPClient.Get(baseURL + "/f/utf8name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("fetch: %d", resp.StatusCode)
+	}
+	cd := resp.Header.Get("Content-Disposition")
+	if !strings.Contains(cd, "inline") || !strings.Contains(cd, "filename*") ||
+		!strings.Contains(cd, "%E6%96%B0%E9%97%BB") {
+		t.Fatalf("utf8 disposition: %q", cd)
 	}
 }
