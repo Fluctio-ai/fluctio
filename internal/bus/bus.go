@@ -163,6 +163,19 @@ func (m *InboundMessage) SessionTriple() (channel, accountID, chatID string) {
 	return m.Channel, m.AccountID, m.ChatID
 }
 
+// SteerOrigin is the outbound identity of a message's origin — the same
+// (channel, accountID) a reply to it would be routed through. SessionTriple
+// collapses all channels onto one shared session when SharedIdentity is on,
+// so mid-turn steering (folding an arriving message into the running turn)
+// keys on SteerOrigin instead: a turn only accepts steers from the channel
+// that started it. Cross-channel steers would strand the reply — the
+// running turn delivers through ITS origin's channel (web SSE, WeChat,
+// Telegram…), so a WeChat message folded into a web turn gets its answer
+// on the app and never reaches WeChat.
+func (m *InboundMessage) SteerOrigin() string {
+	return m.Channel + "\x00" + m.AccountID
+}
+
 // OutboundButton represents a button in an inline keyboard.
 type OutboundButton struct {
 	Text         string

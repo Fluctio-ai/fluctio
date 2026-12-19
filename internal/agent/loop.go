@@ -895,7 +895,7 @@ func (a *Agent) SteerWeb(sessionId, projectIDHint, text string, imageURLs []stri
 		projectID = projectIDHint
 	}
 	sess := a.sessions.Get(channel, accountID, chatID, projectID)
-	return sess.PushSteerIfActive(buildUserMessage(bus.InboundMessage{
+	steerMsg := bus.InboundMessage{
 		Channel:   channel,
 		AccountID: accountID,
 		ChatID:    chatID,
@@ -903,7 +903,8 @@ func (a *Agent) SteerWeb(sessionId, projectIDHint, text string, imageURLs []stri
 		Text:      text,
 		PeerKind:  "dm",
 		PhotoURLs: imageURLs,
-	}, a.model))
+	}
+	return sess.PushSteerIfActive(buildUserMessage(steerMsg, a.model), steerMsg.SteerOrigin())
 }
 
 // WebTurnInFlight reports whether the web session currently has a turn
@@ -925,7 +926,9 @@ func (a *Agent) WebTurnInFlight(sessionId string) bool {
 // taskqueue's per-agent accountID), so the pointer matches the running
 // turn. `text` is the already-formatted body the Submit path would have
 // delivered (e.g. the group `\[name\]:` prefix). Returns false when no
-// turn is active so the caller falls back to taskQueue.Submit.
+// turn is active — or when the running turn was started from a different
+// channel (shared session: the steer would be answered on the other
+// channel) — so the caller falls back to taskQueue.Submit.
 func (a *Agent) SteerInbound(msg bus.InboundMessage, text string) bool {
 	sess := a.sessions.Get(sessionTriple(msg, msg.ProjectID))
 	return sess.PushSteerIfActive(provider.Message{
@@ -933,7 +936,7 @@ func (a *Agent) SteerInbound(msg bus.InboundMessage, text string) bool {
 		Content:   text,
 		Metadata:  senderMetadata(msg),
 		Timestamp: time.Now().UnixMilli(),
-	})
+	}, msg.SteerOrigin())
 }
 
 // recoverWebTriple maps a URL `?session=` token (which can be a
@@ -4008,6 +4011,7 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 		}
 	} else {
 		sess.BeginTurn()
+		sess.SetTurnOrigin(msg.SteerOrigin())
 	}
 	defer a.flushLeftoverSteer(sess)
 
@@ -5214,6 +5218,7 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 		}
 	} else {
 		sess.BeginTurn()
+		sess.SetTurnOrigin(msg.SteerOrigin())
 	}
 	defer func() {
 		if !handedOff {

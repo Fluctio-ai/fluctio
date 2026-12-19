@@ -120,15 +120,22 @@ func archivePushNotice(ctx context.Context, dbs *store.DBStore, agentID, session
 // for the agent, and the chat is the most recently updated session on that
 // channel whose account is bound (delivery can only route through a registered
 // adapter). Returns ok=false when the channel isn't bound or has no session yet.
+//
+// Shared-identity agents archive into their "shared" session instead: the
+// push still addresses the channel chat (the IM leg is unchanged), but the
+// web-side notice bubble lands in the one conversation the user actually
+// reads, not the channel-local session SharedIdentity stopped appending to.
 func deliverableTargetForAgent(ctx context.Context, st *store.DBStore, agentID, channel string) (accountID, chatID, sessionKey string, ok bool) {
 	all, err := st.ListAllChannels(ctx)
 	if err != nil {
 		return "", "", "", false
 	}
 	bound := map[string]bool{}
+	sharedIdentity := false
 	for _, c := range all {
 		if c.AgentID == agentID && c.Enabled && c.Type == channel {
 			bound[c.AccountID] = true
+			sharedIdentity = sharedIdentity || c.SharedIdentity
 		}
 	}
 	if len(bound) == 0 {
@@ -138,9 +145,12 @@ func deliverableTargetForAgent(ctx context.Context, st *store.DBStore, agentID, 
 	if err != nil {
 		return "", "", "", false
 	}
-	var bestChat, bestAcct, bestKey string
-	var bestLast time.Time
+	var bestChat, bestAcct, bestKey, sharedKey string
+	var bestLast, sharedLast time.Time
 	for _, s := range sessions {
+		if sharedIdentity && s.Channel == "shared" && s.UpdatedAt.After(sharedLast) {
+			sharedLast, sharedKey = s.UpdatedAt, s.Key
+		}
 		if s.Channel != channel || s.ChatID == "" {
 			continue
 		}
@@ -151,7 +161,13 @@ func deliverableTargetForAgent(ctx context.Context, st *store.DBStore, agentID, 
 			bestLast, bestChat, bestAcct, bestKey = s.UpdatedAt, s.ChatID, s.AccountID, s.Key
 		}
 	}
-	return bestAcct, bestChat, bestKey, bestChat != ""
+	if bestChat == "" {
+		return "", "", "", false
+	}
+	if sharedKey != "" {
+		bestKey = sharedKey
+	}
+	return bestAcct, bestChat, bestKey, true
 }
 
 // formatTodoReminder builds the IM body for one due todo: title + due time in

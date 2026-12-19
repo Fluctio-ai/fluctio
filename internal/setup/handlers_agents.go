@@ -232,6 +232,13 @@ func (s *Server) agentScopeSharedIdentity(r *http.Request, ownerUserID, agentID 
 	return false
 }
 
+// sharedDefaultChannelOf reads sharedDefaultChannel from an already-loaded
+// agent-scope agents.defaults map ("" = fall back to wechat).
+func sharedDefaultChannelOf(defaults map[string]interface{}) string {
+	v, _ := defaults["sharedDefaultChannel"].(string)
+	return v
+}
+
 // effectiveUserID returns the resolved user_id for the request: the
 // caller's own id, or — for super_admin in actAs mode — the impersonated
 // user's id.
@@ -477,6 +484,12 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 		// owner's user_id as the chatter identity, so sessions and
 		// memory are shared across web + IM channels. Default false.
 		SharedIdentity *bool `json:"sharedIdentity,omitempty"`
+		// SharedDefaultChannel is the default IM channel proactive
+		// pushes (reminders, digests, failure nudges) deliver through
+		// when no per-sweep override is set — meant to be configured
+		// together with SharedIdentity. ptr so nil = leave unchanged,
+		// empty string = clear (fall back to wechat).
+		SharedDefaultChannel *string `json:"sharedDefaultChannel,omitempty"`
 		// Plugins per-agent enable overlay. Keys are plugin IDs, values
 		// are bool. Patch semantics: only the keys present in this map
 		// get written; other keys in the existing row are preserved.
@@ -713,6 +726,13 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 	} else if req.AutoPersist != nil {
 		defaultsPatch["autoPersist"] = *req.AutoPersist
 	}
+	if req.SharedDefaultChannel != nil {
+		if ch := strings.TrimSpace(*req.SharedDefaultChannel); ch == "" {
+			defaultsPatch["sharedDefaultChannel"] = nil
+		} else {
+			defaultsPatch["sharedDefaultChannel"] = ch
+		}
+	}
 	// Generation + loop budgets. nil = leave unchanged; <=0 = clear
 	// (fall back to agents.defaults → system default).
 	if req.MaxTokens != nil {
@@ -790,20 +810,21 @@ func (s *Server) handleUpdateAgent(w http.ResponseWriter, r *http.Request) {
 	gen := s.agentScopeDefaultsRead(r, rec.ID)
 	jsonResponse(w, http.StatusOK, map[string]any{
 		"agent": map[string]any{
-			"id":                rec.ID,
-			"userId":            s.effectiveUserID(r),
-			"name":              rec.Name,
-			"model":             s.agentScopeModel(r, rec.ID),
-			"promptMode":        s.agentScopePromptMode(r, rec.ID),
-			"guidance":          s.agentScopeGuidance(r, rec.ID),
-			"splitReplies":      s.agentScopeSplitReplies(r, rec.ID),
-			"autoPersist":       s.agentScopeAutoPersist(r, rec.ID),
-			"sharedIdentity":    s.agentScopeSharedIdentity(r, s.effectiveUserID(r), rec.ID),
-			"plugins":           s.agentScopePlugins(r, rec.ID),
-			"maxTokens":         gen["maxTokens"],
-			"temperature":       gen["temperature"],
-			"maxToolIterations": gen["maxToolIterations"],
-			"config":            rec.Config,
+			"id":                   rec.ID,
+			"userId":               s.effectiveUserID(r),
+			"name":                 rec.Name,
+			"model":                s.agentScopeModel(r, rec.ID),
+			"promptMode":           s.agentScopePromptMode(r, rec.ID),
+			"guidance":             s.agentScopeGuidance(r, rec.ID),
+			"splitReplies":         s.agentScopeSplitReplies(r, rec.ID),
+			"autoPersist":          s.agentScopeAutoPersist(r, rec.ID),
+			"sharedIdentity":       s.agentScopeSharedIdentity(r, s.effectiveUserID(r), rec.ID),
+			"sharedDefaultChannel": sharedDefaultChannelOf(gen),
+			"plugins":              s.agentScopePlugins(r, rec.ID),
+			"maxTokens":            gen["maxTokens"],
+			"temperature":          gen["temperature"],
+			"maxToolIterations":    gen["maxToolIterations"],
+			"config":               rec.Config,
 		},
 	})
 }
@@ -828,23 +849,24 @@ func (s *Server) handleGetAgent(w http.ResponseWriter, r *http.Request) {
 	gen := s.agentScopeDefaultsRead(r, rec.ID)
 	jsonResponse(w, http.StatusOK, map[string]any{
 		"agent": map[string]any{
-			"id":                rec.ID,
-			"name":              rec.Name,
-			"description":       desc,
-			"userId":            s.effectiveUserID(r),
-			"role":              role,
-			"model":             s.agentScopeModel(r, rec.ID),
-			"promptMode":        s.agentScopePromptMode(r, rec.ID),
-			"guidance":          s.agentScopeGuidance(r, rec.ID),
-			"splitReplies":      s.agentScopeSplitReplies(r, rec.ID),
-			"autoPersist":       s.agentScopeAutoPersist(r, rec.ID),
-			"sharedIdentity":    s.agentScopeSharedIdentity(r, s.effectiveUserID(r), rec.ID),
-			"plugins":           s.agentScopePlugins(r, rec.ID),
-			"maxTokens":         gen["maxTokens"],
-			"temperature":       gen["temperature"],
-			"maxToolIterations": gen["maxToolIterations"],
-			"avatarUrl":         "/api/agents/" + rec.ID + "/files/avatar.png",
-			"createdAt":         rec.CreatedAt,
+			"id":                   rec.ID,
+			"name":                 rec.Name,
+			"description":          desc,
+			"userId":               s.effectiveUserID(r),
+			"role":                 role,
+			"model":                s.agentScopeModel(r, rec.ID),
+			"promptMode":           s.agentScopePromptMode(r, rec.ID),
+			"guidance":             s.agentScopeGuidance(r, rec.ID),
+			"splitReplies":         s.agentScopeSplitReplies(r, rec.ID),
+			"autoPersist":          s.agentScopeAutoPersist(r, rec.ID),
+			"sharedIdentity":       s.agentScopeSharedIdentity(r, s.effectiveUserID(r), rec.ID),
+			"sharedDefaultChannel": sharedDefaultChannelOf(gen),
+			"plugins":              s.agentScopePlugins(r, rec.ID),
+			"maxTokens":            gen["maxTokens"],
+			"temperature":          gen["temperature"],
+			"maxToolIterations":    gen["maxToolIterations"],
+			"avatarUrl":            "/api/agents/" + rec.ID + "/files/avatar.png",
+			"createdAt":            rec.CreatedAt,
 		},
 	})
 }

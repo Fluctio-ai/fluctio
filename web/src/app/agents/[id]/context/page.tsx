@@ -13,7 +13,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Brain, Languages, Link2, MessageSquare, MessagesSquare, Puzzle, Archive, SlidersHorizontal } from "lucide-react";
-import { getAgent, getAgentMemory, setAgentMemory, updateAgent, getCompactionPreview, type CompactionPreview, type AgentUpdatePayload } from "@/lib/api";
+import { getAgent, getAgentMemory, setAgentMemory, updateAgent, getCompactionPreview, listAgentChannels, type CompactionPreview, type AgentUpdatePayload } from "@/lib/api";
 import { PageHeader, SettingsCard, CardHead, Field, DecimalInput, SaveStatus } from "@/components/settings-ui";
 import { useAutoSave } from "@/hooks/use-auto-save";
 import { useAgentIdFromURL } from "@/hooks/use-agent-id";
@@ -74,6 +74,12 @@ export default function AgentContextPage() {
   const [autoTitleSaving, setAutoTitleSaving] = useState(false);
   const [sharedIdentity, setSharedIdentity] = useState(false);
   const [sharedIdentitySaving, setSharedIdentitySaving] = useState(false);
+  // Default IM reply channel for proactive pushes when shared identity is
+  // on. "" = no override saved → backend falls back to wechat. Options are
+  // the agent's enabled channel types.
+  const [sharedDefaultChannel, setSharedDefaultChannel] = useState("");
+  const [sharedDefaultSaving, setSharedDefaultSaving] = useState(false);
+  const [channelOptions, setChannelOptions] = useState<string[]>([]);
   // Per-agent default UI language for slash-command replies on IM
   // channels (web forwards its i18n locale per-request, IM can't).
   // "" = no override saved → runtime default (Chinese).
@@ -115,6 +121,14 @@ export default function AgentContextPage() {
       setSplitReplies(agentRec?.splitReplies === true);
       setAutoPersist(agentRec?.autoPersist === true);
       setSharedIdentity(agentRec?.sharedIdentity === true);
+      setSharedDefaultChannel(agentRec?.sharedDefaultChannel || "");
+      // Bound+enabled channel types feed the default-channel dropdown.
+      const chs = await listAgentChannels(agentId).catch(() => []);
+      const seen = new Set<string>();
+      for (const c of chs) {
+        if (c.enabled && c.type) seen.add(c.type);
+      }
+      setChannelOptions([...seen].sort());
       const mem = await getAgentMemory(agentId).catch(() => null);
       const at = mem?.memory?.autoTitle;
       setAutoTitleEnabled(at?.enabled === true);
@@ -291,6 +305,25 @@ export default function AgentContextPage() {
       setSharedIdentity(prev);
     } finally {
       setSharedIdentitySaving(false);
+    }
+  };
+
+  // Default reply channel for proactive pushes. "default" is a UI-only
+  // sentinel for "" (no override → backend wechat fallback) so the Select
+  // always shows a concrete value. Same optimistic/rollback shape as the
+  // toggles above.
+  const handleSharedDefaultChannelChange = async (next: string | null) => {
+    const value = !next || next === "__default__" ? "" : next;
+    const prev = sharedDefaultChannel;
+    setSharedDefaultChannel(value);
+    setSharedDefaultSaving(true);
+    try {
+      await updateAgent(agentId, { sharedDefaultChannel: value });
+      flashSaved();
+    } catch {
+      setSharedDefaultChannel(prev);
+    } finally {
+      setSharedDefaultSaving(false);
     }
   };
 
@@ -656,6 +689,39 @@ export default function AgentContextPage() {
             />
           }
         />
+        {sharedIdentity && (
+          <div className="mt-4 border-t border-border pt-4">
+            <Field
+              label={t("context.sharedDefaultChannel")}
+              htmlFor="shared-default-channel"
+              hint={t("context.sharedDefaultChannelHint")}
+            >
+              <Select
+                value={sharedDefaultChannel || "__default__"}
+                onValueChange={handleSharedDefaultChannelChange}
+                disabled={sharedDefaultSaving}
+              >
+                <SelectTrigger id="shared-default-channel" className="w-full sm:w-64">
+                  <SelectValue>
+                    {sharedDefaultChannel
+                      ? channelOptions.includes(sharedDefaultChannel)
+                        ? t(`channels.${sharedDefaultChannel}`)
+                        : sharedDefaultChannel
+                      : t("context.sharedDefaultChannelAuto")}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__default__">{t("context.sharedDefaultChannelAuto")}</SelectItem>
+                  {channelOptions.map((c) => (
+                    <SelectItem key={c} value={c}>
+                      {t(`channels.${c}`)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </Field>
+          </div>
+        )}
       </SettingsCard>
 
       {/* Compaction threshold mode selector — three presets + custom.

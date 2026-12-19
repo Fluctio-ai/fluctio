@@ -42,14 +42,34 @@ func sweepOwnerUID(ctx context.Context, dbs *store.DBStore, ag store.AgentRecord
 	return uid
 }
 
+// agentSharedDefaultChannel reads the agent's default IM reply channel
+// (set beside the shared-identity toggle in the dashboard; stored as
+// sharedDefaultChannel in the agent-scope agents.defaults row). Falls
+// back to the historical default, "wechat". The pushes use it when no
+// per-sweep channel override is configured.
+func agentSharedDefaultChannel(ctx context.Context, dbs *store.DBStore, agentID string) string {
+	if dbs == nil || agentID == "" {
+		return "wechat"
+	}
+	rec, err := dbs.GetConfigByName(ctx, store.KindSetting, agentID, "agents.defaults")
+	if err != nil || rec == nil || rec.Data == nil {
+		return "wechat"
+	}
+	if ch, _ := rec.Data["sharedDefaultChannel"].(string); ch != "" {
+		return ch
+	}
+	return "wechat"
+}
+
 // resolveSweepTarget resolves the optional IM leg: the channel name
-// (empty → wechat) — returned normalized so callers can stamp it —, its
-// registered instance (nil + warn when unbound or unregistered — the
-// sweep proceeds queue-only), and the target session key for the archive
-// leg (empty when no deliverable target).
+// (empty → the agent's default IM channel, wechat historically) —
+// returned normalized so callers can stamp it —, its registered instance
+// (nil + warn when unbound or unregistered — the sweep proceeds
+// queue-only), and the target session key for the archive leg (empty
+// when no deliverable target).
 func (g *Gateway) resolveSweepTarget(ctx context.Context, dbs *store.DBStore, agentID, channel, sweep string) (channels.Channel, string, string, string) {
 	if channel == "" {
-		channel = "wechat"
+		channel = agentSharedDefaultChannel(ctx, dbs, agentID)
 	}
 	accountID, chatID, sessionKey, hasTarget := deliverableTargetForAgent(ctx, dbs, agentID, channel)
 	if !hasTarget {

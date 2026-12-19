@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/fluctio-ai/fluctio/internal/config"
 	"github.com/fluctio-ai/fluctio/internal/provider"
 	"github.com/fluctio-ai/fluctio/internal/session"
+	"github.com/fluctio-ai/fluctio/internal/store"
 )
 
 // TestAppendSteerAddsNudgeAfterBatch verifies the steering wrap: the LLM
@@ -139,5 +141,90 @@ func TestHandleMessageStreamSteersAndPersistsBeforeReturn(t *testing.T) {
 	}
 	if out.String() != "stream answer" {
 		t.Fatalf("streamed content = %q", out.String())
+	}
+}
+
+// TestSteerInboundCrossChannelRejectedOnSharedSession pins the shared-
+// identity routing rule: a WeChat message arriving while a web-originated
+// turn runs on the SAME (shared) session must NOT fold into it — the
+// running turn delivers through its own channel, so the WeChat answer
+// would land on the app and never reach WeChat. SteerInbound returns
+// false so the gateway falls back to taskQueue.Submit (queued turn,
+// reply routed back to WeChat). A steer from the turn's own origin still
+// folds.
+func TestSteerInboundCrossChannelRejectedOnSharedSession(t *testing.T) {
+	t.Setenv("FLUCTIO_HOME", t.TempDir())
+	home := t.TempDir()
+	prov := &scriptedProvider{script: []provider.Response{
+		{ToolCalls: []provider.ToolCall{{
+			ID: "tc-shared-1", Type: "function",
+			Function: provider.FunctionCall{Name: "shared_slow", Arguments: "{}"},
+		}}},
+		{Content: "shared answer"},
+	}}
+	a := NewAgent(config.ResolvedAgent{
+		ID: "shared-steer", Home: home, Workspace: home, Model: "test/model",
+		MaxTokens: 1024, MaxToolIterations: 4,
+	}, prov, nil, home)
+	// Store-backed sessions: file-backed mode re-mints a key on every Get
+	// for non-web triples, so the running turn and a later SteerInbound
+	// would land on different Session objects and the test would pin
+	// file-backed behavior instead of the shared-session routing rule
+	// (production resolves the active key through the store).
+	db, err := store.NewDBStore("sqlite", filepath.Join(t.TempDir(), "agent.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(context.Background()); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	a.sessions = session.NewManagerWithStoreForUser(t.TempDir(), session.NewStoreAdapter(db, ""), "", "shared-steer")
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	a.Registry().Register("shared_slow", "slow", map[string]any{"type": "object"},
+		func(context.Context, json.RawMessage) (string, error) {
+			close(started)
+			<-release
+			return "ok", nil
+		})
+
+	// Web turn on the shared session (HandleWebChatStream resolves the
+	// session through recoverWebTriple → ("shared", "", owner) — the same
+	// triple a SharedIdentity WeChat inbound converges on).
+	resCh := make(chan *provider.StreamReader, 1)
+	go func() {
+		resCh <- a.HandleMessageStream(context.Background(), bus.InboundMessage{
+			Channel: "shared", ChatID: "owner-1", Text: "start",
+		})
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shared_slow did not start")
+	}
+
+	// WeChat inbound with SharedIdentity converges on the shared triple…
+	wechatMsg := bus.InboundMessage{
+		Channel: "wechat", AccountID: "wx_bot", ChatID: "o9xxx@im.wechat",
+		UserID: "owner-1", SharedIdentity: true, Text: "from wechat",
+	}
+	if s, _, _ := wechatMsg.SessionTriple(); s != "shared" {
+		t.Fatalf("expected SessionTriple to converge on shared, got %q", s)
+	}
+	// …but must NOT fold into the running web turn.
+	if a.SteerInbound(wechatMsg, wechatMsg.Text) {
+		t.Fatal("SteerInbound from wechat must be rejected during a web-originated turn")
+	}
+	// A steer matching the turn's own origin still folds.
+	if !a.SteerInbound(bus.InboundMessage{Channel: "shared", ChatID: "owner-1", Text: "from web"}, "from web") {
+		t.Fatal("SteerInbound from the turn's own origin should fold")
+	}
+	close(release)
+	select {
+	case <-resCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("HandleMessageStream did not return")
 	}
 }

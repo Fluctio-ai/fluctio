@@ -81,12 +81,21 @@ type Session struct {
 	// arrived mid-turn; the running ReAct loop drains them between tool
 	// iterations. steerClosed flips on when the loop emits `done` (before
 	// the post-turn pipeline) so a late message starts a fresh turn rather
-	// than being parked unseen. All three are guarded by mu. getByKey never
-	// touches these, so a Manager.Get reload (which overwrites Messages)
-	// can't clobber a pending steer.
+	// than being parked unseen. turnOrigin is the SteerOrigin of the
+	// channel that started the outermost in-flight turn (see
+	// bus.InboundMessage.SteerOrigin): with a shared session (SharedIdentity)
+	// several channels write one conversation, but a folded steer is
+	// answered by the RUNNING turn and thus delivered through that turn's
+	// channel — so steers are only accepted from the same origin. Cleared
+	// when turnDepth returns to 0→1 on the next turn; a turn that never
+	// sets it (regex hooks, failure replays) accepts none, which degrades
+	// the steer to a queued turn — the safe direction. All four are
+	// guarded by mu. getByKey never touches these, so a Manager.Get reload
+	// (which overwrites Messages) can't clobber a pending steer.
 	turnDepth   int
 	steerBuf    []provider.Message
 	steerClosed bool
+	turnOrigin  string
 
 	// mutSeq counts local writes to Messages (append, replace, rollback,
 	// undo, repair). getByKey's store reload snapshots it before the read
@@ -1072,6 +1081,7 @@ func (s *Session) BeginTurn() {
 	defer s.mu.Unlock()
 	if s.turnDepth == 0 {
 		s.steerClosed = false
+		s.turnOrigin = ""
 	}
 	s.turnDepth++
 	activeTurns.Add(1)
@@ -1093,10 +1103,22 @@ func (s *Session) TryBeginTurn() bool {
 		return false
 	}
 	s.steerClosed = false
+	s.turnOrigin = ""
 	s.turnDepth++
 	activeTurns.Add(1)
 	markSessionTurn(s.agentID, s.sessionKey, +1)
 	return true
+}
+
+// SetTurnOrigin records the SteerOrigin of the turn that just began, so
+// PushSteerIfActive can reject cross-channel steers on a shared session.
+// Call immediately after BeginTurn/TryBeginTurn with the inbound's
+// SteerOrigin; turns that skip it (regex hooks, failure replays) simply
+// accept no steers — callers fall back to dispatching a queued turn.
+func (s *Session) SetTurnOrigin(origin string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.turnOrigin = origin
 }
 
 // EndTurn marks a turn as finished. When the last in-flight turn ends it
@@ -1120,14 +1142,21 @@ func (s *Session) EndTurn() []provider.Message {
 }
 
 // PushSteerIfActive buffers a steering message iff a turn is currently
-// in-flight. Returns false when no turn is active, so the caller can
-// fall back to dispatching the message as a normal new turn. The return
-// value is the single source of truth — there is deliberately no
-// separate "is running" probe to race against.
-func (s *Session) PushSteerIfActive(msg provider.Message) bool {
+// in-flight AND it was started from the same origin (channel+account —
+// see SteerOrigin). Cross-channel steers are rejected because the
+// running turn delivers its reply through its own origin's channel: a
+// WeChat message folded into a web turn would be answered on the app and
+// never reach WeChat (shared sessions make this reachable — without
+// SharedIdentity each channel has its own session and the origins can't
+// differ). Returns false when no turn is active or the origin doesn't
+// match, so the caller can fall back to dispatching the message as a
+// normal new (queued) turn. The return value is the single source of
+// truth — there is deliberately no separate "is running" probe to race
+// against.
+func (s *Session) PushSteerIfActive(msg provider.Message, origin string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.turnDepth == 0 || s.steerClosed {
+	if s.turnDepth == 0 || s.steerClosed || s.turnOrigin != origin {
 		return false
 	}
 	s.steerBuf = append(s.steerBuf, msg)

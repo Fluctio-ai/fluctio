@@ -70,7 +70,7 @@ export interface ChatMessage {
   // anonymous "you" bubble — the message came from a third party
   // talking to the bot, not from the agent owner themselves.
   sender?: {
-    name: string;
+    name?: string;
     avatarUrl?: string;
     id?: string;
     channel?: string;

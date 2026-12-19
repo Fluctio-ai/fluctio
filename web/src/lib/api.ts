@@ -85,6 +85,10 @@ export interface AgentDetail {
   // sharedIdentity — when true, all channels share sessions and memory
   // with the web channel (owner's identity). Default false.
   sharedIdentity?: boolean;
+  // sharedDefaultChannel — the IM channel proactive pushes deliver
+  // through when no per-sweep override is set ("" / undefined = wechat
+  // fallback). Configured beside the sharedIdentity toggle.
+  sharedDefaultChannel?: string;
   // plugins is the per-agent hook-plugin enable overlay: pluginID →
   // enabled. Missing keys fall back to the system-wide enable state
   // (visible via /api/plugins). null/undefined means "no per-agent
@@ -1847,6 +1851,11 @@ export interface AgentUpdatePayload {
   // to this agent use the owner's user_id as chatter so sessions
   // and memory are shared across web + IM channels.
   sharedIdentity?: boolean;
+  // Default IM channel proactive pushes (reminders, digests, failure
+  // nudges) deliver through when no per-sweep override is set —
+  // configured together with sharedIdentity. "" clears the override
+  // (falls back to wechat); omit to leave unchanged.
+  sharedDefaultChannel?: string;
   // Per-agent plugin enable overrides (patch semantics — keys not in
   // the map are preserved). Pass pluginsReset:true to clear ALL
   // per-agent overrides and fall back to system-wide enable state.

@@ -179,6 +179,15 @@ const RegularBubble = memo(function RegularBubble({
             ) ?? (
               <ChatMarkdown text={replySplit?.text ?? msg.content} agentId={selectedAgent} sessionId={sessionId} workspaceRoot={workspaceRoot} knowledgeSources={metadata.knowledgeSources} />
             ))}
+          {msg.role === "user" && msg.sender?.channel && (
+            <div className="mt-1 flex justify-end">
+              <span className="text-2xs text-muted-foreground">
+                {KNOWN_CHANNEL_TYPES.has(msg.sender.channel)
+                  ? t(`channels.${msg.sender.channel}`)
+                  : msg.sender.channel}
+              </span>
+            </div>
+          )}
           {msg.role === "agent" && metadata.knowledgeSources && metadata.knowledgeSources.length > 0 && (
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
               <span className="text-2xs text-muted-foreground">{t("knowledge.sourcesLabel")}</span>
@@ -488,6 +497,18 @@ function generateSessionId() {
   return `s-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+// Channel types with a localized label ("channels.<type>" dictionary key).
+// User bubbles from any other channel fall back to the raw type string.
+const KNOWN_CHANNEL_TYPES = new Set([
+  "wechat",
+  "telegram",
+  "discord",
+  "slack",
+  "qq",
+  "feishu",
+  "line",
+]);
+
 /** Convert raw history messages into UI ChatMessages, grouping tool calls with results. */
 function buildChatMessages(history: ChatHistoryMessage[]): ChatMessage[] {
   const msgs: ChatMessage[] = [];
@@ -518,14 +539,15 @@ function buildChatMessages(history: ChatHistoryMessage[]): ChatMessage[] {
               previewUrl: url,
             }))
           : undefined;
-      const sender = h.senderName
-        ? {
-            name: h.senderName,
-            avatarUrl: h.senderAvatarUrl,
-            id: h.senderId,
-            channel: h.senderChannel,
-          }
-        : undefined;
+      const sender =
+        h.senderName || h.senderChannel
+          ? {
+              name: h.senderName,
+              avatarUrl: h.senderAvatarUrl,
+              id: h.senderId,
+              channel: h.senderChannel,
+            }
+          : undefined;
       msgs.push({ id: `h-${i}`, role: "user", content: h.content || "", timestamp: h.timestamp || 0, seq: h.seq, attachments, sender });
       i++;
     } else if (h.role === "assistant" && h.toolCalls && h.toolCalls.length > 0) {
