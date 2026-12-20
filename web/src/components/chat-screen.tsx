@@ -113,14 +113,24 @@ const RegularBubble = memo(function RegularBubble({
         className={`group relative ${
           msg.role === "user" ? "max-w-[80%] order-1" : "max-w-full"
         }`}
+        title={
+          msg.role === "user" && msg.sender?.channel
+            ? channelLabel(msg.sender.channel)
+            : undefined
+        }
       >
         <div
-          className={`rounded-2xl px-4 py-2.5 break-words ${
+          className={`relative overflow-hidden rounded-2xl px-4 py-2.5 break-words ${
             msg.role === "user"
               ? "bg-primary/10 dark:bg-primary/15 text-foreground rounded-br-md"
               : "bg-muted rounded-bl-md"
           }`}
         >
+          {msg.role === "user" && msg.sender?.channel && (
+            <span className="pointer-events-none absolute -bottom-2 -right-1.5 -rotate-12 opacity-50">
+              <ChannelIcon channel={msg.sender.channel} wechatScale={false} className="size-6" />
+            </span>
+          )}
           {(() => {
             const attached = attachedImages.get(msg.id);
             return attached && attached.length > 0 ? (
@@ -179,15 +189,6 @@ const RegularBubble = memo(function RegularBubble({
             ) ?? (
               <ChatMarkdown text={replySplit?.text ?? msg.content} agentId={selectedAgent} sessionId={sessionId} workspaceRoot={workspaceRoot} knowledgeSources={metadata.knowledgeSources} />
             ))}
-          {msg.role === "user" && msg.sender?.channel && (
-            <div className="mt-1 flex justify-end">
-              <span className="text-2xs text-muted-foreground">
-                {KNOWN_CHANNEL_TYPES.has(msg.sender.channel)
-                  ? t(`channels.${msg.sender.channel}`)
-                  : msg.sender.channel}
-              </span>
-            </div>
-          )}
           {msg.role === "agent" && metadata.knowledgeSources && metadata.knowledgeSources.length > 0 && (
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
               <span className="text-2xs text-muted-foreground">{t("knowledge.sourcesLabel")}</span>
@@ -430,7 +431,7 @@ function renderContentWithDataImages(
 }
 
 import { usePageHeader } from "@/components/sidebar";
-import { channelLabel } from "@/components/channel-icon";
+import { ChannelIcon, channelLabel } from "@/components/channel-icon";
 import { ChatDashboard } from "@/components/chat-dashboard";
 import { useT } from "@/lib/i18n";
 import { splitReplyOptions } from "@/lib/reply-options";
@@ -496,18 +497,6 @@ interface ChatSession {
 function generateSessionId() {
   return `s-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
-
-// Channel types with a localized label ("channels.<type>" dictionary key).
-// User bubbles from any other channel fall back to the raw type string.
-const KNOWN_CHANNEL_TYPES = new Set([
-  "wechat",
-  "telegram",
-  "discord",
-  "slack",
-  "qq",
-  "feishu",
-  "line",
-]);
 
 /** Convert raw history messages into UI ChatMessages, grouping tool calls with results. */
 function buildChatMessages(history: ChatHistoryMessage[]): ChatMessage[] {

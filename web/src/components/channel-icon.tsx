@@ -38,13 +38,17 @@ export const PUSH_CHANNELS = [
 export function ChannelIcon({
   channel,
   className = "size-4 shrink-0",
+  wechatScale = true,
 }: {
   channel?: string;
   className?: string;
+  // wechatScale=false skips the 1.5× list-parity upscale — large watermark
+  // usages already size the box up and don't need the extra magnification.
+  wechatScale?: boolean;
 }) {
   const src = channel ? ASSETS[channel] : undefined;
   if (!src) return null;
-  const extra = channel === "wechat" ? "scale-150" : "";
+  const extra = channel === "wechat" && wechatScale ? "scale-150" : "";
   return (
     // eslint-disable-next-line @next/next/no-img-element
     <img
