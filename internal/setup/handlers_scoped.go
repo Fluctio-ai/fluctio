@@ -413,6 +413,7 @@ func (s *Server) handleCreateScopedChannel(w http.ResponseWriter, r *http.Reques
 	_ = json.Unmarshal(chData, &dm)
 	delete(dm, "enabled")
 	ch.Data = dm
+	s.carrySharedIdentity(r.Context(), ch)
 	if err := s.dataStore.SaveChannel(r.Context(), ch); err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
@@ -476,6 +477,7 @@ func (s *Server) handleUpdateScopedChannel(w http.ResponseWriter, r *http.Reques
 	_ = json.Unmarshal(chData, &dm)
 	delete(dm, "enabled")
 	ch.Data = dm
+	s.carrySharedIdentity(r.Context(), ch)
 	if err := s.dataStore.SaveChannel(r.Context(), ch); err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return

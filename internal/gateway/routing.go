@@ -70,7 +70,10 @@ func (g *Gateway) processInbound(ctx context.Context) {
 			// Keep the raw sender id for the IM allowlist — see InboundMessage.PlatformUserID.
 			msg.PlatformUserID = msg.UserID
 			msg.UserID = ownerID
-			if sharedIdentity {
+			// Shared identity is for the owner's personal (DM) conversations:
+			// a group chat keeps its own session instead of being appended to
+			// the shared one.
+			if sharedIdentity && msg.PeerKind != "group" {
 				msg.SharedIdentity = true
 			}
 

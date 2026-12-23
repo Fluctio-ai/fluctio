@@ -572,7 +572,7 @@ const zhCN: Record<string, string> = {
   "context.pluginTools": "插件工具",
   "context.pluginToolsDesc": "这些自定义工具始终启用（通过插件标签页安装），不受所选提示模式影响。",
   "context.sharedIdentity": "跨渠道共享身份",
-  "context.sharedIdentityDesc": "启用后，所有 IM 渠道（微信 / Telegram / Discord / Slack / LINE / 飞书）与网页聊天共享同一会话与记忆。在一个渠道开始的对话可在另一渠道继续。默认关闭——每个渠道拥有独立的隔离会话与记忆。",
+  "context.sharedIdentityDesc": "启用后，所有 IM 渠道（微信 / QQ / Telegram / Discord / Slack / LINE / 飞书）的私聊与网页聊天共享同一会话与记忆。在一个渠道开始的对话可在另一渠道继续。默认关闭——每个渠道拥有独立的隔离会话与记忆。",
   "context.sharedDefaultChannel": "默认回复渠道",
   "context.sharedDefaultChannelHint": "主动推送（待办提醒、摘要、失败自愈通知）的投递渠道。对话回复始终回到来信渠道，不受此项影响。",
   "context.sharedDefaultChannelAuto": "跟随系统（微信）",

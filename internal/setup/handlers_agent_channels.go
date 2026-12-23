@@ -1398,6 +1398,34 @@ func lineWebhookPathFor(r *http.Request, userID string) string {
 	return scheme + "://" + host + "/api/line/webhook/" + userID
 }
 
+// carrySharedIdentity keeps the agent-level shared-identity toggle on a
+// channel row that is being (re)written from a fresh record. The toggle is
+// written to every channel row of an agent when it is flipped (see the
+// sharedIdentity branch of handleUpdateAgent), but rows written afterwards
+// — connect, reconnect, retry — start from a zero record: the same agent's
+// row keeps its own value, while a row that moved to another agent or is
+// brand new inherits from that agent's other channels.
+func (s *Server) carrySharedIdentity(ctx context.Context, ch *store.ChannelRecord) {
+	if s.dataStore == nil {
+		return
+	}
+	if prev, err := s.dataStore.LookupChannel(ctx, ch.Type, ch.AccountID); err == nil && prev != nil &&
+		prev.UserID == ch.UserID && prev.AgentID == ch.AgentID {
+		ch.SharedIdentity = prev.SharedIdentity
+		return
+	}
+	chs, err := s.dataStore.ListChannels(ctx, ch.UserID, ch.AgentID)
+	if err != nil {
+		return
+	}
+	for _, c := range chs {
+		if c.SharedIdentity {
+			ch.SharedIdentity = true
+			return
+		}
+	}
+}
+
 // saveChannelRecord writes a ChannelRecord to the channels table.
 // The channels table is the sole authoritative store for channel data.
 func (s *Server) saveChannelRecord(ctx context.Context, userID, agentID, channelType, accountID string, enabled bool, cc config.ChannelConfig) error {
@@ -1422,6 +1450,7 @@ func (s *Server) saveChannelRecord(ctx context.Context, userID, agentID, channel
 		ch.BaseURL = acct.BaseURL
 		ch.PlatformUserID = acct.UserID
 	}
+	s.carrySharedIdentity(ctx, ch)
 	if err := s.dataStore.SaveChannel(ctx, ch); err != nil {
 		slog.Error("saveChannelRecord failed",
 			"type", channelType, "account", accountID, "error", err)

@@ -326,6 +326,36 @@ func registerWeChatChannels(rec store.ConfigRecord, chCfg config.ChannelConfig, 
 	return nil
 }
 
+// normalizeSharedIdentity repairs channel rows that fell out of their
+// agent's shared-identity toggle before that toggle was carried across row
+// writes: when any channel of an agent carries the flag, the agent's other
+// rows get it too. Rows are keyed by (user, agent) — the scope the Context
+// page toggle is applied to. Idempotent; only inconsistent rows are saved.
+func normalizeSharedIdentity(ctx context.Context, st store.Store, rows []store.ChannelRecord) {
+	shared := map[[2]string]bool{}
+	for _, r := range rows {
+		// Rows without an agent (user/system scope) have no agent-level
+		// toggle; grouping them together would spread the flag across
+		// unrelated bindings.
+		if r.AgentID == "" {
+			continue
+		}
+		if r.SharedIdentity {
+			shared[[2]string{r.UserID, r.AgentID}] = true
+		}
+	}
+	for _, r := range rows {
+		if r.AgentID == "" || r.SharedIdentity || !shared[[2]string{r.UserID, r.AgentID}] {
+			continue
+		}
+		r.SharedIdentity = true
+		if err := st.SaveChannel(ctx, &r); err != nil {
+			slog.Warn("shared-identity repair failed",
+				"type", r.Type, "account", r.AccountID, "error", err)
+		}
+	}
+}
+
 // registerQQChannels starts one QQChannel per account in the configs
 // row's Accounts map. Mirrors registerWeChatChannels (contract §5.4):
 //

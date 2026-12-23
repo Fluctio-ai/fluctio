@@ -572,7 +572,7 @@ const en: Record<string, string> = {
   "context.pluginTools": "Plugin Tools",
   "context.pluginToolsDesc": "These custom tools are always enabled (installed via the Plugins tab) regardless of the selected prompt mode.",
   "context.sharedIdentity": "Shared identity across channels",
-  "context.sharedIdentityDesc": "When enabled, all IM channels (WeChat / Telegram / Discord / Slack / LINE / Feishu) share the same session and memory with the web chat. Conversations started on one channel can be continued on another. Off by default — each channel gets its own isolated session and memory.",
+  "context.sharedIdentityDesc": "When enabled, direct chats on all IM channels (WeChat / QQ / Telegram / Discord / Slack / LINE / Feishu) share the same session and memory with the web chat. Conversations started on one channel can be continued on another. Off by default — each channel gets its own isolated session and memory.",
   "context.sharedDefaultChannel": "Default reply channel",
   "context.sharedDefaultChannelHint": "Where proactive pushes (todo reminders, digests, failure-recovery notices) are delivered. Conversation replies always go back to the channel they came from and are unaffected.",
   "context.sharedDefaultChannelAuto": "Follow system (WeChat)",

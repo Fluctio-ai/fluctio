@@ -1226,6 +1226,7 @@ func registerChannelsFromStore(st store.Store, mb *bus.MessageBus, chanMgr *chan
 		chRows = nil
 	}
 	if len(chRows) > 0 {
+		normalizeSharedIdentity(context.Background(), st, chRows)
 		for _, r := range chRows {
 			if !r.Enabled {
 				continue
