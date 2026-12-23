@@ -443,3 +443,65 @@ func ListPending(agentHome string) ([]PendingEntry, error) {
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
 }
+
+// PendingDiff is the review payload for one staged edit: the file it will
+// change plus the staged and live versions of that file.
+type PendingDiff struct {
+	Action  string
+	File    string // "SKILL.md", or the staged sub-file for write_file / remove_file
+	Pending string // staged version; empty for delete / remove_file
+	Live    string // version under skills/; empty when nothing is live yet
+}
+
+// ReadPendingDiff returns the staged and live versions of the file a pending
+// entry will change, so the edit can be reviewed before ApprovePending.
+func ReadPendingDiff(agentHome, name string) (PendingDiff, error) {
+	if err := isValidSkillName(name); err != nil {
+		return PendingDiff{}, err
+	}
+	entries, err := ListPending(agentHome)
+	if err != nil {
+		return PendingDiff{}, err
+	}
+	var meta PendingMeta
+	found := false
+	for _, e := range entries {
+		if e.Name == name {
+			meta, found = e.Meta, true
+		}
+	}
+	if !found {
+		return PendingDiff{}, fmt.Errorf("skills.ReadPendingDiff: no pending skill named %q", name)
+	}
+	if meta.Action == "" {
+		meta.Action = ActionCreate
+	}
+	file := "SKILL.md"
+	switch meta.Action {
+	case ActionWriteFile, ActionRemoveFile:
+		// Re-sanitize like ApprovePending: the on-disk meta may be hand-edited.
+		if err := isSafeRelativePath(meta.File); err != nil {
+			return PendingDiff{}, fmt.Errorf("skills.ReadPendingDiff: %w", err)
+		}
+		file = meta.File
+	}
+	pending, err := readIfPresent(filepath.Join(pendingDir(agentHome), name, filepath.FromSlash(file)))
+	if err != nil {
+		return PendingDiff{}, err
+	}
+	live, err := readIfPresent(filepath.Join(agentHome, "skills", name, filepath.FromSlash(file)))
+	if err != nil {
+		return PendingDiff{}, err
+	}
+	return PendingDiff{Action: meta.Action, File: file, Pending: pending, Live: live}, nil
+}
+
+// readIfPresent reads path, reporting a missing file as "" rather than an
+// error — "nothing live yet" is the normal state of a new skill.
+func readIfPresent(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	return string(data), err
+}

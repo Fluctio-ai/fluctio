@@ -1356,7 +1356,7 @@ const zhCN: Record<string, string> = {
 
   // Chat
   "chat.unknownError": "未知错误",
-  "chat.skillPending": "📝 {count} 个技能待审批：{names}。运行 `fluctio skill approve <名称>` 以激活。",
+  "chat.skillPending": "📝 {count} 个技能待审批：{names}。",
   "chat.reconnecting": "📡 网络波动，正在重连…（第 {attempt} 次）",
   "chat.rateLimited": "⏳ 模型被限流，等待后自动重试…（第 {attempt} 次）",
   "chat.agentTyping": "对方正在输入…",
@@ -1599,6 +1599,7 @@ const zhCN: Record<string, string> = {
   "chatScreen.cmd.insights": "活动洞察（最近 N 天）",
   "chatScreen.cmd.personality": "列出或切换人格",
   "chatScreen.cmd.model": "查看或切换 LLM 模型",
+  "chatScreen.cmd.skill": "审批待生效的技能修改",
   "chatScreen.cmd.goal": "持久的多轮目标",
   "chatScreen.cmd.help": "显示命令帮助",
   "chatScreen.cmd.version": "显示版本",

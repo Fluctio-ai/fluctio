@@ -396,12 +396,12 @@ export function createTurnEventHandler(ctx: TurnEventContext): (evt: ChatStreamE
       }
       case "skill_pending": {
         // Skill(s) staged during this turn are awaiting approval. Render
-        // as a centered notice pill (same path as compaction_notice),
-        // replacing any prior pill so consecutive turns don't stack
-        // duplicates.
+        // as an agent bubble with Approve/Reject/Review buttons (same
+        // path as auth_prompt), replacing any prior skill_pending
+        // message so consecutive turns don't stack duplicates.
         const count = evt.data?.count ?? 0;
         const names = Array.isArray(evt.data?.names) ? evt.data!.names! : [];
-        const pills = skillPendingMessages(count, names, t);
+        const pills = skillPendingMessages(count, names, evt.data?.options, t);
         setMessages((prev) => replaceSkillPills(prev, pills));
         break;
       }

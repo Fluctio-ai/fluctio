@@ -3,9 +3,10 @@
 //
 // The agent calls skill_manage when it wants to mutate a skill. Every action
 // lands in <agentHome>/skills-pending/<name>/ and ONLY becomes live after the
-// user runs `fluctio skill approve <name>` (Phase 4 Task 2 wires that CLI).
-// Until approval the live skills/ directory is untouched, so a misbehaving
-// agent cannot alter its own capabilities mid-turn.
+// user approves it — `/skill approve <name>` in chat (any channel) or
+// `fluctio skill approve <name>` in the terminal. Until approval the live
+// skills/ directory is untouched, so a misbehaving agent cannot alter its
+// own capabilities mid-turn.
 //
 // Supported actions (Hermes-compatible shape):
 //
@@ -60,18 +61,18 @@ type skillManageArgs struct {
 // new skills-pending/). The same value passed to RegisterLoadSkill's
 // skillDirs is correct.
 //
-// pendingHint is the CLI command string echoed back in the tool result so
-// the model can tell the user how to approve (e.g. "fluctio skill approve").
+// pendingHint is the approval command echoed back in the tool result so
+// the model can tell the user how to approve (e.g. "/skill approve").
 //
 // parser (optional) is invoked on the saved content (create/patch/edit only)
 // so the tool result can surface frontmatter gating info back to the model.
 // Pass nil to skip.
 func RegisterSkillManage(r *Registry, agentHome, pendingHint string, parser FrontmatterParser) {
 	if pendingHint == "" {
-		pendingHint = "fluctio skill approve"
+		pendingHint = "/skill approve"
 	}
 	r.RegisterWithEffect("skill_manage",
-		"Mutate a skill via PENDING staging (NOT live until the user runs `"+pendingHint+" <name>`). Actions: create|patch|edit (full SKILL.md body in content); delete (no body); write_file (sub-file at path, content is the file body); remove_file (sub-file path, no body). Call this proactively when ANY of these four triggers fire: (1) After a complex successful task (5+ tool calls) that's worth reusing; (2) When you hit a wall and then found the working path — capture it so future turns skip the dead ends; (3) When the user corrected your approach — encode the correction; (4) When you discovered a non-trivial workflow/technique not already in a skill.",
+		"Mutate a skill via PENDING staging (NOT live until the user approves it — a pending-skills prompt with Approve/Reject buttons appears in the chat, or the user runs `"+pendingHint+" <name>`). Actions: create|patch|edit (full SKILL.md body in content); delete (no body); write_file (sub-file at path, content is the file body); remove_file (sub-file path, no body). Call this proactively when ANY of these four triggers fire: (1) After a complex successful task (5+ tool calls) that's worth reusing; (2) When you hit a wall and then found the working path — capture it so future turns skip the dead ends; (3) When the user corrected your approach — encode the correction; (4) When you discovered a non-trivial workflow/technique not already in a skill.",
 		map[string]interface{}{
 			"type": "object",
 			"properties": map[string]interface{}{

@@ -346,6 +346,61 @@ var slashTexts = map[string]slashEntry{
 		"🎭 人格已切换为：**%s**\nSOUL.md 已更新，下一条消息生效。",
 	},
 
+	// ── skills (/skill) ──
+	"skill.usage": {
+		"Usage: /skill (list) · /skill approve|reject|diff <name>",
+		"用法：/skill（列出）· /skill approve|reject|diff <名称>",
+	},
+	"skill.none": {
+		"No skill edits are awaiting approval.",
+		"没有待审批的技能修改。",
+	},
+	"skill.list": {
+		"📝 %d skill edit(s) awaiting approval:\n%s\n/skill approve <name> to activate · /skill reject <name> to drop · /skill diff <name> to review",
+		"📝 %d 个技能修改待审批：\n%s\n/skill approve <名称> 通过 · /skill reject <名称> 放弃 · /skill diff <名称> 查看",
+	},
+	"skill.row": {
+		"• %s — %s (%s)",
+		"• %s — %s（%s）",
+	},
+	"skill.approved": {
+		"✅ Skill %s approved — active from your next message.",
+		"✅ 已通过技能 %s，下一条消息即可使用。",
+	},
+	"skill.rejected": {
+		"🚫 Dropped the staged edit for skill %s.",
+		"🚫 已放弃技能 %s 的待审批修改。",
+	},
+	"skill.error": {
+		"⚠️ Skill operation failed: %v",
+		"⚠️ 技能操作失败：%v",
+	},
+	"skill.action.create":      {"new", "新建"},
+	"skill.action.patch":       {"replace", "替换"},
+	"skill.action.delete":      {"delete", "删除"},
+	"skill.action.write_file":  {"write file", "写入文件"},
+	"skill.action.remove_file": {"remove file", "删除文件"},
+	"skill.diff_header": {
+		"📄 Skill %s · %s",
+		"📄 技能 %s · %s",
+	},
+	"skill.diff_pending": {
+		"Pending version:",
+		"待审批版本：",
+	},
+	"skill.diff_live": {
+		"Current version:",
+		"当前版本：",
+	},
+	"skill.diff_delete_note": {
+		"Approving removes the whole skill directory.",
+		"通过后将删除该技能的整个目录。",
+	},
+	"skill.diff_removefile_note": {
+		"Approving removes file %s.",
+		"通过后将删除文件 %s。",
+	},
+
 	// ── plan ──
 	"plan.usage": {
 		"Usage: `/plan <task>`",
@@ -380,6 +435,12 @@ Personality & Model
   /personality <name> — Switch personality (SOUL-<name>.md)
   /model <name>       — Switch LLM model
 
+Skills (approval of agent-staged edits)
+  /skill               — List skill edits pending approval
+  /skill approve <name> — Activate a staged skill edit
+  /skill reject <name>  — Drop a staged skill edit
+  /skill diff <name>    — Show a staged edit next to the live skill
+
 Goal (persistent multi-turn objective)
   /goal <objective> — Create a goal; agent self-continues until done
   /goal             — Show current goal status
@@ -395,7 +456,7 @@ Info
   /version        — Show version
   /whoami         — Show your platform user ID
 
-🔒 Agent-wide write commands (/undo /retry /compact /model /personality)
+🔒 Agent-wide write commands (/undo /retry /compact /model /personality /skill)
    and group-chat /new or /reset are restricted to the agent owner + admins
    listed in agent.json's "admins" field. Private-chat /new and /reset are
    available to the chatter. Use /whoami to find your ID.`,
@@ -419,6 +480,12 @@ Info
   /personality <名称> — 切换人格（SOUL-<名称>.md）
   /model <名称>       — 切换 LLM 模型
 
+技能（审批 agent 暂存的技能修改）
+  /skill               — 列出待审批的技能修改
+  /skill approve <名称> — 通过并激活暂存的技能修改
+  /skill reject <名称>  — 放弃暂存的技能修改
+  /skill diff <名称>    — 对照查看暂存修改与现行版本
+
 目标（持续多轮的目标）
   /goal <目标>     — 创建目标；agent 会自动续跑直到完成
   /goal            — 查看当前目标状态
@@ -434,7 +501,7 @@ Info
   /version        — 显示版本
   /whoami         — 显示你的 platform 用户 ID
 
-🔒 Agent 级写命令（/undo /retry /compact /model /personality）以及群聊里的
+🔒 Agent 级写命令（/undo /retry /compact /model /personality /skill）以及群聊里的
    /new 或 /reset 仅限 agent owner + agent.json "admins" 里列出的管理员使用。
    私聊里的 /new 和 /reset 对当前用户开放。用 /whoami 查你的 ID。`,
 }

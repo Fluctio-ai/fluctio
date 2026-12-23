@@ -27,6 +27,7 @@ export const BUILTIN_COMMANDS: SlashCommand[] = [
   { name: "personality", description: "List or switch personality" },
   { name: "model", description: "Show or switch LLM model" },
   { name: "bookmark", description: "Save a web URL as a bookmark" },
+  { name: "skill", description: "Review skills pending approval" },
   { name: "plan", description: "Plan mode: numbered plan, no tool calls" },
   { name: "goal", description: "Persistent multi-turn objective" },
   { name: "help", description: "Show command help" },

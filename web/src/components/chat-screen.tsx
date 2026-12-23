@@ -13,6 +13,7 @@ import {
   errorMessage,
   compactionMessage,
   skillPendingMessages,
+  replaceSkillPills,
   appendTurnFailure,
   appendUserTurn,
   attachFilesToLast,
@@ -241,7 +242,7 @@ const RegularBubble = memo(function RegularBubble({
                 <Button
                   key={opt.cmd}
                   size="sm"
-                  variant={opt.cmd === "/yes" ? "default" : "outline"}
+                  variant={opt.primary ? "default" : "outline"}
                   onClick={() => onQuickReply(opt.cmd)}
                   className="h-8"
                 >
@@ -1504,22 +1505,20 @@ export function ChatScreen() {
           }
           case "skill_pending": {
             // Skill(s) staged during this turn (or earlier) are still
-            // awaiting `fluctio skill approve`. Surface as a centered
-            // notice pill — same render path as compaction_notice, but
-            // replace any prior skill_pending pill so they don't stack
-            // turn after turn. Catch-up stream rarely carries this
-            // (seq=-1, not persisted to chat_events) but kept for
-            // shape parity with the live switch.
+            // awaiting approval. Surface as an agent bubble with
+            // Approve/Reject/Review buttons (same render path as
+            // auth_prompt; each button dispatches its /skill command),
+            // replacing any prior skill_pending message so they don't
+            // stack turn after turn. Catch-up stream rarely carries this
+            // (seq=-1, not persisted to chat_events) but kept for shape
+            // parity with the live switch.
             const count = data.data?.count ?? 0;
             const names = Array.isArray(data.data?.names) ? data.data!.names! : [];
-            const pills = skillPendingMessages(count, names, t);
+            const pills = skillPendingMessages(count, names, data.data?.options, t);
             if (pills.length > 0) {
               claim();
-              setMessages((prev) => [
-                ...prev.filter((m) => m.kind !== "skill_pending"),
-                ...pills,
-              ]);
             }
+            setMessages((prev) => replaceSkillPills(prev, pills));
             break;
           }
           case "rewind": {

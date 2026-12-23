@@ -31,6 +31,10 @@ type slashResult struct {
 	// runs and the authorized calls execute immediately, then the LLM
 	// continues the task with their results.
 	continueToLoop bool
+	// refreshSkillPending: the slash resolved a staged skill edit
+	// (/skill approve|reject), so the caller re-announces the pending
+	// queue and clients drop the approval prompt it just answered.
+	refreshSkillPending bool
 }
 
 // handleSlashCommand checks if the message is a slash command and handles it.
@@ -147,6 +151,9 @@ func (a *Agent) handleSlashCommand(msg bus.InboundMessage) slashResult {
 	case "/bookmark":
 		return a.slashBookmark(msg, args)
 
+	case "/skill":
+		return a.slashSkill(msg, args)
+
 	case "/goal":
 		return a.slashGoal(msg, args)
 
@@ -258,6 +265,7 @@ var writeSlashCommands = map[string]bool{
 	"/no":          true,
 	"/model":       true,
 	"/personality": true,
+	"/skill":       true,
 }
 
 // slashRequiresAdmin keeps agent-wide mutations owner/admin-only and also

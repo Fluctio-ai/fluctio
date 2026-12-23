@@ -360,3 +360,99 @@ func TestStageRemoveFilePendingRejectsBadPaths(t *testing.T) {
 		}
 	}
 }
+
+// TestReadPendingDiffCreate: a brand-new skill has a staged SKILL.md and no
+// live version yet.
+func TestReadPendingDiffCreate(t *testing.T) {
+	home := t.TempDir()
+	if err := WritePending(home, "foo", []byte("NEW"), PendingMeta{Source: "test"}); err != nil {
+		t.Fatalf("WritePending: %v", err)
+	}
+	got, err := ReadPendingDiff(home, "foo")
+	if err != nil {
+		t.Fatalf("ReadPendingDiff: %v", err)
+	}
+	want := PendingDiff{Action: ActionCreate, File: "SKILL.md", Pending: "NEW"}
+	if got != want {
+		t.Fatalf("ReadPendingDiff = %+v, want %+v", got, want)
+	}
+}
+
+// TestReadPendingDiffPatch: replacing a live skill reports both versions.
+func TestReadPendingDiffPatch(t *testing.T) {
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, "skills", "foo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "skills", "foo", "SKILL.md"), []byte("OLD"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := WritePending(home, "foo", []byte("NEW"), PendingMeta{Source: "test", Action: ActionPatch}); err != nil {
+		t.Fatalf("WritePending: %v", err)
+	}
+	got, err := ReadPendingDiff(home, "foo")
+	if err != nil {
+		t.Fatalf("ReadPendingDiff: %v", err)
+	}
+	want := PendingDiff{Action: ActionPatch, File: "SKILL.md", Pending: "NEW", Live: "OLD"}
+	if got != want {
+		t.Fatalf("ReadPendingDiff = %+v, want %+v", got, want)
+	}
+}
+
+// TestReadPendingDiffSubFile: write_file / remove_file entries review their
+// sub-file (staged relpath), not SKILL.md.
+func TestReadPendingDiffSubFile(t *testing.T) {
+	home := t.TempDir()
+	live := filepath.Join(home, "skills", "foo", "templates")
+	if err := os.MkdirAll(live, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(live, "x.txt"), []byte("OLD"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := StageFilePending(home, "foo", "templates/x.txt", []byte("NEW"), PendingMeta{Source: "test"}); err != nil {
+		t.Fatalf("StageFilePending: %v", err)
+	}
+	got, err := ReadPendingDiff(home, "foo")
+	if err != nil {
+		t.Fatalf("ReadPendingDiff: %v", err)
+	}
+	want := PendingDiff{Action: ActionWriteFile, File: "templates/x.txt", Pending: "NEW", Live: "OLD"}
+	if got != want {
+		t.Fatalf("ReadPendingDiff = %+v, want %+v", got, want)
+	}
+
+	// remove_file stages no content, but the live file is still shown.
+	if err := RejectPending(home, "foo"); err != nil {
+		t.Fatalf("RejectPending: %v", err)
+	}
+	if err := StageRemoveFilePending(home, "foo", "templates/x.txt", PendingMeta{Source: "test"}); err != nil {
+		t.Fatalf("StageRemoveFilePending: %v", err)
+	}
+	got, err = ReadPendingDiff(home, "foo")
+	if err != nil {
+		t.Fatalf("ReadPendingDiff(remove_file): %v", err)
+	}
+	want = PendingDiff{Action: ActionRemoveFile, File: "templates/x.txt", Live: "OLD"}
+	if got != want {
+		t.Fatalf("ReadPendingDiff(remove_file) = %+v, want %+v", got, want)
+	}
+}
+
+// TestReadPendingDiffRejectsBadInput: traversal names and unknown skills
+// error instead of reading outside the pending dir.
+func TestReadPendingDiffRejectsBadInput(t *testing.T) {
+	home := t.TempDir()
+	for _, name := range []string{"", ".", "..", "a/b"} {
+		if _, err := ReadPendingDiff(home, name); err == nil {
+			t.Fatalf("ReadPendingDiff accepted bad name %q", name)
+		}
+	}
+	if _, err := ReadPendingDiff(home, "ghost"); err == nil {
+		t.Fatal("ReadPendingDiff on a missing entry should error")
+	}
+	if _, err := ReadPendingDiff("", "foo"); err == nil {
+		t.Fatal("ReadPendingDiff with empty agentHome should error")
+	}
+}

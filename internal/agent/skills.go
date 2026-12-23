@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -233,6 +235,37 @@ func (sl *SkillsLoader) LoadSkills() []Skill {
 		return result[i].Name < result[j].Name
 	})
 	return result
+}
+
+// skillsFingerprint hashes the identity and content of every SKILL.md under
+// dirs, so the per-turn skills refresh can tell whether the on-disk skill
+// set changed since the system-prompt catalog was last built — without
+// parsing frontmatter or re-running gating. Only SKILL.md is hashed: that
+// file alone decides the catalog (names, descriptions, gating metadata,
+// always-loaded bodies). A directory without a readable SKILL.md is not a
+// skill, matching discoverSkillsEnhanced.
+func skillsFingerprint(dirs []string) string {
+	h := sha256.New()
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue // missing dir = empty layer
+		}
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join(dir, e.Name(), "SKILL.md"))
+			if err != nil {
+				continue
+			}
+			// Layer path + name go into the hash: the same skill name in two
+			// layers is a different catalog depending on which layer wins.
+			fmt.Fprintf(h, "%s/%s\n%d\n", filepath.ToSlash(dir), e.Name(), len(data))
+			h.Write(data)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // BuildSkillsSummary returns the skill section of the system prompt.

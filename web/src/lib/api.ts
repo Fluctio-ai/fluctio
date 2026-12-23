@@ -1525,7 +1525,7 @@ export interface ChatStreamEvent {
     // Web front-end renders this as the authorization prompt bubble; IM
     // channels get a plain-text content event fallback (see loop_auth.go).
     description?: string;
-    options?: { cmd: string; label_zh: string; label_en: string }[];
+    options?: { cmd: string; label_zh: string; label_en: string; primary?: boolean }[];
     // compaction_notice payload — the backend's pre-formatted text plus
     // the raw before/after token counts. The web UI displays `content`
     // directly (no client-side formatting) so the live bubble matches
@@ -1535,8 +1535,9 @@ export interface ChatStreamEvent {
     retained_turns?: number;
     // skill_pending payload — only populated when type === "skill_pending".
     // Emitted post-turn when pendingSkillNames(agentHome) > 0 to surface
-    // "run `fluctio skill approve <name>`" to the chatter. See loop.go
-    // runPostTurn emit + loop_auth.go emitAuthPrompt for the shape parity.
+    // the pending-approval prompt: Approve / Reject / Review buttons, each
+    // dispatching its /skill command (shape parity with auth_prompt). See
+    // loop.go runPostTurn emit + loop_auth.go emitAuthPrompt.
     count?: number;
     names?: string[];
     // reconnecting payload — only populated when type === "reconnecting".

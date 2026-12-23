@@ -87,8 +87,10 @@ func (a *Agent) filterAuthorizedCalls(sess *session.Session, calls []provider.To
 // already embedded in the blocked tool_result, which the model sees as a
 // normal tool response.
 func (a *Agent) emitAuthPrompt(ctx context.Context, desc string, msg bus.InboundMessage) {
-	options := []map[string]string{
-		{"cmd": "/yes", "label_zh": "授权执行", "label_en": "Approve"},
+	// primary marks the default-action button for the web renderer, so the
+	// bubble styling never has to know a command string.
+	options := []map[string]any{
+		{"cmd": "/yes", "label_zh": "授权执行", "label_en": "Approve", "primary": true},
 		{"cmd": "/no", "label_zh": "拒绝", "label_en": "Deny"},
 		{"cmd": "/auto", "label_zh": "切到自动拒绝", "label_en": "Switch to auto-deny"},
 		{"cmd": "/yolo", "label_zh": "切到全放行", "label_en": "Switch to allow all"},

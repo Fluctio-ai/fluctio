@@ -235,6 +235,15 @@ type Agent struct {
 	// the /btw side question snapshots the system prompt beside a live
 	// main turn. Registry has its own RWMutex; this covers the rest.
 	bindMu sync.Mutex
+
+	// skillsFingerprint records the on-disk skill set the system-prompt
+	// catalog was last built from (see skillsFingerprint). Empty means
+	// "never read" — the catalog came from a source the fingerprint
+	// doesn't describe. The per-turn skills refresh uses it to skip the
+	// rebuild when nothing changed: without an object store there is no
+	// hydrate step, so scanning-and-rebuilding every turn would just
+	// repeat identical work.
+	skillsFingerprint string
 }
 
 // compactionThresholdNow computes the effective compaction threshold for
@@ -604,28 +613,9 @@ func NewAgentWithSkillsCfg(rc config.ResolvedAgent, prov provider.Provider, mb *
 	// dir on every turn, so the new skill is picked up next turn.
 	tools.RegisterSkillInstall(registry, filepath.Join(rc.Home, "skills"), nil)
 	// Phase 4 write-approval gate: skill_manage writes to skills-pending/
-	// (NOT live). The parser closure re-uses parseFrontmatterFromBytes +
-	// CheckGating so the tool result can echo the same gating verdict the
-	// system-prompt catalog and load_skill already use. Approval happens
-	// out-of-band (CLI in P4 Task 2), not in-process.
-	tools.RegisterSkillManage(registry, rc.Home, "fluctio skill approve",
-		func(b []byte) *tools.SkillManifest {
-			fm := parseFrontmatterFromBytes(b)
-			if fm == nil {
-				return nil
-			}
-			var meta *SkillMetadata
-			if fm.Metadata.Kind != 0 {
-				meta = parseMetadata(&fm.Metadata)
-			}
-			gated, reason := CheckGating(meta)
-			return &tools.SkillManifest{
-				Name:        fm.Name,
-				Description: fm.Description,
-				Gated:       gated,
-				GateReason:  reason,
-			}
-		})
+	// (NOT live); approval is user-driven (/skill approve in chat, or the
+	// CLI). See registerSkillManage for the shared wiring.
+	registerSkillManage(registry, rc.Home)
 	var sbCfg *tools.SandboxConfig
 	if rc.Sandbox.Enabled {
 		sbCfg = &tools.SandboxConfig{Enabled: true}
@@ -677,6 +667,9 @@ func NewAgentWithSkillsCfg(rc config.ResolvedAgent, prov provider.Provider, mb *
 		messageBus:           mb,
 		engine:               eng,
 		costTracker:          eng.costTracker,
+		// Seed with the skill set this boot-time catalog was built from, so
+		// the first per-turn refresh is a no-op unless the disk changed.
+		skillsFingerprint: skillsFingerprint(skillDirs),
 	}
 	slog.Info("diag: agent built", "id", rc.ID, "singleUser", ag.singleUser, "homeDir", homeDir)
 
@@ -3864,6 +3857,9 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 		if result.reply != "" {
 			emitEvent(ctx, ChatEvent{Type: "content", Data: map[string]any{"content": result.reply}})
 		}
+		if result.refreshSkillPending {
+			a.emitSkillPendingNotice(ctx, true)
+		}
 		if result.continueToLoop {
 			// /yes (or /yolo with approved pending): fall through to the
 			// ReAct loop so drainApprovedPending executes the authorized
@@ -5031,22 +5027,11 @@ func (a *Agent) runPostTurn(ctx context.Context, msg bus.InboundMessage, message
 
 	// Pending-skill notice: if skill_manage / skills_learner staged
 	// anything during this turn (or earlier turns still awaiting
-	// approval), surface the count + names to the chatter so they know
-	// to run `fluctio skill approve`. Gated on user-driven sources so
-	// cron / heartbeat turns don't spam the chat — mirrors
+	// approval), surface it as an approval prompt. Gated on user-driven
+	// sources so cron / heartbeat turns don't spam the chat — mirrors
 	// goalTriggerHook's allowedContinuationSources gate.
 	if allowedContinuationSources[msg.Source] {
-		if names, err := pendingSkillNames(a.homePath); err == nil && len(names) > 0 {
-			emitEvent(ctx, ChatEvent{
-				Type: "skill_pending",
-				Data: map[string]any{
-					"count": len(names),
-					"names": names,
-				},
-			})
-		} else if err != nil {
-			slog.Warn("skill_pending notice: list failed", "agent", a.name, "error", err)
-		}
+		a.emitSkillPendingNotice(ctx, false)
 	}
 
 	// Auto-persist memory every N user turns OF THIS SESSION. The previous
@@ -5155,6 +5140,9 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 				emitEvent(ctx, ChatEvent{Type: "content", Data: map[string]any{"content": result.reply}})
 			}
 		} else {
+			if result.refreshSkillPending {
+				a.emitSkillPendingNotice(ctx, true)
+			}
 			ch := make(chan provider.StreamChunk, 2)
 			go func() {
 				ch <- provider.StreamChunk{Content: result.reply, Done: true}
@@ -6309,37 +6297,14 @@ func buildSkillGate(skills []Skill) map[string]tools.SkillGate {
 	return out
 }
 
-// refreshSkillsFromStore mirrors OSS-hosted skills (global, per-agent,
-// and per-user) to the local filesystem and rebuilds the skills summary
-// baked into the system prompt. No-op when no workspace store is
-// configured. Called at the top of every turn so a skill uploaded
-// after pod start — or on a sibling replica — becomes visible here on
-// the next message instead of requiring a pod restart.
-//
-// userID identifies whose per-user skill bucket to merge into the set;
-// pass the chatter (not the agent owner) so a skill chatter A installs
-// is visible only to chatter A even when both chat the same agent. Empty
-// disables the per-user layer.
-func (a *Agent) refreshSkillsFromStore(userID string) {
-	if a.workspaceStore == nil {
-		// IM-vs-web "missing agent skills" diagnostic: when this fires
-		// on an IM turn but not the matching web turn for the same
-		// agent, the chatter's UserSpace was built without a workspace
-		// store, so agent-scope OSS skills never hydrate. Warn (not
-		// debug) so it surfaces in default-level prod logs.
-		slog.Warn("refresh skills skipped: no workspace store",
-			"agent", a.name, "agentID", a.agentID, "user", userID)
-		return
-	}
-	loader := NewSkillsLoaderWithGlobal(a.homeDir, a.homePath, a.skillsCfg, a.globalSkillsCfg).
-		WithObjectStore(a.workspaceStore, a.agentID)
-	skills := loader.LoadSkills()
-	summary := loader.BuildSkillsSummary(skills)
-	a.ctxBuilder.SetSkillsSummary(summary)
-	tools.RegisterLoadSkill(a.registry, loader.AllSkillDirs(), buildSkillGate(skills))
-	// Phase 4 write-approval gate: same wiring as the boot-time site above.
-	// a.homePath == rc.Home (the agent home containing skills/).
-	tools.RegisterSkillManage(a.registry, a.homePath, "fluctio skill approve",
+// registerSkillManage wires the Phase 4 write-approval gate: skill_manage
+// stages edits into skills-pending/ and they stay NOT live until approved.
+// The parser closure re-uses parseFrontmatterFromBytes + CheckGating so the
+// tool result echoes the same gating verdict the system-prompt catalog and
+// load_skill use. Boot, per-turn refresh, and reload all call this — the
+// three sites must stay identical, which is exactly why they share one body.
+func registerSkillManage(r *tools.Registry, homePath string) {
+	tools.RegisterSkillManage(r, homePath, "/skill approve",
 		func(b []byte) *tools.SkillManifest {
 			fm := parseFrontmatterFromBytes(b)
 			if fm == nil {
@@ -6357,6 +6322,50 @@ func (a *Agent) refreshSkillsFromStore(userID string) {
 				GateReason:  reason,
 			}
 		})
+}
+
+// refreshSkillsFromStore mirrors OSS-hosted skills (global, per-agent,
+// and per-user) to the local filesystem and rebuilds the skills summary
+// baked into the system prompt. Called at the top of every turn so a skill
+// uploaded after pod start — or on a sibling replica — becomes visible here
+// on the next message instead of requiring a pod restart.
+//
+// Without an object store there is nothing to hydrate; the refresh then
+// compares an on-disk fingerprint against the skill set the catalog was
+// last built from and rebuilds only when it changed (a skill added, edited,
+// or removed by hand, the CLI, or the upload UI). See skillsFingerprint for
+// what the hash covers — host-side gating state (installed binaries, env
+// vars) is NOT part of it, so a skill gated on a requirement satisfied
+// later still needs an explicit reload.
+//
+// userID identifies whose per-user skill bucket to merge into the set;
+// pass the chatter (not the agent owner) so a skill chatter A installs
+// is visible only to chatter A even when both chat the same agent. Empty
+// disables the per-user layer.
+func (a *Agent) refreshSkillsFromStore(userID string) {
+	loader := NewSkillsLoaderWithGlobal(a.homeDir, a.homePath, a.skillsCfg, a.globalSkillsCfg)
+	if a.workspaceStore == nil {
+		// Single-pod: no hydrate, so only rebuild when the on-disk skill
+		// set changed since the catalog was last built.
+		fp := skillsFingerprint(loader.AllSkillDirs())
+		if fp == a.skillsFingerprint {
+			return
+		}
+		a.skillsFingerprint = fp
+	} else {
+		loader.WithObjectStore(a.workspaceStore, a.agentID)
+	}
+	skills := loader.LoadSkills()
+	summary := loader.BuildSkillsSummary(skills)
+	// The summary swap must not race the /btw side question's system-prompt
+	// snapshot, which reads the builder under bindMu from outside turnMu.
+	a.bindMu.Lock()
+	a.ctxBuilder.SetSkillsSummary(summary)
+	a.bindMu.Unlock()
+	tools.RegisterLoadSkill(a.registry, loader.AllSkillDirs(), buildSkillGate(skills))
+	// Phase 4 write-approval gate: same wiring as the boot-time site above;
+	// a.homePath == rc.Home (the agent home containing skills/).
+	registerSkillManage(a.registry, a.homePath)
 	// Per-turn fingerprint of the skill set the system prompt will
 	// ship. Lets us diff IM vs web for the same (agent, chatter) and
 	// confirm — or rule out — that agent-scope skills are reaching
@@ -6389,26 +6398,16 @@ func (a *Agent) ReloadWorkspaceFiles() {
 	}
 	skills := loader.LoadSkills()
 	skillsSummary := loader.BuildSkillsSummary(skills)
+	// Record what this reload just baked in so the next per-turn refresh
+	// doesn't rebuild the identical catalog a second time. Only consulted
+	// without an object store (refreshSkillsFromStore's local branch), so
+	// object-store deployments skip the extra scan.
+	if a.workspaceStore == nil {
+		a.skillsFingerprint = skillsFingerprint(loader.AllSkillDirs())
+	}
 	tools.RegisterLoadSkill(a.registry, loader.AllSkillDirs(), buildSkillGate(skills))
 	// Phase 4 write-approval gate: same wiring as the boot-time site above.
-	tools.RegisterSkillManage(a.registry, a.homePath, "fluctio skill approve",
-		func(b []byte) *tools.SkillManifest {
-			fm := parseFrontmatterFromBytes(b)
-			if fm == nil {
-				return nil
-			}
-			var meta *SkillMetadata
-			if fm.Metadata.Kind != 0 {
-				meta = parseMetadata(&fm.Metadata)
-			}
-			gated, reason := CheckGating(meta)
-			return &tools.SkillManifest{
-				Name:        fm.Name,
-				Description: fm.Description,
-				Gated:       gated,
-				GateReason:  reason,
-			}
-		})
+	registerSkillManage(a.registry, a.homePath)
 	a.ctxBuilder = NewContextBuilder(a.homePath, a.memory, skillsSummary)
 	a.ctxBuilder.SetWorkspace(a.workspacePath)
 	a.ctxBuilder.SetPromptMode(a.promptMode)

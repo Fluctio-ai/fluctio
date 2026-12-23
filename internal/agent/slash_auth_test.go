@@ -182,9 +182,9 @@ done:
 	if !ok {
 		t.Fatal("options key missing — UI cannot render buttons without it")
 	}
-	options, ok := rawOptions.([]map[string]string)
+	options, ok := rawOptions.([]map[string]any)
 	if !ok {
-		t.Fatalf("options not []map[string]string, got %T", rawOptions)
+		t.Fatalf("options not []map[string]any, got %T", rawOptions)
 	}
 	// Verify each option carries the three fields the front-end reads.
 	wantCmds := []string{"/yes", "/no", "/auto", "/yolo"}
@@ -193,13 +193,23 @@ done:
 	}
 	for i, want := range wantCmds {
 		if options[i]["cmd"] != want {
-			t.Errorf("options[%d].cmd: got %q, want %q", i, options[i]["cmd"], want)
+			t.Errorf("options[%d].cmd: got %v, want %q", i, options[i]["cmd"], want)
 		}
 		if options[i]["label_zh"] == "" {
 			t.Errorf("options[%d].label_zh empty — Chinese UI shows a blank button", i)
 		}
 		if options[i]["label_en"] == "" {
 			t.Errorf("options[%d].label_en empty — English UI shows a blank button", i)
+		}
+	}
+	// The web renderer styles the default-action button from this flag
+	// (it no longer matches on the "/yes" command string).
+	if options[0]["primary"] != true {
+		t.Errorf("options[0] (/yes) must carry primary=true, got %v", options[0]["primary"])
+	}
+	for i := 1; i < len(options); i++ {
+		if options[i]["primary"] == true {
+			t.Errorf("options[%d] (%s) must not be primary", i, wantCmds[i])
 		}
 	}
 }

@@ -68,7 +68,7 @@ type extractionResponse struct {
 // Called after agent turns complete. The extracted skill is staged to
 // <agentHome>/skills-pending/<slug>/ — NOT the live skills/ tree — so the
 // background extractor honours the same user-approval gate as skill_manage.
-// Activate via `fluctio skill approve <slug>`.
+// Activate via `/skill approve <slug>` (chat) or `fluctio skill approve <slug>`.
 func (sl *SkillsLearner) MaybeExtract(ctx context.Context, messages []provider.Message, toolCallCount int) error {
 	if toolCallCount < sl.minToolCalls {
 		return nil
@@ -102,7 +102,7 @@ func (sl *SkillsLearner) MaybeExtract(ctx context.Context, messages []provider.M
 
 	slog.Info("staged skill to PENDING",
 		"name", skill.Name, "slug", skill.Slug,
-		"hint", fmt.Sprintf("run `fluctio skill approve %s` to activate", skill.Slug))
+		"hint", fmt.Sprintf("run `/skill approve %s` to activate", skill.Slug))
 	return nil
 }
 
@@ -110,7 +110,7 @@ func (sl *SkillsLearner) MaybeExtract(ctx context.Context, messages []provider.M
 // approval queue at <agentHome>/skills-pending/<slug>/SKILL.md (plus
 // .pending.json metadata with Source="skills_learner" and Action="create").
 // It does NOT touch the live skills/ directory — approval is a separate
-// user-driven step (`fluctio skill approve <slug>`).
+// user-driven step (`/skill approve <slug>` in chat, or the CLI).
 //
 // Returns errSkillAlreadyPending without writing if a pending entry with the
 // same slug already exists, so repeated extraction attempts on similar

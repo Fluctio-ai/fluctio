@@ -1356,7 +1356,7 @@ const en: Record<string, string> = {
 
   // Chat
   "chat.unknownError": "Unknown error",
-  "chat.skillPending": "📝 {count} skill(s) pending approval: {names}. Run `fluctio skill approve <name>` to activate.",
+  "chat.skillPending": "📝 {count} skill edit(s) awaiting approval: {names}.",
   "chat.reconnecting": "📡 Network hiccup, reconnecting… (attempt {attempt})",
   "chat.rateLimited": "⏳ Model is rate-limited, retrying automatically… (attempt {attempt})",
   "chat.agentTyping": "Agent is typing…",
@@ -1599,6 +1599,7 @@ const en: Record<string, string> = {
   "chatScreen.cmd.insights": "Activity insights (last N days)",
   "chatScreen.cmd.personality": "List or switch personality",
   "chatScreen.cmd.model": "Show or switch LLM model",
+  "chatScreen.cmd.skill": "Review skills pending approval",
   "chatScreen.cmd.goal": "Persistent multi-turn objective",
   "chatScreen.cmd.help": "Show command help",
   "chatScreen.cmd.version": "Show version",

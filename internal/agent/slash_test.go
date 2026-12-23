@@ -19,6 +19,7 @@ func TestSlashRequiresAdmin(t *testing.T) {
 		{name: "new in group", cmd: "/new", peerKind: "group", want: true},
 		{name: "reset in group", cmd: "/reset", peerKind: "group", want: true},
 		{name: "model in dm", cmd: "/model", peerKind: "dm", want: true},
+		{name: "skill", cmd: "/skill", peerKind: "dm", want: true},
 		{name: "read command", cmd: "/status", peerKind: "group", want: false},
 	}
 

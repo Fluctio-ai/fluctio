@@ -38,9 +38,9 @@ export interface ChatMessage {
   id: string;
   role: "user" | "agent" | "tool-group" | "notice";
   content: string;
-  // For role==="notice" — currently "compaction_notice" and
-  // "skill_pending" are the kinds. Set so the renderer can distinguish
-  // future notice variants.
+  // Notice variant marker for role==="notice" (currently "compaction_notice"),
+  // and "skill_pending" on the approval-prompt agent bubble so consecutive
+  // prompts replace each other (replaceSkillPills).
   kind?: string;
   timestamp: number;
   // session_messages.seq (0-based) from WebChatHistory — daily-diary
@@ -57,12 +57,15 @@ export interface ChatMessage {
   // either the live content event's `metadata` payload or the
   // ChatHistoryMessage.metadata on a refresh.
   metadata?: ToolResultMetadata;
-  // Authorization prompt payload (from auth_prompt SSE event). When set,
-  // the agent bubble renders tappable buttons for each option instead of
-  // asking the user to type the slash. handleSend(opt.cmd) dispatches.
+  // Authorization prompt payload (from auth_prompt SSE event, and the
+  // skill_pending approval prompt). When set, the agent bubble renders
+  // tappable buttons for each option instead of asking the user to type
+  // the slash. handleSend(opt.cmd) dispatches. primary marks the
+  // default-action button (data-driven — the renderer never matches on
+  // command strings).
   authOptions?: {
     description: string;
-    options: { cmd: string; label_zh: string; label_en: string }[];
+    options: { cmd: string; label_zh: string; label_en: string; primary?: boolean }[];
   };
   // IM-bridge sender identity, surfaced from session_messages metadata
   // (set by the agent loop for Discord/Telegram/... routed turns).
@@ -86,7 +89,7 @@ export interface ChatEventMessage {
   kind?: string;
   authOptions?: {
     description: string;
-    options: { cmd: string; label_zh: string; label_en: string }[];
+    options: { cmd: string; label_zh: string; label_en: string; primary?: boolean }[];
   };
 }
 
@@ -94,7 +97,7 @@ type TFn = (key: string, vars?: Record<string, string | number>) => string;
 
 export function authPromptMessages(
   desc: string,
-  options: { cmd: string; label_zh: string; label_en: string }[],
+  options: { cmd: string; label_zh: string; label_en: string; primary?: boolean }[],
 ): ChatEventMessage[] {
   return [
     {
@@ -134,18 +137,27 @@ export function compactionMessage(content: unknown): ChatEventMessage[] {
   ];
 }
 
-export function skillPendingMessages(count: number, names: string[], t: TFn): ChatEventMessage[] {
+export function skillPendingMessages(
+  count: number,
+  names: string[],
+  options: { cmd: string; label_zh: string; label_en: string }[] | undefined,
+  t: TFn,
+): ChatEventMessage[] {
   if (!(count > 0)) return [];
   const content = t("chat.skillPending", { count, names: names.join(", ") });
-  // Replace any prior skill_pending pill so consecutive turns don't
-  // stack duplicates — callers filter before appending.
+  // Replace any prior skill_pending message so consecutive turns don't
+  // stack duplicates — callers filter before appending. Rendered as an
+  // agent bubble carrying authOptions so the Approve/Reject/Review
+  // buttons show (same path as the auth prompt); each button dispatches
+  // its /skill command via onQuickReply.
   return [
     {
       id: `sp-${Date.now()}`,
-      role: "notice",
+      role: "agent",
       kind: "skill_pending",
       content,
       timestamp: Date.now(),
+      authOptions: { description: content, options: options || [] },
     },
   ];
 }
@@ -264,10 +276,12 @@ export function patchToolGroup(prev: ChatMessage[], groupId: string, calls: Tool
   return updated;
 }
 
-// skill_pending pill replaces any prior one so consecutive turns don't
-// stack duplicates.
+// skill_pending prompt replaces any prior one so consecutive turns don't
+// stack duplicates; an empty pills list (count 0 — /skill just resolved the
+// queue) only drops the stale prompt. When there is no prompt and nothing
+// new arrived, return prev untouched so the list doesn't re-render.
 export function replaceSkillPills(prev: ChatMessage[], pills: ChatEventMessage[]): ChatMessage[] {
-  if (pills.length === 0) return prev;
+  if (pills.length === 0 && !prev.some((m) => m.kind === "skill_pending")) return prev;
   return [...prev.filter((m) => m.kind !== "skill_pending"), ...pills];
 }
 
