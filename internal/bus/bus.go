@@ -79,6 +79,13 @@ type InboundMessage struct {
 	ProjectID   string
 	UserID      string // user identifier
 	OwnerUserID string // fluctio user that owns the agent (for multi-user routing)
+	// PlatformUserID is the sender's platform-side id exactly as the
+	// channel adapter reported it (QQ openid, Telegram id, …). The gateway's
+	// single-user flatten rewrites UserID to the owner; this keeps the
+	// original so IM identity binding (/claim) and the admin allowlist —
+	// both keyed by platform id — still see who is talking. Empty on
+	// messages that never went through that flatten.
+	PlatformUserID string
 	// SessionKey, when set, pins the turn to that exact session_key
 	// instead of resolving the active session for the channel triple.
 	// Set by the failure sweep's replay: after /new the triple resolves

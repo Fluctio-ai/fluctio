@@ -280,14 +280,15 @@ func slashRequiresAdmin(cmd string, msg bus.InboundMessage) bool {
 // identified by direct equality with the agent's ownerUserID. No
 // per-platform allowlist needed.
 //
-// IM channels (discord, telegram, slack, ...): UserID is the platform's
-// own user ID (Discord snowflake, Telegram numeric ID, ...), which has
-// no inherent link to the agent's Fluctio owner. The owner registers
-// platform IDs in agent.json's `admins[channel]` to grant access — and,
-// to keep single-user dev installs from being locked out of their own
-// agent, an empty/absent allowlist for the channel falls through to
-// "anyone can run it" (the legacy behavior). Operators who care about
-// group-chat protection populate the list to lock it down.
+// IM channels (discord, telegram, slack, ...): the `admins[channel]`
+// allowlist is keyed by the sender's platform ID (Discord snowflake,
+// Telegram numeric ID, ...), which has no inherent link to the agent's
+// Fluctio owner — operators who care about group-chat protection populate
+// the list to lock it down. processInbound has already flattened UserID to
+// that owner, so a /claim writes the sender's PlatformUserID; UserID is
+// matched as well only because rows claimed before it existed hold the
+// owner id. An empty/absent allowlist falls back to the ownership check
+// in the body.
 func (a *Agent) isAdminChatter(msg bus.InboundMessage) bool {
 	// Web / api carry Fluctio UUIDs directly; owner check is sufficient.
 	if msg.Channel == "web" || msg.Channel == "api" {
@@ -303,7 +304,7 @@ func (a *Agent) isAdminChatter(msg bus.InboundMessage) bool {
 		return msg.UserID != "" && msg.UserID == a.ownerUserID
 	}
 	for _, id := range list {
-		if id == msg.UserID {
+		if id == msg.UserID || id == msg.PlatformUserID {
 			return true
 		}
 	}

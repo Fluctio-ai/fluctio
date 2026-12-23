@@ -67,6 +67,8 @@ func (g *Gateway) processInbound(ctx context.Context) {
 			// Single-user flatten: every inbound resolves to the owner.
 			// A channel with shared_identity still flags msg.SharedIdentity
 			// so SessionTriple converges on the shared session key.
+			// Keep the raw sender id for the IM allowlist — see InboundMessage.PlatformUserID.
+			msg.PlatformUserID = msg.UserID
 			msg.UserID = ownerID
 			if sharedIdentity {
 				msg.SharedIdentity = true

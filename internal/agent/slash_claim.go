@@ -25,12 +25,19 @@ func (a *Agent) slashClaim(msg bus.InboundMessage) slashResult {
 	if len(parts) < 2 || parts[1] == "" {
 		return slashResult{handled: true, reply: "用法：`/claim <code>` —— 从 agent owner 的网页「绑定 IM 身份」面板获取 6 位验证码。"}
 	}
-	// Guard: persistAdminImID appends msg.UserID verbatim to Admins[channel].
+	// msg.UserID is already flattened to the owner (see
+	// bus.InboundMessage.PlatformUserID); producers that bypass the
+	// flatten leave PlatformUserID empty and carry the sender in UserID.
+	platformID := msg.PlatformUserID
+	if platformID == "" {
+		platformID = msg.UserID
+	}
+	// Guard: persistAdminImID appends platformID verbatim to Admins[channel].
 	// An empty platform id would match EVERY empty-uid inbound message in
 	// isAdminChatter, silently promoting all anonymous messages on this
 	// channel to admin — and the dirty entry can't be removed from the UI
 	// (the backend rejects empty platformId on unbind). Refuse instead.
-	if strings.TrimSpace(msg.UserID) == "" {
+	if strings.TrimSpace(platformID) == "" {
 		return slashResult{handled: true, reply: "❌ 绑定失败：未能识别你的平台身份（UserID 为空）。请确认渠道适配器已上报发送者 ID 后重试。"}
 	}
 	if a.dataStore == nil {
@@ -44,7 +51,7 @@ func (a *Agent) slashClaim(msg bus.InboundMessage) slashResult {
 	if !ok {
 		return slashResult{handled: true, reply: "❌ 验证码无效或已过期。请向 owner 确认最新验证码（10 分钟内有效，仅限一次）。"}
 	}
-	if err := a.persistAdminImID(ctx, msg.Channel, msg.UserID); err != nil {
+	if err := a.persistAdminImID(ctx, msg.Channel, platformID); err != nil {
 		return slashResult{handled: true, reply: "❌ 绑定失败，请稍后重试。"}
 	}
 	return slashResult{handled: true, reply: fmt.Sprintf("✅ 已将你绑定为本 agent 在 `%s` 渠道的管理员，现在可以使用 `/yes`、`/new` 等命令。", msg.Channel)}
