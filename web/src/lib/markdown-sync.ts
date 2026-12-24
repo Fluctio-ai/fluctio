@@ -11,19 +11,38 @@
 // list marker (incl. task checkbox), quote marker, table row pipes.
 export const BLOCK_PREFIX_RE = /^(?:#{1,6}\s+|[-*+]\s+(?:\[[ xX]\]\s*)?|\d+[.)]\s+|>\s*|\|)/;
 
-// Inline markup that survives to the DOM only as rendered text: links/
-// images keep their label, emphasis/code-span marks drop out.
-export function stripMdMarkers(line: string): string {
-  let s = line
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/[*_~`]+/g, "")
-    .trim();
+// stripBlockPrefix peels block-level markdown markers (headings, bullets,
+// task checkboxes, quotes, table pipes) off one line while keeping inline
+// emphasis/code/links intact for a markdown renderer to parse.
+export function stripBlockPrefix(line: string): string {
+  let s = line.trim();
   let prev = "";
   while (s !== prev) {
     prev = s;
-    s = s.replace(BLOCK_PREFIX_RE, "");
+    s = s.replace(BLOCK_PREFIX_RE, "").replace(/^\[[~-]\]\s+/, "").trim();
   }
   return s;
+}
+
+// splitMarkdownTitle splits a markdown body at its first non-empty line:
+// that line is the subject for compact lists/chips, everything after it is
+// the detail rendered in previews.
+export function splitMarkdownTitle(content: string): { title: string; details: string } {
+  const lines = content.split(/\r?\n/);
+  const idx = lines.findIndex((l) => l.trim());
+  if (idx < 0) return { title: "", details: "" };
+  return {
+    title: stripBlockPrefix(lines[idx]),
+    details: lines.slice(idx + 1).join("\n").trim(),
+  };
+}
+
+// Inline markup that survives to the DOM only as rendered text: links/
+// images keep their label, emphasis/code-span marks drop out.
+export function stripMdMarkers(line: string): string {
+  return stripBlockPrefix(
+    line.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*_~`]+/g, ""),
+  );
 }
 
 // Alphanumeric runs only (CJK counts): whitespace/punctuation differences

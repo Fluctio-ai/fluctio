@@ -70,6 +70,7 @@ import {
 import { useAgentIdFromURL } from "@/hooks/use-agent-id";
 import { cn } from "@/lib/utils";
 import { dayKey, endOfToday, formatFullTime, formatListTime, pad2 } from "@/lib/time";
+import { splitMarkdownTitle } from "@/lib/markdown-sync";
 import { readCache, writeCache } from "@/lib/page-data-cache";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ConfirmDeleteDialog } from "@/components/confirm-delete-dialog";
@@ -77,9 +78,7 @@ import { KbRow, ListEmptyState } from "@/components/kb-row";
 import { usePaneResize, PaneDivider } from "@/components/pane-divider";
 import { MarkdownSplitEditor } from "@/components/markdown-split-editor";
 import { type Components } from "react-markdown";
-import remarkGfm from "remark-gfm";
-import remarkBreaks from "remark-breaks";
-import { DocMarkdown } from "@/components/doc-markdown";
+import { DocMarkdown, InlineMarkdown } from "@/components/doc-markdown";
 
 type Tab = "article" | "flash" | "todo" | "diary";
 
@@ -484,7 +483,7 @@ export function ArticleView({ notify }: { notify: (msg: string) => void }) {
                   key={src.id}
                   selected={selectedSource?.id === src.id}
                   onClick={() => handleSelectSource(src)}
-                  title={src.title}
+                  title={<InlineMarkdown text={src.title} />}
                   timeAt={src.updated_at}
                   description={
                     <span className="truncate">
@@ -1052,7 +1051,7 @@ export function FlashView({ notify }: { notify: (msg: string) => void }) {
                   key={f.src.id}
                   selected={f.src.id === selectedId}
                   onClick={() => select(f)}
-                  title={f.rowTitle}
+                  title={<InlineMarkdown text={f.rowTitle} />}
                   timeAt={f.src.created_at}
                   actions={
                     <>
@@ -1182,7 +1181,7 @@ export function FlashView({ notify }: { notify: (msg: string) => void }) {
 
       <ConfirmDeleteDialog
         open={deleteTarget !== null}
-        name={deleteTarget?.content ?? ""}
+        name={deleteTarget ? splitMarkdownTitle(deleteTarget.content).title : ""}
         onOpenChange={(o) => { if (!o) setDeleteTarget(null); }}
         onConfirm={async () => {
           if (!deleteTarget) return;
@@ -1749,7 +1748,7 @@ export function TodoView({ notify }: { notify: (msg: string) => void }) {
 
       <ConfirmDeleteDialog
         open={deleteTarget !== null}
-        name={deleteTarget?.content ?? ""}
+        name={deleteTarget ? splitMarkdownTitle(deleteTarget.content).title : ""}
         onOpenChange={(o) => { if (!o) setDeleteTarget(null); }}
         onConfirm={async () => {
           if (!deleteTarget) return;
@@ -1818,7 +1817,7 @@ function TodoCard({
     <div
       draggable
       tabIndex={0}
-      aria-label={`${content.slice(0, 40)} · ${t("knowledge.status_" + (src.status || "pending"))} · ${t("knowledge.move")}`}
+      aria-label={`${splitMarkdownTitle(content).title.slice(0, 40)} · ${t("knowledge.status_" + (src.status || "pending"))} · ${t("knowledge.move")}`}
       onKeyDown={(e) => {
         if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
         e.preventDefault();
@@ -1910,12 +1909,9 @@ function dueBounds() {
   return { now, eod, eodTomorrow, eodWeek };
 }
 
-// todoFirstLine pulls the first non-empty line out of a markdown todo body
-// for compact one-line chips/rows; heading hashes are stripped.
-function todoFirstLine(content: string): string {
-  const line = content.split("\n").find((l) => l.trim());
-  return (line ?? "").replace(/^#{1,6}\s*/, "").trim();
-}
+// TODO_TIP_CLASS turns the hover popup into a readable preview card so the
+// detail's markdown (lists, code, links) renders on a normal surface.
+const TODO_TIP_CLASS = "max-w-sm border border-border bg-popover p-3 text-popover-foreground shadow-md";
 
 // dayKey lives in lib/time.ts — the join key between todo timestamps and
 // calendar cells (calendar days, not instants).
@@ -2027,8 +2023,9 @@ function ganttBarStyle(s: TodoStatus): string {
 }
 
 // TodoRow is the compact row shared by the list view, the calendar's
-// undated strip and the day sheet: status color bar + wrapping title +
-// date span. Click opens the detail dialog.
+// undated strip and the day sheet: status color bar + the first line as
+// markdown subject (with a subtle icon when there is more detail) + date
+// span. Hover previews the full markdown detail; click opens the editor.
 function TodoRow({
   item,
   onOpen,
@@ -2042,37 +2039,49 @@ function TodoRow({
   const st = (item.src.status || "pending") as TodoStatus;
   const overdue = todoOverdue(item.src);
   const span = todoSpanText(item.src);
+  const { title, details } = splitMarkdownTitle(item.content);
   return (
-    <div
-      role="button"
-      tabIndex={0}
-      onClick={() => onOpen(item)}
-      onKeyDown={(e) => {
-        if (e.key !== "Enter" && e.key !== " ") return;
-        e.preventDefault();
-        onOpen(item);
-      }}
-      className="group flex cursor-pointer items-center gap-2.5 rounded-md border bg-background px-2.5 py-1.5 hover:border-primary/40 focus-visible:outline-2 focus-visible:outline-offset-2"
-    >
-      <span className={cn("h-7 w-1 shrink-0 rounded-full", statusBar(st))} />
-      <span className={cn("min-w-0 flex-1 break-words text-sm", st === "cancelled" && "line-through opacity-70")}>
-        {todoFirstLine(item.content)}
-      </span>
-      {span && (
-        <span className={cn("shrink-0 text-xs", overdue ? "font-medium text-destructive" : "text-muted-foreground")}>
-          {span}
-        </span>
-      )}
-      <CopyIconButton sizeClass="h-3 w-3" value={item.content} />
-      <button
-        type="button"
-        onClick={(e) => { e.stopPropagation(); onDelete(item.src.id); }}
-        aria-label={t("common.delete")}
-        className="shrink-0 text-muted-foreground opacity-0 hover:text-destructive focus-visible:opacity-100 group-hover:opacity-100"
-      >
-        <TrashIcon className="h-3 w-3" />
-      </button>
-    </div>
+    <Tooltip>
+      <TooltipTrigger
+        render={(props) => (
+          <div
+            {...props}
+            role="button"
+            tabIndex={0}
+            onClick={() => onOpen(item)}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter" && e.key !== " ") return;
+              e.preventDefault();
+              onOpen(item);
+            }}
+            className="group flex cursor-pointer items-center gap-2.5 rounded-md border bg-background px-2.5 py-1.5 hover:border-primary/40 focus-visible:outline-2 focus-visible:outline-offset-2"
+          >
+            <span className={cn("h-7 w-1 shrink-0 rounded-full", statusBar(st))} />
+            <span className={cn("flex min-w-0 flex-1 items-center gap-1.5 text-sm", st === "cancelled" && "line-through opacity-70")}>
+              <InlineMarkdown text={title} className="min-w-0 flex-1" />
+              {details && <AlignLeftIcon className="h-3 w-3 shrink-0 text-muted-foreground/70" aria-hidden />}
+            </span>
+            {span && (
+              <span className={cn("shrink-0 text-xs", overdue ? "font-medium text-destructive" : "text-muted-foreground")}>
+                {span}
+              </span>
+            )}
+            <CopyIconButton sizeClass="h-3 w-3" value={item.content} />
+            <button
+              type="button"
+              onClick={(e) => { e.stopPropagation(); onDelete(item.src.id); }}
+              aria-label={t("common.delete")}
+              className="shrink-0 text-muted-foreground opacity-0 hover:text-destructive focus-visible:opacity-100 group-hover:opacity-100"
+            >
+              <TrashIcon className="h-3 w-3" />
+            </button>
+          </div>
+        )}
+      />
+      <TooltipContent side="top" className={TODO_TIP_CLASS}>
+        <TodoTip item={item} />
+      </TooltipContent>
+    </Tooltip>
   );
 }
 
@@ -2103,6 +2112,7 @@ function TodoDetailDialog({
   // with the current body and flips the preview into a textarea.
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<string | null>(null);
+  const { title, details } = useMemo(() => splitMarkdownTitle(item?.content ?? ""), [item?.content]);
   if (!item) return null;
   const cur = (item.src.status || "pending") as TodoStatus;
   const origStart = item.src.start_at ? datetimeLocalValue(item.src.start_at) : "";
@@ -2122,8 +2132,12 @@ function TodoDetailDialog({
             autoFocus
           />
         ) : (
-          <div className="relative">
-            <DocMarkdown className="max-h-64 overflow-y-auto" text={item.content} />
+          <div className="relative space-y-2">
+            <InlineMarkdown
+              text={title}
+              className={cn("block pr-7 text-base font-semibold leading-snug", cur === "cancelled" && "line-through opacity-70")}
+            />
+            {details && <DocMarkdown muted className="max-h-48 overflow-y-auto" text={details} />}
             <button
               type="button"
               onClick={() => { setDraft(item.content); setEditing(true); }}
@@ -2523,7 +2537,7 @@ function TodoCalendar({
                               )}
                             >
                               {seg.showLabel ? (
-                                <span className="line-clamp-2 break-words">{todoFirstLine(seg.item.content)}</span>
+                                <InlineMarkdown text={splitMarkdownTitle(seg.item.content).title} className="line-clamp-2" />
                               ) : (
                                 <span className="line-clamp-2 break-words opacity-0">·</span>
                               )}
@@ -2531,8 +2545,8 @@ function TodoCalendar({
                             </button>
                           )}
                         />
-                        <TooltipContent side="bottom">
-                          <GanttTip item={seg.item} span={todoSpanText(seg.item.src)} />
+                        <TooltipContent side="bottom" className={TODO_TIP_CLASS}>
+                          <TodoTip item={seg.item} />
                         </TooltipContent>
                       </Tooltip>
                     );
@@ -2580,18 +2594,27 @@ function TodoCalendar({
   );
 }
 
-// GanttTip is the hover card shared by the gantt name cell, the gantt bar
-// and the calendar chips: the untruncated first-line title, the full span
+// TodoTip is the hover preview shared by the gantt name cell, the gantt bar,
+// the calendar chips and the list rows: the untruncated markdown subject,
+// the parsed markdown detail (everything after the first line), the full span
 // and the status — fixed-width surfaces truncate long titles, this is where
-// they read whole.
-function GanttTip({ item, span }: { item: FlashItem; span: string }) {
+// both the title and the detail read whole.
+function TodoTip({ item }: { item: FlashItem }) {
   const t = useT();
   const st = (item.src.status || "pending") as TodoStatus;
+  const span = todoSpanText(item.src);
+  const { title, details } = splitMarkdownTitle(item.content);
   return (
-    <div className="space-y-1 py-0.5 text-left">
-      <p className="font-medium">{todoFirstLine(item.content)}</p>
-      {span && <p className="opacity-80">{span}</p>}
-      <p className="opacity-80">{t("knowledge.status_" + st)}</p>
+    <div className="w-64 space-y-1 py-0.5 text-left">
+      <InlineMarkdown text={title} className="block text-sm font-medium leading-snug" />
+      {details && (
+        <DocMarkdown
+          text={details}
+          className="max-h-48 overflow-y-auto border-t border-border pt-1.5 text-xs prose-headings:mt-2 prose-headings:text-xs prose-p:my-1 prose-p:text-xs prose-li:text-xs"
+        />
+      )}
+      {span && <p className="text-xs opacity-70">{span}</p>}
+      <p className="text-xs opacity-70">{t("knowledge.status_" + st)}</p>
     </div>
   );
 }
@@ -2601,7 +2624,7 @@ function GanttTip({ item, span }: { item: FlashItem; span: string }) {
 // now-line on today) render behind the bar; left/width are 0..1 fractions of
 // the column area. nameW is the caller-owned name-column width (drag the
 // header resizer to change it). Both the name cell and the bar open the
-// GanttTip hover card with the untruncated title.
+// TodoTip hover card with the untruncated title.
 function GanttRow({
   item,
   left,
@@ -2625,8 +2648,8 @@ function GanttRow({
 }) {
   const st = (item.src.status || "pending") as TodoStatus;
   const overdue = todoOverdue(item.src);
-  const name = todoFirstLine(item.content);
-  const tip = <GanttTip item={item} span={todoSpanText(item.src)} />;
+  const name = splitMarkdownTitle(item.content).title;
+  const tip = <TodoTip item={item} />;
   return (
     <div className="flex border-b last:border-b-0 hover:bg-accent/30">
       <Tooltip>
@@ -2644,13 +2667,14 @@ function GanttRow({
               style={{ width: nameW }}
             >
               <span className={cn("size-1.5 shrink-0 rounded-full", statusBar(st))} />
-              <span className={cn("line-clamp-2 break-words", st === "cancelled" && "line-through opacity-70")}>
-                {name}
-              </span>
+              <InlineMarkdown
+                text={name}
+                className={cn("line-clamp-2", st === "cancelled" && "line-through opacity-70")}
+              />
             </button>
           )}
         />
-        <TooltipContent side="right">{tip}</TooltipContent>
+        <TooltipContent side="right" className={TODO_TIP_CLASS}>{tip}</TooltipContent>
       </Tooltip>
       <div className="relative flex-1 py-1">
         {ticks}
@@ -2678,7 +2702,7 @@ function GanttRow({
               </button>
             )}
           />
-          <TooltipContent side="top">{tip}</TooltipContent>
+          <TooltipContent side="top" className={TODO_TIP_CLASS}>{tip}</TooltipContent>
         </Tooltip>
       </div>
     </div>

@@ -9,6 +9,7 @@ import { type KBCard, deleteCard, getAgentConfig, listCards, reviewCard } from "
 import { useWikiTitle } from "@/hooks/use-wiki-title";
 import { useT } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { DocMarkdown } from "@/components/doc-markdown";
 
 // CardDeck — the swipe-deck review session (the reference screenshot's
 // stacked-card UX). Today's due cards render as a fanned pile; the front
@@ -359,10 +360,14 @@ export function CardDeck({
                 </div>
                 {flipped ? (
                   <div className="space-y-3">
-                    <p className="break-words text-sm text-muted-foreground">{card.question}</p>
-                    <div className="whitespace-pre-wrap break-words text-lg font-medium leading-relaxed">{card.answer}</div>
+                    <DocMarkdown muted className="break-words text-sm" text={card.question} />
+                    <DocMarkdown className="break-words text-lg font-medium leading-relaxed" text={card.answer} />
                     {card.source_excerpt && (
-                      <p className="border-l-2 border-border pl-3 text-xs text-muted-foreground">{card.source_excerpt}</p>
+                      <DocMarkdown
+                        muted
+                        className="break-words border-l-2 border-border pl-3 text-xs"
+                        text={card.source_excerpt}
+                      />
                     )}
                     {/* Source deep link — new tab so the review session
                         stays mounted underneath. Pointer handlers stop
@@ -395,7 +400,7 @@ export function CardDeck({
                     )}
                   </div>
                 ) : (
-                  <p className="break-words pt-2 text-xl font-medium leading-relaxed">{card.question}</p>
+                  <DocMarkdown className="break-words pt-2 text-xl font-medium leading-relaxed" text={card.question} />
                 )}
                 {!flipped && (
                   <p className="pt-6 text-xs text-muted-foreground">{t("cards.flipHint")}</p>

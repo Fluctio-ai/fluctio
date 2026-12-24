@@ -69,7 +69,8 @@ import {
   type KBNoteAttachment,
 } from "@/lib/api";
 import { readCache, writeCache } from "@/lib/page-data-cache";
-import { BLOCK_PREFIX_RE, stampRunAnchors } from "@/lib/markdown-sync";
+import { splitMarkdownTitle, stampRunAnchors, stripBlockPrefix, stripMdMarkers } from "@/lib/markdown-sync";
+import { InlineMarkdown } from "@/components/doc-markdown";
 import { ConfirmDeleteDialog } from "@/components/confirm-delete-dialog";
 import { KbRow, ListEmptyState } from "@/components/kb-row";
 import { cn } from "@/lib/utils";
@@ -151,19 +152,26 @@ function formatBytes(n: number): string {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
+// noteTitle is the row's primary line: explicit title, else the first
+// non-empty markdown line with block prefixes stripped (inline emphasis,
+// code and links are kept for InlineMarkdown to render).
 function noteTitle(n: KBNote, untitled: string): string {
-  return n.title || n.content_md.split("\n").map((l) => l.trim()).find(Boolean) || untitled;
+  return n.title || splitMarkdownTitle(n.content_md).title || untitled;
 }
 
 // noteSnippet is the row's gray-small second line: the body text after the
 // line that became the title (manual title → the body starts at line one;
-// derived title → skip the line already shown as the title). Leading block
-// markers (# / - / > / …) are stripped so the snippet reads as prose, not
-// raw markdown source.
+// derived title → skip the line already shown as the title). Code fences
+// (including whiteboard JSON) are dropped and block prefixes stripped;
+// capped at 160 chars, dropping trailing markup a hard cut can leave open.
 function noteSnippet(n: KBNote): string {
-  const strip = (l: string) => l.replace(BLOCK_PREFIX_RE, "").trim();
-  const lines = n.content_md.split("\n").map(strip).filter(Boolean);
-  return (n.title ? lines : lines.slice(1)).join(" ").slice(0, 80);
+  const lines = n.content_md
+    .replace(/```[\s\S]*?```/g, "")
+    .split("\n")
+    .map(stripBlockPrefix)
+    .filter(Boolean);
+  const text = (n.title ? lines : lines.slice(1)).join(" ");
+  return text.length > 160 ? text.slice(0, 160).replace(/[*_`~[\]]+$/, "") : text;
 }
 
 export function NotesView({ notify }: { notify: (msg: string) => void }) {
@@ -560,9 +568,9 @@ export function NotesView({ notify }: { notify: (msg: string) => void }) {
                   key={n.id}
                   selected={n.id === selectedId}
                   onClick={() => select(n)}
-                  title={title}
+                  title={<InlineMarkdown text={title} />}
                   timeAt={n.updated_at}
-                  description={snippet || undefined}
+                  description={snippet ? <InlineMarkdown text={snippet} className="min-w-0 truncate" /> : undefined}
                   actions={
                     <>
                       <button
@@ -820,7 +828,7 @@ export function NotesView({ notify }: { notify: (msg: string) => void }) {
 
       <ConfirmDeleteDialog
         open={deleteTarget !== null}
-        name={deleteTarget ? noteTitle(deleteTarget, t("knowledge.notes.untitled")) : ""}
+        name={deleteTarget ? stripMdMarkers(noteTitle(deleteTarget, t("knowledge.notes.untitled"))) : ""}
         onOpenChange={(o) => { if (!o) setDeleteTarget(null); }}
         onConfirm={confirmDeleteNote}
       />

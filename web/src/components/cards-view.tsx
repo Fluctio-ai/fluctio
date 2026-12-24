@@ -52,9 +52,10 @@ import { useWikiTitle } from "@/hooks/use-wiki-title";
 import { endOfToday, formatFullTime, formatListTime } from "@/lib/time";
 import { cn } from "@/lib/utils";
 import { readCache, writeCache } from "@/lib/page-data-cache";
+import { splitMarkdownTitle } from "@/lib/markdown-sync";
 import { ConfirmDeleteDialog } from "@/components/confirm-delete-dialog";
 import { KbRow, ListEmptyState } from "@/components/kb-row";
-import { DocMarkdown } from "@/components/doc-markdown";
+import { DocMarkdown, InlineMarkdown } from "@/components/doc-markdown";
 import { CardDeck, CardsReview } from "@/components/cards-review";
 import { usePaneResize, PaneDivider } from "@/components/pane-divider";
 
@@ -450,7 +451,7 @@ export function CardsView({ notify }: { notify: (msg: string) => void }) {
                     key={c.id}
                     selected={selected?.id === c.id}
                     onClick={() => openCard(c)}
-                    title={c.question}
+                    title={<InlineMarkdown text={splitMarkdownTitle(c.question).title} />}
                     titleClassName={c.status === "archived" ? "text-muted-foreground line-through" : undefined}
                     timeAt={c.due_at || c.created_at}
                     description={
