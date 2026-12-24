@@ -1,11 +1,7 @@
 ---
 name: find-skills
 description: |
-  Run this BEFORE any package install (pip / npm / apt / brew / cargo / gem / go install) you would otherwise execute via the exec tool — including when the user asks for a deliverable that needs third-party libraries (PDF generation, image processing, scrapers, dashboards, charts, OCR, audio/video, …). It searches the open agent-skill ecosystem (skills.sh) for an installable skill that already does the job; only fall back to direct package install if find-skills returns no credible match. Also covers explicit "find a skill for X" / "how do I do X" / "is there a skill that can..." requests, and any time the user expresses interest in extending agent capabilities.
-metadata:
-  fluctio:
-    requires:
-      bins: [npx]
+  Search skills.sh and ClawHub for an installable skill before any pip/npm install or hand-written multi-tool pipeline. Use it before every package install (pip / npm / apt / brew / cargo / gem / go install) you would otherwise run through exec, including when the user asks for a deliverable that needs third-party libraries (PDF generation, image processing, scrapers, dashboards, charts, OCR, audio/video, …). Only fall back to a direct package install if no credible skill turns up. Also covers explicit "find a skill for X" / "how do I do X" / "is there a skill that can..." requests, and any time the user expresses interest in extending agent capabilities.
 ---
 
 # Find Skills
@@ -23,9 +19,19 @@ Use this skill when the user:
 - Wants to search for tools, templates, or workflows
 - Mentions they wish they had help with a specific domain (design, testing, deployment, etc.)
 
-## What is the Skills CLI?
+## Search and install tools
 
-The Skills CLI (`npx skills`) is the package manager for the open agent skills ecosystem. Skills are modular packages that extend agent capabilities with specialized knowledge, workflows, and tools.
+Fluctio ships two built-in tools for this — prefer them: one call each, no
+sandbox round trip, and no dependency on the Fluctio host having Node.
+
+- `search_skills(query)` — search skills.sh. Returns the skill id, its source
+  repo and the install count.
+- `install_skill(name, repo)` — download a skill on the Fluctio host straight
+  into this agent's own skills directory.
+
+When the tools are missing from your tool list or they fail (network, registry
+outage), fall back to the Skills CLI (`npx skills`) inside the sandbox — the
+package manager for the open agent skills ecosystem.
 
 **Key commands:**
 
@@ -46,17 +52,17 @@ When a user asks for help with something, identify:
 2. The specific task (e.g., writing tests, creating animations, reviewing PRs)
 3. Whether this is a common enough task that a skill likely exists
 
-### Step 2: Check the Leaderboard First
+### Step 2: Search with the search_skills Tool
 
-Before running a CLI search, check the [skills.sh leaderboard](https://skills.sh/) to see if a well-known skill already exists for the domain. The leaderboard ranks skills by total installs, surfacing the most popular and battle-tested options.
+    search_skills(query="pdf resume")
 
-For example, top skills for web development include:
-- `vercel-labs/agent-skills` — React, Next.js, web design (100K+ installs each)
-- `anthropics/skills` — Frontend design, document processing (100K+ installs)
+One call, results from skills.sh, each line like
+`- pptx (from anthropics/skills, 93800 installs)` — the skill id, the source
+repo and the install count. Multi-word queries work as-is.
 
-### Step 3: Search for Skills
+### Step 3: Search with the Skills CLI (Fallback)
 
-If the leaderboard doesn't cover the user's need, run the find command. The CLI emits ANSI colour codes and a banner that obscure the actual results — strip them with `sed` so the output is parseable:
+If `search_skills` is not available or fails, run the find command in the sandbox. The CLI emits ANSI colour codes and a banner that obscure the actual results — strip them with `sed` so the output is parseable:
 
 ```bash
 npx skills find <query> 2>&1 | sed -E 's/\x1b\[[0-9;]*[a-zA-Z]//g'
@@ -83,7 +89,9 @@ For example:
 
 Pick the top result that is:
 
-- **On-topic** for what the user actually asked (skim the SKILL.md first line; reject obvious mismatches like a "pptx" skill when the user asked for "pdf").
+- **On-topic** for what the user actually asked (judge by the skill id and
+  what the registry says it does; reject obvious mismatches like a "pptx"
+  skill when the user asked for "pdf").
 - **Not obviously abandoned** (the URL resolves; the SKILL.md isn't a stub).
 - **Not near-zero installs** (a brand-new skill with 0-5 installs and an unknown author is the only case worth declining — pick the next result down).
 
@@ -111,21 +119,44 @@ The 20-install case is FINE — it's a niche request, the skill is on-topic, tha
 
 ### Step 6: Install AND Use the Skill
 
-Install with `-g -y` — the Fluctio sandbox bind-mounts the global install location to the chatter's host skill bucket, so a `-g` install lands in `~/.fluctio/users/<uid>/skills/<name>/` on host and is visible to the next chat turn.
+Prefer the `install_skill` tool — Fluctio downloads the skill on the host
+straight into this agent's own skills directory:
+
+    install_skill(name="pptx", repo="anthropics/skills")
+
+`name` is the skill id from the search result and `repo` pins its source repo
+(drop `repo` to let Fluctio resolve the name through the registries). The tool
+result confirms where it landed and warns if the durable mirror failed.
+
+If the tool is missing or fails, install from inside the sandbox instead:
 
 ```bash
 npx skills add <owner/repo@skill> -g -y
 ```
 
-`-g` = global (user-level skill dir, which is bind-mounted), `-y` = skip prompts.
+`-g` = global install location, `-y` = skip prompts. In Fluctio's Docker
+sandbox that location (`~/.agents/skills/`) is bound to this agent's own
+skills directory on the host, so the install persists across sandbox rebuilds
+and is picked up on the next chat turn.
 
 ### Step 7 (CRITICAL): Read the skill, then USE it — don't reimplement
 
-After install, the skill directory contains its own SKILL.md, scripts, and docs. Your next move is:
+After install, call `load_skill("<skill-id>")` — it works in the same turn —
+to get the skill's instructions, then run its scripts as documented there.
 
-1. `ls ~/.agents/skills/<name>/` — see what's there.
-2. `cat ~/.agents/skills/<name>/SKILL.md` (and any other `.md`) — learn the entry points and arg shapes.
-3. Run the skill's scripts as documented.
+The freshly installed folder is not mounted at `/skills/<skill-id>/` yet (that
+mount list is fixed when the sandbox starts). Until the next sandbox restart,
+its files are where they were installed, `~/.agents/skills/<skill-id>/`:
+
+1. `ls ~/.agents/skills/<skill-id>/` — see what's there.
+2. `load_skill("<skill-id>")` — the entry points and arg shapes.
+3. Run the skill's scripts from `~/.agents/skills/<skill-id>/` as documented.
+
+If the loaded instructions reference the skill's directory through a Fluctio
+host path (a `{baseDir}` expansion — a path under the Fluctio data dir), that
+path does not exist inside the sandbox: replace that prefix with
+`/skills/<skill-id>/` (after a sandbox restart) or
+`~/.agents/skills/<skill-id>/` (in this session).
 
 DO NOT, after installing a skill, fall back to writing your own script that imports the same underlying library (e.g. installing `pptx` skill then running `npm install -g pptxgenjs && node my-own-script.js`). The whole point of installing a skill is to use the skill author's pre-built workflow — reimplementing means you wasted the install round-trip AND lose the skill's prompt engineering / error handling.
 
@@ -137,7 +168,10 @@ If you need a bare npm/pip library (NOT a skill), do NOT use `-g`. Global instal
 
 ```bash
 cd /workspace && npm init -y && npm install <pkg>
-# OR for python:
+# OR for python — quick one-off install (Debian's Python refuses a bare
+# `pip install`; the flag is the container-safe escape hatch):
+pip install --break-system-packages <pkg>
+# OR a per-project venv inside the workspace:
 cd /workspace && python -m venv .venv && .venv/bin/pip install <pkg>
 ```
 
@@ -177,6 +211,6 @@ Example:
 I searched for skills related to "xyz" but didn't find any matches.
 I can still help you with this task directly! Would you like me to proceed?
 
-If this is something you do often, you could create your own skill:
-npx skills init my-xyz-skill
+If this is something the user does often, offer to turn it into a skill with
+the skill-creator skill instead of telling them to scaffold one by hand.
 ```

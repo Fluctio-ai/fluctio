@@ -1,40 +1,62 @@
 ---
 name: translation
-description: Translate text between languages. Use when the user asks to translate content, detect language, or work with multilingual text.
+description: Translate text between languages directly, preserving formatting, placeholders and tone. Use when the user asks to translate, localize, adapt copy for another market, or detect what language a text is in.
 metadata:
   fluctio:
     always: false
 ---
 
-# Translation Skill
+# Translation
 
-Translate text between languages using the exec tool with Python.
+Translate yourself — no tools needed. Don't call translation services or
+scripts from the sandbox: they are slower, unreachable from some networks, and
+lower quality than doing it yourself.
 
-## How to Translate
+## Before translating, pin down
 
-Use the `exec` tool to run a Python script that performs translation. Use the `deep-translator` library (pip install if needed).
+- **Target language and variant.** The user's request decides; otherwise
+  translate into the language they are writing in. Distinguish zh-CN vs
+  zh-TW, pt-BR vs pt-PT. If it genuinely can't be inferred, ask — but only
+  for short texts; for long ones state your choice and start.
+- **What must not change.** Code, commands, URLs, file paths, API names,
+  placeholders (`{name}`, `{{1}}`, `%s`), emoji and brand/product names stay
+  verbatim unless asked. If asked "what language is this", identify it and
+  stop — don't translate.
+- **Register and purpose.** A legal notice, a landing page, a chat message and
+  release notes translate differently. Match the formality of the source
+  unless the user asks for a specific tone.
 
-```python
-# Install if needed, then translate
-import subprocess
-subprocess.check_call(["pip", "install", "-q", "deep-translator"])
+## Preserve the structure
 
-from deep_translator import GoogleTranslator
+- Keep the same paragraph, line, list, table and heading layout, so the
+  translation can drop into the same template.
+- Translate markdown structure, not markdown syntax — bold/links/tables stay
+  intact.
+- Code blocks stay as code. Translate only comments or user-facing strings
+  inside them when the user asks for it.
 
-text = "YOUR_TEXT_HERE"
-source = "auto"  # auto-detect source language
-target = "en"    # target language code
+## Terminology
 
-result = GoogleTranslator(source=source, target=target).translate(text)
-print(result)
-```
+- Keep technical terms the target readers would expect in the original
+  (API, Kubernetes, OAuth), or give the translation once with the original in
+  parentheses on first use when it aids clarity.
+- Stay consistent: pick one rendering per term and use it everywhere; a
+  glossary the user provides overrides your choices.
+- Honor the user's stated preferences from earlier conversation or memory.
 
-## Language Codes
-Common codes: en (English), zh-CN (Chinese Simplified), zh-TW (Chinese Traditional), ja (Japanese), ko (Korean), fr (French), de (German), es (Spanish), pt (Portuguese), ru (Russian), ar (Arabic), hi (Hindi)
+## Long texts
 
-## Guidelines
-- Auto-detect source language when not specified
-- Default target is English unless the user specifies otherwise
-- For long texts, split into chunks if needed (max ~5000 chars per request)
-- Always show both original and translated text
-- If the user asks "what language is this", detect and report without translating
+- Translate the whole thing in order; don't summarize, don't skip sections,
+  don't stop to ask whether to continue.
+- If one reply can't hold it all, deliver the completed part, say where you
+  stopped, and continue on the user's "continue".
+- For a bilingual view (asked explicitly, or language-learning), alternate
+  original and translation paragraph by paragraph; otherwise give only the
+  translation.
+
+## Quality pass
+
+Before answering, re-read against the source for: dropped sentences, flipped
+negation, numbers/units/dates, and names. When a term is genuinely ambiguous,
+translate with your best reading and note the ambiguity in one short line
+after the translation — don't interrupt with questions mid-translation.
