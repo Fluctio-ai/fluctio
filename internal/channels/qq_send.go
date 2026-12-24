@@ -355,7 +355,7 @@ func flattenButtonLabels(rows [][]bus.OutboundButton) []string {
 // markdown message bodies), otherwise msg_type=0 with downgraded
 // markdown.
 func (q *QQChannel) buildTextBody(msg bus.OutboundMessage) ([]byte, error) {
-	seq := qqNextMsgSeq()
+	seq := qqMsgSeqForPart(msg.ReplyToMsgID, msg.Text, msg.PartIndex)
 	if q.useMarkdown || len(msg.Buttons) > 0 {
 		body := qqTextRequestBody{
 			MsgType: qqMsgTypeMarkdown,
@@ -393,7 +393,7 @@ func (q *QQChannel) buildTextBody(msg bus.OutboundMessage) ([]byte, error) {
 func (q *QQChannel) sendMedia(ctx context.Context, scope, openid string, msg bus.OutboundMessage) error {
 	textAttached := false
 	var firstErr error
-	for _, item := range msg.MediaItems {
+	for i, item := range msg.MediaItems {
 		fileInfo, err := q.uploadMediaBase64(ctx, scope, openid, item)
 		if err != nil {
 			slog.Warn("qq media upload failed — skipping item",
@@ -409,7 +409,7 @@ func (q *QQChannel) sendMedia(ctx context.Context, scope, openid string, msg bus
 
 		body := qqMediaRequestBody{
 			MsgType: qqMsgTypeMedia,
-			MsgSeq:  qqNextMsgSeq(),
+			MsgSeq:  qqMsgSeqForPart(msg.ReplyToMsgID, fmt.Sprintf("%s#%d", msg.Text, i), msg.PartIndex),
 			MsgID:   msg.ReplyToMsgID,
 			Media: &qqMediaField{
 				FileInfo: fileInfo,
@@ -477,9 +477,9 @@ func (q *QQChannel) uploadMediaBase64(ctx context.Context, scope, openid string,
 	}
 
 	bodyReq := qqFileUploadRequest{
-		FileType:     fileType,
-		SrvSendMsg:   false,
-		FileData:     base64.StdEncoding.EncodeToString(item.Bytes),
+		FileType:   fileType,
+		SrvSendMsg: false,
+		FileData:   base64.StdEncoding.EncodeToString(item.Bytes),
 	}
 	if fileType == qqFileTypeFile && item.Filename != "" {
 		bodyReq.FileName = item.Filename
@@ -586,6 +586,22 @@ func qqNextMsgSeq() int {
 	tsLow := int(time.Now().UnixMilli() % 1_0000_0000) // lower 32 bits of ms
 	rnd := rand.Intn(qqMsgSeqMod)
 	return (tsLow ^ rnd) % qqMsgSeqMod
+}
+
+// qqMsgSeqForPart derives a deterministic msg_seq for passive replies
+// (msg_id set) so controller retries reuse the same msg_id+msg_seq pair
+// and QQ deduplicates instead of delivering duplicates. Active sends
+// (no msg_id) keep the time+random generator.
+func qqMsgSeqForPart(msgID, content string, partIndex int) int {
+	if msgID == "" {
+		return qqNextMsgSeq()
+	}
+	h := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%d\x00%s", msgID, partIndex, content)))
+	v := int(h[0])<<24 | int(h[1])<<16 | int(h[2])<<8 | int(h[3])
+	if v < 0 {
+		v = -v
+	}
+	return v % qqMsgSeqMod
 }
 
 // ---------------------------------------------------------------------------
@@ -785,14 +801,41 @@ func (q *QQChannel) doREST(ctx context.Context, method, endpoint string, body []
 	return do(ctx, q.appID, q.appSecret, q.httpClient, method, endpoint, body)
 }
 
+// qqSendError carries the HTTP status and QQ business error code so the
+// outbound controller can classify rate limits / length errors. Error()
+// keeps the original human-readable message.
+type qqSendError struct {
+	Status int
+	Code   int
+	msg    string
+}
+
+func (e *qqSendError) Error() string { return e.msg }
+
 // qqBuildSendError turns a non-2xx response into a descriptive error.
 // Contract §6.9: HTML bodies must surface a friendly message rather
 // than a raw HTML dump.
 func qqBuildSendError(status int, body []byte) error {
 	if qqIsHTMLResponse(nil, body) {
-		return fmt.Errorf("qq send: gateway returned HTML (status %d) — likely 502/503/504/429", status)
+		return &qqSendError{
+			Status: status,
+			msg:    fmt.Sprintf("qq send: gateway returned HTML (status %d) — likely 502/503/504/429", status),
+		}
 	}
-	return fmt.Errorf("qq send: HTTP %d: %s", status, qqSnippet(body))
+	var parsed struct {
+		Code    int `json:"code"`
+		ErrCode int `json:"err_code"`
+	}
+	_ = json.Unmarshal(body, &parsed)
+	code := parsed.Code
+	if code == 0 {
+		code = parsed.ErrCode
+	}
+	return &qqSendError{
+		Status: status,
+		Code:   code,
+		msg:    fmt.Sprintf("qq send: HTTP %d: %s", status, qqSnippet(body)),
+	}
 }
 
 // qqSnippet trims a response body for error/log messages. Caps at 256
@@ -842,9 +885,9 @@ type qqKeyboardRow struct {
 }
 
 type qqKeyboardButton struct {
-	ID         string               `json:"id"`
-	RenderData qqButtonRenderData  `json:"render_data"`
-	Action     qqButtonAction      `json:"action"`
+	ID         string             `json:"id"`
+	RenderData qqButtonRenderData `json:"render_data"`
+	Action     qqButtonAction     `json:"action"`
 }
 
 type qqButtonRenderData struct {
@@ -854,9 +897,9 @@ type qqButtonRenderData struct {
 }
 
 type qqButtonAction struct {
-	Type       int                 `json:"type"`
-	Data       string              `json:"data"`
-	Permission qqButtonPermission  `json:"permission"`
+	Type       int                `json:"type"`
+	Data       string             `json:"data"`
+	Permission qqButtonPermission `json:"permission"`
 }
 
 type qqButtonPermission struct {
@@ -905,14 +948,14 @@ type qqMediaField struct {
 // msg_seq is required but its value is irrelevant — QQ uses it only
 // for idempotency on actual sends.
 type qqTypingRequestBody struct {
-	MsgType     int               `json:"msg_type"`
-	MsgSeq      int               `json:"msg_seq"`
-	MsgID       string            `json:"msg_id,omitempty"`
+	MsgType     int                 `json:"msg_type"`
+	MsgSeq      int                 `json:"msg_seq"`
+	MsgID       string              `json:"msg_id,omitempty"`
 	InputNotify *qqInputNotifyField `json:"input_notify,omitempty"`
 }
 
 type qqInputNotifyField struct {
-	InputType  int `json:"input_type"`
+	InputType   int `json:"input_type"`
 	InputSecond int `json:"input_second"`
 }
 

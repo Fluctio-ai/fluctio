@@ -295,6 +295,17 @@ func (l *Feishu) sendPlainTextMessage(tok, chatID, text string) error {
 	return l.doSend(tok, payload)
 }
 
+// feishuAPIError carries the HTTP status / Feishu business code so the
+// outbound controller can identify rate-limit errors (230020 / 429).
+type feishuAPIError struct {
+	Status     int
+	Code       int
+	RetryAfter time.Duration
+	msg        string
+}
+
+func (e *feishuAPIError) Error() string { return e.msg }
+
 // doSend posts a message payload to Feishu's send API.
 func (l *Feishu) doSend(tok string, payload map[string]string) error {
 	body, err := json.Marshal(payload)
@@ -314,9 +325,14 @@ func (l *Feishu) doSend(tok string, payload map[string]string) error {
 		return fmt.Errorf("feishu send: %w", err)
 	}
 	defer resp.Body.Close()
+	retryAfter := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
 	respBody, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("feishu send HTTP %d: %s", resp.StatusCode, string(respBody))
+		return &feishuAPIError{
+			Status:     resp.StatusCode,
+			RetryAfter: retryAfter,
+			msg:        fmt.Sprintf("feishu send HTTP %d: %s", resp.StatusCode, string(respBody)),
+		}
 	}
 	var apiResp struct {
 		Code int    `json:"code"`
@@ -326,7 +342,12 @@ func (l *Feishu) doSend(tok string, payload map[string]string) error {
 		return fmt.Errorf("feishu send parse: %w", err)
 	}
 	if apiResp.Code != 0 {
-		return fmt.Errorf("feishu send: code=%d msg=%s", apiResp.Code, apiResp.Msg)
+		return &feishuAPIError{
+			Status:     resp.StatusCode,
+			Code:       apiResp.Code,
+			RetryAfter: retryAfter,
+			msg:        fmt.Sprintf("feishu send: code=%d msg=%s", apiResp.Code, apiResp.Msg),
+		}
 	}
 	return nil
 }

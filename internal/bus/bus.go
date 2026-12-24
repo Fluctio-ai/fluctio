@@ -240,6 +240,11 @@ type OutboundMessage struct {
 	// default) — see internal/agent/loop.go. Harmless on non-WeChat
 	// channels: they ignore the field.
 	AllowSplit bool
+	// PartIndex is the 1-based ordinal of this message among the parts
+	// produced by the outbound send controller for one logical reply.
+	// Channels that need idempotent retries (e.g. QQ msg_id+msg_seq
+	// deduplication) derive a stable sequence from it.
+	PartIndex int
 }
 
 // MessageBus is an async message queue. By default it is backed by Go
@@ -347,7 +352,7 @@ func (b *MessageBus) Start(ctx context.Context) error {
 }
 
 type redisBridge struct {
-	client streamClient
+	client         streamClient
 	prefix         string
 	group          string
 	consumer       string
@@ -399,8 +404,8 @@ func (r *redisBridge) start(ctx context.Context) error {
 // xaddRetries retries with exponential backoff (xaddBackoff * 2^i).
 // Failures beyond that spool to the disk outbox — see outbox.go.
 const (
-	xaddRetries     = 3
-	xaddBackoff     = 200 * time.Millisecond
+	xaddRetries       = 3
+	xaddBackoff       = 200 * time.Millisecond
 	defaultClaimEvery = 12
 	// outboxReplayEvery paces the background replay loop; the first run
 	// happens immediately at bridge start (Redis was just reachable

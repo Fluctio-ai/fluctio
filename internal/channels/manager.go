@@ -52,6 +52,11 @@ type Manager struct {
 	// bus.Outbound, so a second reader would split the stream at random.
 	// Guarded by mu.
 	outboundObserver func(bus.OutboundMessage)
+	// sendPolicies holds per-channel overrides of PolicyFor. Guarded by mu.
+	sendPolicies map[string]SendPolicy
+	// sendCtrl pauses/splits/retries IM outbound traffic per account.
+	// Created by Start; nil before Start. Guarded by mu.
+	sendCtrl *sendController
 }
 
 // SetOutboundObserver installs a per-message callback invoked after
@@ -79,14 +84,37 @@ func NewManagerWithLeaser(mb *bus.MessageBus, leaser Leaser, holderID string) *M
 		leaser = NopLeaser{}
 	}
 	return &Manager{
-		channels:  make(map[string]Channel),
-		singleton: make(map[string]struct{}),
-		tgTokens:  make(map[string]struct{}),
-		cancels:   make(map[string]context.CancelFunc),
-		bus:       mb,
-		leaser:    leaser,
-		holderID:  holderID,
+		channels:     make(map[string]Channel),
+		singleton:    make(map[string]struct{}),
+		tgTokens:     make(map[string]struct{}),
+		cancels:      make(map[string]context.CancelFunc),
+		sendPolicies: make(map[string]SendPolicy),
+		bus:          mb,
+		leaser:       leaser,
+		holderID:     holderID,
 	}
+}
+
+// SetSendPolicy overrides the outbound send policy for one channel.
+// Unknown fields left at zero mean "unlimited / no retry" for that
+// field, so callers typically start from PolicyFor(channel) and tweak.
+func (m *Manager) SetSendPolicy(channel string, p SendPolicy) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p.Channel = channel
+	m.sendPolicies[channel] = p
+}
+
+func (m *Manager) sendPolicyFor(channel string) SendPolicy {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.sendPolicyForLocked(channel)
+}
+
+func (m *Manager) channelByKey(key string) Channel {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.channels[key]
 }
 
 // ClaimTelegramToken returns true if the caller is the first to claim
@@ -254,6 +282,8 @@ func (m *Manager) Start(ctx context.Context) {
 	}
 	leaser := m.leaser
 	holderID := m.holderID
+	ctrl := newSendController(ctx, m.channelByKey, m.sendPolicyFor, nil)
+	m.sendCtrl = ctrl
 	m.mu.Unlock()
 
 	var wg sync.WaitGroup
@@ -330,11 +360,16 @@ func (m *Manager) routeOutbound(ctx context.Context) {
 			}
 			m.mu.Lock()
 			observer := m.outboundObserver
+			ctrl := m.sendCtrl
 			m.mu.Unlock()
 			if observer != nil {
 				observer(msg)
 			}
-			m.dispatchOutbound(ch, msg, key)
+			if msg.Channel == "web" || msg.Channel == "api" || ctrl == nil {
+				m.dispatchOutbound(ch, msg, key)
+				continue
+			}
+			ctrl.Submit(ctx, key, msg)
 		}
 	}
 }
@@ -356,21 +391,7 @@ func (m *Manager) routeOutbound(ctx context.Context) {
 // Sequential dispatch is guaranteed by routeOutbound's single-goroutine
 // design — chunks arrive in order at the adapter.
 func (m *Manager) dispatchOutbound(ch Channel, msg bus.OutboundMessage, key string) {
-	hasMarker := strings.Contains(msg.Text, SplitMessageMarker)
-	if !hasMarker {
-		if err := ch.SendMessage(msg); err != nil {
-			slog.Error("send message failed", "key", key, "error", err)
-		}
-		return
-	}
-	if !msg.AllowSplit {
-		msg.Text = strings.ReplaceAll(msg.Text, SplitMessageMarker, "\n")
-		if err := ch.SendMessage(msg); err != nil {
-			slog.Error("send message failed", "key", key, "error", err)
-		}
-		return
-	}
-	chunks := SplitOutboundText(msg.Text)
+	chunks := splitOutboundTexts(msg.Text, msg.AllowSplit, TextLimit{})
 	for i, chunk := range chunks {
 		out := msg
 		out.Text = chunk
