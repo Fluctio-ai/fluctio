@@ -1364,7 +1364,14 @@ export function BookmarkView({ notify }: { notify: (msg: string) => void }) {
                   </div>
                 </div>
                 {b.content && expanded[b.id] && (
-                  <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-all rounded bg-muted/40 p-2 text-xs">{b.content}</pre>
+                  // Saved page bodies are markdown now (same as articles),
+                  // so render instead of dumping raw source. muted keeps
+                  // the peek secondary to the bookmark row.
+                  <DocMarkdown
+                    text={b.content}
+                    muted
+                    className="mt-2 max-h-80 overflow-auto rounded bg-muted/40 p-2"
+                  />
                 )}
               </div>
             ))

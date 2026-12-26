@@ -32,7 +32,7 @@ import {
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkBreaks from "remark-breaks";
-import { DOC_PROSE_CLASS } from "@/components/doc-markdown";
+import { DOC_MD_COMPONENTS, DOC_PROSE_CLASS } from "@/components/doc-markdown";
 import { ExternalAnchor } from "@/components/markdown-link";
 import {
   type WikiPage,
@@ -584,6 +584,7 @@ export default function WikiPage() {
                 <ReactMarkdown
                   remarkPlugins={[remarkGfm, remarkBreaks]}
                   components={{
+                    ...DOC_MD_COMPONENTS,
                     a: (props) => {
                       const { href, children } = props;
                       if (href && href.startsWith("/wiki-link/")) {

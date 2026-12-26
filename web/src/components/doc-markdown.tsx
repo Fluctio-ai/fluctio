@@ -20,6 +20,21 @@ export const DOC_PROSE_CLASS =
 // renders (memoized callers below then skip re-parsing unchanged text).
 const MD_PLUGINS = [remarkGfm, remarkBreaks];
 
+// Remote images in ingested pages (WeChat's mmbiz CDN most notably) are
+// hotlink-protected: the host rejects requests that carry a foreign Referer
+// but serves no-Referer ones, so the reader withholds it. Lazy so a long
+// article only fetches what actually scrolls into view.
+const DocImage: Components["img"] = ({ src, alt }) => (
+  // eslint-disable-next-line @next/next/no-img-element
+  <img src={src} alt={alt ?? ""} loading="lazy" referrerPolicy="no-referrer" />
+);
+
+// Shared component overrides for every KB reading surface. DocMarkdown
+// merges these under caller overrides; the wiki page spreads them under its
+// wiki-link renderer, so a rule added here (img hotlink handling today)
+// reaches both without per-surface copying.
+export const DOC_MD_COMPONENTS: Components = { img: DocImage };
+
 // Plain document render — markdown in, styled prose out. Callers can pass
 // react-markdown components overrides (the article view demotes 来源
 // headings); heavier customization (the wiki's wiki-link anchors) still
@@ -46,7 +61,7 @@ export const DocMarkdown = memo(function DocMarkdown({
         className,
       )}
     >
-      <ReactMarkdown remarkPlugins={MD_PLUGINS} components={components}>
+      <ReactMarkdown remarkPlugins={MD_PLUGINS} components={{ ...DOC_MD_COMPONENTS, ...components }}>
         {text}
       </ReactMarkdown>
     </div>
