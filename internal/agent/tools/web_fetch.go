@@ -34,7 +34,7 @@ func init() {
 	// Register will be called from registerWebFetch
 }
 
-const webFetchDescription = "Fetch a single known URL and return its plain text. " +
+const webFetchDescription = "Fetch a single known URL and return its page content as markdown. " +
 	"Use this only after you already know the exact target page URL. " +
 	"If the user's message itself contains a URL or bare domain " +
 	"(e.g. 'idoubi.ai', 'https://example.com/cv'), fetch THAT URL " +
@@ -209,8 +209,17 @@ func webFetchTool(ctx context.Context, r *Registry, rawArgs json.RawMessage) (st
 		return "", fmt.Errorf("read body: %w", err)
 	}
 
-	// Strip HTML tags, using site-specific article extraction when needed.
-	text := webfetchprovider.HTMLToText(args.URL, string(body))
+	// Extract the readable region as markdown — the same output shape the
+	// provider chain returns (jina/firecrawl/deepseek are all markdown).
+	// The quality gate flags chrome-dominated results so the model isn't
+	// handed nav junk dressed up as the article.
+	text, trusted := webfetchprovider.HTMLToMarkdown(args.URL, string(body))
+	if !trusted && strings.TrimSpace(text) != "" {
+		text += "\n\n[note: " + webfetchprovider.UntrustedNote + "]"
+	}
+	if strings.TrimSpace(text) == "" {
+		return "", fmt.Errorf("page returned no readable text")
+	}
 
 	// Truncate to max length (UTF-8 safe: back up to a valid rune boundary).
 	if len(text) > maxLen {

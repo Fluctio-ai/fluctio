@@ -102,55 +102,27 @@ func FetchReadLimit(rawURL string, maxLen int) int64 {
 	return int64(min(maxLen*3, webfetchMaxLengthCap*3))
 }
 
-func HTMLToText(rawURL, htmlBody string) string {
-	if isWeChatArticle(rawURL) {
-		if article := extractElementByID(htmlBody, "js_content"); article != "" {
-			return stripHTML(article)
-		}
-	}
-	return stripHTML(htmlBody)
-}
+// extractElementByID returns the outer HTML of the first element with the
+// given id, matched with balanced-tag scanning. Used for site-specific
+// article nodes (WeChat's #js_content) that readability scores poorly.
+var (
+	htmlTagRe       = regexp.MustCompile(`<[^>]*>`)
+	blockLevelTagRe = regexp.MustCompile(`(?is)</?(?:p|div|section|article|aside|header|footer|nav|main|figure|figcaption|blockquote|pre|li|ul|ol|dl|dd|dt|tr|table|thead|tbody|tfoot|td|th|caption|h[1-6]|br|hr)\b[^>]*>`)
+	scriptTagRe     = regexp.MustCompile(`(?is)<script[^>]*>.*?</script>`)
+	styleTagRe      = regexp.MustCompile(`(?is)<style[^>]*>.*?</style>`)
+	spaceRunRe      = regexp.MustCompile(`[ \t\r\f]+`)
+	lineEdgeRe      = regexp.MustCompile(` ?\n ?`)
+	blankRunRe      = regexp.MustCompile(`\n{3,}`)
+)
 
-func extractElementByID(htmlBody, id string) string {
-	re := regexp.MustCompile(`(?is)<([a-z0-9]+)\b[^>]*\bid\s*=\s*['"]` + regexp.QuoteMeta(id) + `['"][^>]*>`)
-	loc := re.FindStringSubmatchIndex(htmlBody)
-	if loc == nil {
-		return ""
-	}
-	tagName := strings.ToLower(htmlBody[loc[2]:loc[3]])
-	start := loc[0]
-	searchFrom := loc[1]
-	tagRe := regexp.MustCompile(`(?is)<\s*(/?)\s*` + regexp.QuoteMeta(tagName) + `\b[^>]*>`)
-	depth := 1
-	for _, m := range tagRe.FindAllStringSubmatchIndex(htmlBody[searchFrom:], -1) {
-		tagStart := searchFrom + m[0]
-		tagEnd := searchFrom + m[1]
-		closing := m[2] >= 0 && htmlBody[searchFrom+m[2]:searchFrom+m[3]] == "/"
-		selfClosing := strings.HasSuffix(strings.TrimSpace(htmlBody[tagStart:tagEnd]), "/>")
-		if closing {
-			depth--
-			if depth == 0 {
-				return htmlBody[start:tagEnd]
-			}
-			continue
-		}
-		if !selfClosing {
-			depth++
-		}
-	}
-	return ""
-}
-
-var htmlTagRe = regexp.MustCompile(`<[^>]*>`)
-
-// stripHTML removes script/style blocks, drops remaining HTML tags, and
-// collapses whitespace. Mirrors the helper that lived in the agent's
-// web_fetch tool so the Direct provider produces identical output.
+// stripHTML removes script/style blocks, turns block-level tags into newlines
+// so paragraph structure survives, drops remaining HTML tags, and collapses
+// whitespace. Mirrors the helper that lived in the agent's web_fetch tool so
+// the Direct provider produces identical output.
 func stripHTML(html string) string {
-	scriptRe := regexp.MustCompile(`(?is)<script[^>]*>.*?</script>`)
-	html = scriptRe.ReplaceAllString(html, "")
-	styleRe := regexp.MustCompile(`(?is)<style[^>]*>.*?</style>`)
-	html = styleRe.ReplaceAllString(html, "")
+	html = scriptTagRe.ReplaceAllString(html, "")
+	html = styleTagRe.ReplaceAllString(html, "")
+	html = blockLevelTagRe.ReplaceAllString(html, "\n")
 
 	text := htmlTagRe.ReplaceAllString(html, " ")
 
@@ -162,10 +134,12 @@ func stripHTML(html string) string {
 	text = strings.ReplaceAll(text, "&nbsp;", " ")
 	text = stdhtml.UnescapeString(text)
 
-	spaceRe := regexp.MustCompile(`[ \t]+`)
-	text = spaceRe.ReplaceAllString(text, " ")
-	nlRe := regexp.MustCompile(`\n{3,}`)
-	text = nlRe.ReplaceAllString(text, "\n\n")
+	text = spaceRunRe.ReplaceAllString(text, " ")
+	// Line-edge spaces around newlines are what block-tag noise leaves
+	// behind (" \n \n "); collapsing them keeps the max_length window from
+	// filling with whitespace storms.
+	text = lineEdgeRe.ReplaceAllString(text, "\n")
+	text = blankRunRe.ReplaceAllString(text, "\n\n")
 
 	return strings.TrimSpace(text)
 }

@@ -1,12 +1,10 @@
 package kb
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"io"
 	"net/http"
 	"net/url"
@@ -17,7 +15,7 @@ import (
 
 	"github.com/fluctio-ai/fluctio/internal/agent/tools"
 	"github.com/fluctio-ai/fluctio/internal/httpclient"
-	"github.com/go-shiori/go-readability"
+	"github.com/fluctio-ai/fluctio/internal/toolproviders/webfetch"
 )
 
 func RegisterKBTools(r *tools.Registry, store *KBStore, agentID string, sourceRatioFn func() float64, thresholdFn func() float64, insightInvoker InsightInvoker, insightModel string, insightMaxTokens int) {
@@ -300,7 +298,7 @@ func registerKBIngestURL(r *tools.Registry, store *KBStore, agentID string) {
 		if scheme := strings.ToLower(u.Scheme); scheme != "http" && scheme != "https" {
 			return "", fmt.Errorf("scheme %q not allowed; use http or https", u.Scheme)
 		}
-		title, content, err := FetchURLContent(ctx, args.URL)
+		title, content, trusted, err := FetchURLArticle(ctx, args.URL)
 		if err != nil {
 			return "", fmt.Errorf("fetch url: %w", err)
 		}
@@ -326,7 +324,7 @@ func registerKBIngestURL(r *tools.Registry, store *KBStore, agentID string) {
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("Ingested URL into knowledge base: source_id=%s (%d chars, title=%q)", id, len(content), title), nil
+		return fmt.Sprintf("Ingested URL into knowledge base: source_id=%s (%d chars, title=%q)", id, len(content), title) + untrustedNote(trusted), nil
 	})
 }
 
@@ -696,7 +694,7 @@ func registerKBBookmark(r *tools.Registry, store *KBStore, agentID string) {
 		if scheme := strings.ToLower(u.Scheme); scheme != "http" && scheme != "https" {
 			return "", fmt.Errorf("scheme %q not allowed; use http or https", u.Scheme)
 		}
-		fetchedTitle, content, ferr := FetchURLContent(ctx, args.URL)
+		fetchedTitle, content, trusted, ferr := FetchURLArticle(ctx, args.URL)
 		title := args.Title
 		if title == "" {
 			title = fetchedTitle
@@ -715,7 +713,7 @@ func registerKBBookmark(r *tools.Registry, store *KBStore, agentID string) {
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("Saved bookmark (bookmark_id=%s, %d chars fetched, title=%q).", id, len(content), title), nil
+		return fmt.Sprintf("Saved bookmark (bookmark_id=%s, %d chars fetched, title=%q).", id, len(content), title) + untrustedNote(trusted), nil
 	})
 }
 
@@ -767,18 +765,9 @@ func registerKBGenerateInsights(r *tools.Registry, store *KBStore, agentID strin
 
 var htmlTagRe = regexp.MustCompile(`<[^>]*>`)
 
-// Regexps used by stripHTMLToText (the legacy fallback when readability
-// extraction yields nothing) and the <title> fallback. Package-level so each
-// call doesn't recompile.
-var (
-	pageTitleRe     = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
-	scriptTagRe     = regexp.MustCompile(`(?is)<script[^>]*>.*?</script>`)
-	styleTagRe      = regexp.MustCompile(`(?is)<style[^>]*>.*?</style>`)
-	blockLevelTagRe = regexp.MustCompile(`(?is)</?(p|div|section|article|aside|header|footer|nav|main|figure|figcaption|blockquote|pre|li|ul|ol|dl|dd|dt|tr|table|thead|tbody|tfoot|td|th|caption|h[1-6]|br|hr)\b[^>]*>`)
-	spaceRunRe      = regexp.MustCompile(`[ \t\r\f]+`)
-	lineEdgeSpaceRe = regexp.MustCompile(` ?\n ?`)
-	newlineRunRe    = regexp.MustCompile(`\n{3,}`)
-)
+// pageTitleRe backs the <title> fallback when readability's title inference
+// comes up empty.
+var pageTitleRe = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
 // kbFetchClient applies the shared SSRF dial guards — URL ingestion /
 // bookmark fetches take chatter- or LLM-supplied URLs, so loopback,
@@ -786,20 +775,36 @@ var (
 // every redirect hop re-validates. See internal/httpclient/safefetch.go.
 var kbFetchClient = httpclient.SafeClient(30 * time.Second)
 
+// FetchURLContent fetches a URL and returns its title plus the readable body
+// as markdown, through the same extraction the web_fetch tool uses
+// (webfetch.ExtractArticle: readability → markdown, WeChat #js_content
+// special case, quality gate). Callers that need to know when the extraction
+// fell back to raw page text use FetchURLArticle.
 func FetchURLContent(ctx context.Context, rawURL string) (title, body string, err error) {
+	title, body, _, err = FetchURLArticle(ctx, rawURL)
+	return title, body, err
+}
+
+// FetchURLArticle is FetchURLContent plus the extraction's quality verdict:
+// trusted=false means the page's main content could not be isolated (JS-
+// rendered, login-walled or non-article page) and body is raw page text that
+// may be mostly navigation/boilerplate. There is no fallback fetcher on this
+// path — the text is stored either way — so tools that report back to the
+// agent use the flag to warn instead of presenting it as the article.
+func FetchURLArticle(ctx context.Context, rawURL string) (title, body string, trusted bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 
 	resp, err := kbFetchClient.Do(req)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", "", fmt.Errorf("HTTP %d", resp.StatusCode)
+		return "", "", false, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
 	// readability scores candidate containers across the whole document, so
@@ -807,22 +812,12 @@ func FetchURLContent(ctx context.Context, rawURL string) (title, body string, er
 	// and broke extraction. 2 MB is plenty for any text article.
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 
-	pageURL, err := url.Parse(rawURL)
-	if err != nil {
-		return "", "", err
-	}
-
-	article, perr := readability.FromReader(bytes.NewReader(data), pageURL)
-	if perr == nil {
-		title = strings.TrimSpace(article.Title)
-		body = strings.TrimSpace(article.TextContent)
-	}
-	// readability occasionally returns a title but empty TextContent for
-	// JS-rendered or non-article pages; fall back to the <title> tag and a
-	// structured tag strip so we still ingest something usable.
+	title, body, trusted = webfetch.ExtractArticle(rawURL, string(data))
+	// Readability's title inference can come up empty (odd pages, parse
+	// errors); the <title> tag is the next best, then the URL itself.
 	if title == "" {
 		if m := pageTitleRe.FindSubmatch(data); len(m) > 1 {
 			title = strings.TrimSpace(htmlTagRe.ReplaceAllString(string(m[1]), ""))
@@ -831,30 +826,16 @@ func FetchURLContent(ctx context.Context, rawURL string) (title, body string, er
 	if title == "" {
 		title = rawURL
 	}
-	if body == "" {
-		body = stripHTMLToText(string(data))
-	}
-	// readability and stripHTMLToText can both leave long runs of blank lines
-	// (ad slots, nav breaks between sections); collapse 3+ newlines to a
-	// single blank line so the stored body renders cleanly in the bookmark
-	// detail / article view. Idempotent on already-clean text.
-	body = newlineRunRe.ReplaceAllString(body, "\n\n")
 
-	return title, body, nil
+	return title, body, trusted, nil
 }
 
-// stripHTMLToText is the legacy HTML→text path, kept as a fallback for when
-// readability extraction yields nothing (non-article pages, JS-rendered
-// content). Block-level tags become newlines so paragraph/heading/list
-// structure survives; inline tags are dropped; entities are fully decoded.
-func stripHTMLToText(h string) string {
-	h = scriptTagRe.ReplaceAllString(h, "")
-	h = styleTagRe.ReplaceAllString(h, "")
-	h = blockLevelTagRe.ReplaceAllString(h, "\n")
-	text := htmlTagRe.ReplaceAllString(h, "")
-	text = html.UnescapeString(text)
-	text = spaceRunRe.ReplaceAllString(text, " ")
-	text = lineEdgeSpaceRe.ReplaceAllString(text, "\n")
-	text = newlineRunRe.ReplaceAllString(text, "\n\n")
-	return strings.TrimSpace(text)
+// untrustedNote is appended to tool results when the fetched page failed the
+// extraction quality gate, so the agent relays the caveat to the user
+// instead of presenting raw page text as the article.
+func untrustedNote(trusted bool) string {
+	if trusted {
+		return ""
+	}
+	return " Warning: " + webfetch.UntrustedNote + ". Tell the user."
 }

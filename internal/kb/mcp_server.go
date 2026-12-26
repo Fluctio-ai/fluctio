@@ -295,7 +295,7 @@ func mcpExecIngestURL(ctx context.Context, store *KBStore, agentID string, args 
 	if p.URL == "" {
 		return "", fmt.Errorf("url is required")
 	}
-	title, content, err := FetchURLContent(ctx, p.URL)
+	title, content, trusted, err := FetchURLArticle(ctx, p.URL)
 	if err != nil {
 		return "", fmt.Errorf("fetch url: %w", err)
 	}
@@ -306,7 +306,7 @@ func mcpExecIngestURL(ctx context.Context, store *KBStore, agentID string, args 
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("Ingested URL: source_id=%s (%d chars, title=%q)", id, len(content), title), nil
+	return fmt.Sprintf("Ingested URL: source_id=%s (%d chars, title=%q)", id, len(content), title) + untrustedNote(trusted), nil
 }
 
 func mcpExecListSources(ctx context.Context, store *KBStore, agentID string, args json.RawMessage) (string, error) {

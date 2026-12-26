@@ -9,40 +9,10 @@ import (
 	"testing"
 )
 
-// TestStripHTMLToText verifies the fallback path preserves paragraph/heading/
-// list structure (block-level tags → newlines) and fully decodes entities —
-// the exact regression that motivated this change.
-func TestStripHTMLToText(t *testing.T) {
-	in := `<html><body><nav>Home About</nav><h1>Title</h1>` +
-		`<p>Para one with &amp; ampersand and &#39;quote&#39;.</p>` +
-		`<p>Para two.</p><ul><li>Alpha</li><li>Beta</li></ul></body></html>`
-	text := stripHTMLToText(in)
-
-	if !strings.Contains(text, "Para one") || !strings.Contains(text, "Para two") {
-		t.Fatalf("missing paragraphs: %q", text)
-	}
-	// Paragraphs must NOT run together — a newline must separate them.
-	i1, i2 := strings.Index(text, "Para one"), strings.Index(text, "Para two")
-	if strings.Count(text[i1:i2], "\n") == 0 {
-		t.Errorf("paragraphs run together (no newline between):\n%s", text)
-	}
-	// List items keep separate lines too.
-	if strings.Contains(text, "Alpha") && strings.Contains(text, "Beta") {
-		ja, jb := strings.Index(text, "Alpha"), strings.Index(text, "Beta")
-		if strings.Count(text[ja:jb], "\n") == 0 {
-			t.Errorf("list items run together:\n%s", text)
-		}
-	}
-	// Entities fully decoded.
-	if !strings.Contains(text, "&") || !strings.Contains(text, "'quote'") {
-		t.Errorf("entity not decoded: %q", text)
-	}
-}
-
 // TestFetchURLContentExtractsArticle drives FetchURLContent against a local
 // httptest server serving a page with nav + article + footer, and verifies
-// the article text is returned with paragraph structure intact (newlines
-// between paragraphs, not one fused blob).
+// the article comes back as markdown with structure intact (heading marker,
+// paragraphs separated, not one fused blob).
 func TestFetchURLContentExtractsArticle(t *testing.T) {
 	// kbFetchClient applies the SSRF dial guards, which block the
 	// 127.0.0.1 loopback httptest server — opt into the documented
@@ -74,8 +44,38 @@ func TestFetchURLContentExtractsArticle(t *testing.T) {
 	if !strings.Contains(body, "first real paragraph") {
 		t.Errorf("body missing article text: %q", body)
 	}
+	// The body is markdown now (same shape the web_fetch providers return):
+	// the article's h1 arrives as an ATX heading.
+	if !strings.Contains(body, "# Real Headline") {
+		t.Errorf("body missing markdown heading: %q", body)
+	}
 	// Structure must survive — paragraphs separated by newlines, not glued.
 	if strings.Count(body, "\n") == 0 {
 		t.Errorf("body has no newlines (structure lost): %q", body)
+	}
+}
+
+// TestFetchURLArticleFlagsUntrusted verifies the quality verdict surfaces:
+// a page whose visible text is all navigation chrome extracts to raw page
+// text with trusted=false, so tools can warn instead of presenting it as the
+// article.
+func TestFetchURLArticleFlagsUntrusted(t *testing.T) {
+	t.Setenv("FLUCTIO_ALLOW_UNSAFE_LOOPBACK_FETCH", "1")
+	const page = `<!DOCTYPE html><html><head><title>Shell</title></head><body>
+<div id="root"></div>
+<nav><a href="/">首页</a><a href="/hot">沸点</a><a href="/rank">排行榜</a><a href="/login">登录</a></nav>
+<footer>京ICP备12345号 © 2026</footer>
+</body></html>`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, page)
+	}))
+	defer srv.Close()
+
+	_, _, trusted, err := FetchURLArticle(context.Background(), srv.URL)
+	if err != nil {
+		t.Fatalf("FetchURLArticle: %v", err)
+	}
+	if trusted {
+		t.Errorf("chrome-only page should not be trusted")
 	}
 }

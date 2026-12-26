@@ -11,7 +11,8 @@ import (
 	"github.com/fluctio-ai/fluctio/internal/toolproviders"
 )
 
-// Direct is the no-key built-in fetcher: net/http GET, strip HTML, truncate.
+// Direct is the no-key built-in fetcher: net/http GET, readability
+// extraction to markdown behind a quality gate, truncate.
 // It opts into CredentialFree so the chain treats it as available even
 // without an API key — admins pick it from the dashboard the same way they
 // pick any other provider.
@@ -66,6 +67,29 @@ func (d *Direct) Execute(ctx context.Context, req toolproviders.Request) (toolpr
 	if err != nil {
 		return toolproviders.Response{}, toolproviders.Retry(fmt.Errorf("direct read: %w", err))
 	}
-	text := truncate(HTMLToText(a.URL, string(body)), a.MaxLen)
+	text, err := d.extract(a.URL, string(body), a.MaxLen)
+	if err != nil {
+		return toolproviders.Response{}, err
+	}
 	return toolproviders.Response{Text: text}, nil
+}
+
+// extract renders the readability path and applies the quality gate. Split
+// from Execute so tests can drive it without a live fetch.
+//
+// A gate miss surfaces as ErrNoResults rather than the old behaviour of
+// returning whole-page stripped chrome as if it were the article: the chain
+// treats ErrNoResults as retriable, so a configured fallback (jina,
+// firecrawl, deepseek) gets a shot at the URL instead of never being tried
+// behind a confident-looking 200. With no fallback configured the model
+// sees a plain failure, which is still more honest than a page of nav junk.
+func (d *Direct) extract(rawURL, body string, maxLen int) (string, error) {
+	md, trusted := HTMLToMarkdown(rawURL, body)
+	// ExtractArticle guarantees trusted implies non-empty output, and the
+	// chain's isEmpty check would map an empty result to ErrNoResults
+	// anyway.
+	if !trusted {
+		return "", toolproviders.ErrNoResults
+	}
+	return truncate(md, maxLen), nil
 }
