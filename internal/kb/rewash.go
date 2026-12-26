@@ -24,7 +24,9 @@ import (
 // ChunkText's splitting changes. Kept manual because behavior can't be
 // hashed; the governance rules below are hashed directly instead of
 // carrying a manual version, so a rule edit can never be forgotten.
-const chunkerVersion = "v1"
+// v2: paragraph separators inside a chunk are the source's own "\n\n" (was
+// a single "\n"), so chunk text renders faithfully when re-joined.
+const chunkerVersion = "v2"
 
 // PipelineHash identifies the current ingest pipeline by hashing what it
 // IS, not what a human remembered to bump: the compiled governance rules

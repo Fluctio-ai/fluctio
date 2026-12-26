@@ -54,7 +54,7 @@ func ChunkText(text string, maxChunkSize, overlapSize int) []Chunk {
 			continue
 		}
 
-		if bufLen+len(p)+1 > maxChunkSize && bufLen > 0 {
+		if bufLen+len(p)+2 > maxChunkSize && bufLen > 0 {
 			chunks = append(chunks, Chunk{Content: strings.TrimSpace(buf.String()), Index: idx})
 			idx++
 			// Keep overlap from end of buffer. overlapTail backs up to a
@@ -72,8 +72,13 @@ func ChunkText(text string, maxChunkSize, overlapSize int) []Chunk {
 			}
 		}
 		if bufLen > 0 {
-			buf.WriteByte('\n')
-			bufLen++
+			// Join with the source's own paragraph separator: chunk text is
+			// what the article view renders (chunks re-joined by blank lines)
+			// and what recall hands the model, so a single newline would glue
+			// a paragraph onto the list/quote/table row above it — e.g. the
+			// paragraph after a list renders inside the last list item.
+			buf.WriteString("\n\n")
+			bufLen += 2
 		}
 		buf.WriteString(p)
 		bufLen += len(p)
