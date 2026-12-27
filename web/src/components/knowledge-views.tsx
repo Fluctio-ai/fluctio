@@ -16,7 +16,21 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import {
+  Sheet,
+  SheetContent,
+  SheetHeader,
+  SheetTitle,
+  SheetFooter,
+} from "@/components/ui/sheet";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
   ArrowLeftIcon,
+  ArrowDownUpIcon,
   AlignLeftIcon,
   AlertTriangleIcon,
   BookmarkIcon,
@@ -1449,10 +1463,186 @@ export function BookmarkView({ notify }: { notify: (msg: string) => void }) {
   );
 }
 
-// ── Todos: kanban by status ──
+// ── Todos: multi-view workspace ──
+
+type TodoViewMode = "board" | "calendar" | "gantt" | "list";
+type TodoScope = "all" | "today" | "upcoming" | "undated";
+type TodoBoardGroup = "status" | "due";
+type TodoSort = "default" | "due" | "title";
+
+interface QuickTodoParsed {
+  content: string;
+  startAt?: string;
+  endAt?: string;
+}
+
+// TodoSegmented / TodoToolbarMenu keep the toolbar's view, scope, granularity
+// and board-option controls on one styling and keyboard-interaction path.
+function TodoSegmented<T extends string>({
+  value, options, labels, onChange,
+}: {
+  value: T;
+  options: readonly T[];
+  labels: Record<T, string>;
+  onChange: (v: T) => void;
+}) {
+  return (
+    <div className="flex shrink-0 items-center rounded-md border p-0.5">
+      {options.map((o) => (
+        <button
+          key={o}
+          type="button"
+          onClick={() => onChange(o)}
+          className={cn("rounded px-2 py-1 text-xs", value === o ? "bg-background text-foreground shadow-sm" : "text-muted-foreground")}
+        >
+          {labels[o]}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function TodoToolbarMenu<T extends string>({
+  value, options, labels, onChange, prefix, icon,
+}: {
+  value: T;
+  options: readonly T[];
+  labels: Record<T, string>;
+  onChange: (v: T) => void;
+  prefix?: string;
+  icon?: React.ReactNode;
+}) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        render={
+          <button type="button" className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-2 text-xs text-muted-foreground hover:text-foreground">
+            {icon}
+            {prefix && <span>{prefix}: </span>}
+            {labels[value]}
+            <ChevronDownIcon className="h-3 w-3" />
+          </button>
+        }
+      />
+      <DropdownMenuContent className="w-36">
+        {options.map((o) => (
+          <DropdownMenuItem key={o} onClick={() => onChange(o)}>
+            {value === o && <CheckIcon className="h-3.5 w-3.5" />}
+            {labels[o]}
+          </DropdownMenuItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+// parseQuickTodo pulls zh/en date & time cues out of a one-line quick-add
+// input ("明天 15:00 交周报" → due tomorrow 15:00, content "交周报").
+// Unrecognized text stays intact so no cue ever eats the task body.
+function parseQuickTodo(raw: string): QuickTodoParsed {
+  let text = raw.trim();
+  if (!text) return { content: "" };
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  let date: Date | null = null;
+  let time: { h: number; m: number } | null = null;
+  let timeEnd: { h: number; m: number } | null = null;
+
+  const strip = (m: RegExpMatchArray) => {
+    if (m.index === undefined) return;
+    text = (text.slice(0, m.index) + " " + text.slice(m.index + m[0].length))
+      .replace(/\s+/g, " ").trim();
+  };
+  const shiftDays = (d: Date, n: number) => {
+    const r = new Date(d); r.setDate(r.getDate() + n); return r;
+  };
+
+  // Explicit M月D日 / M/D / YYYY-MM-DD
+  let m = text.match(/(?:(\d{4})[-/])?(\d{1,2})\s*[月/-]\s*(\d{1,2})\s*日?/);
+  if (m && +m[2] >= 1 && +m[2] <= 12 && +m[3] >= 1 && +m[3] <= 31) {
+    date = new Date(m[1] ? +m[1] : now.getFullYear(), +m[2] - 1, +m[3]);
+    if (!m[1] && date < today) date.setFullYear(date.getFullYear() + 1);
+    strip(m);
+  }
+  // Relative day words
+  if (!date) {
+    m = text.match(/(今天|今日|明天|明日|后天|今晚|今早|明早|tomorrow|today|tonight|day after tomorrow)/i);
+    if (m) {
+      const w = m[1].toLowerCase();
+      const offset = w === "后天" || w === "day after tomorrow" ? 2
+        : w === "明天" || w === "明日" || w === "tomorrow" || w === "明早" ? 1 : 0;
+      date = shiftDays(today, offset);
+      if (w === "今晚" || w === "tonight") time = { h: 20, m: 0 };
+      if (w === "今早" || w === "明早") time = { h: 9, m: 0 };
+      strip(m);
+    }
+  }
+  // Weekday: 下周三 / 周五 / next Monday / fri
+  if (!date) {
+    // Monday-first indices to match startOfWeek / todoRange.
+    const cnDay: Record<string, number> = { 一: 0, 二: 1, 三: 2, 四: 3, 五: 4, 六: 5, 日: 6, 天: 6 };
+    const enDay: Record<string, number> = { mon: 0, tue: 1, wed: 2, thu: 3, fri: 4, sat: 5, sun: 6 };
+    const cn = text.match(/(下|本|这)?[周星期]([一二三四五六日天])/);
+    const hit = cn ?? text.match(/\b(next\s+)?(mon|tue|wed|thu|fri|sat|sun)(?:day)?\b/i);
+    if (hit) {
+      const target = cn ? cnDay[cn[2]] : enDay[hit[2].toLowerCase()];
+      const nextWeek = cn ? cn[1] === "下" : Boolean(hit[1]);
+      const cur = (today.getDay() + 6) % 7;
+      let delta = (target - cur + 7) % 7;
+      if (nextWeek) delta += 7; else if (delta === 0) delta = 7;
+      date = shiftDays(today, delta);
+      strip(hit);
+    }
+  }
+  // Time range first ("15:00-16:00", "下午3点-4点"), then a single time
+  const parseClock = (meridiem: string | undefined, h: number, min: number | undefined) => {
+    let hh = h;
+    if ((meridiem === "下午" || meridiem === "晚上") && hh < 12) hh += 12;
+    if ((meridiem === "上午" || meridiem === "早上") && hh === 12) hh = 0;
+    return { h: Math.min(23, hh), m: min ?? 0 };
+  };
+  m = text.match(/(上午|下午|晚上|早上)?\s*(\d{1,2})\s*[:：点]\s*(\d{1,2})?\s*分?\s*(?:[-–~到至]\s*(上午|下午|晚上|早上)?\s*(\d{1,2})\s*[:：点]\s*(\d{1,2})?\s*分?)?/);
+  if (m) {
+    time = parseClock(m[1], +m[2], m[3] ? +m[3] : undefined);
+    if (m[5]) {
+      // In "下午3点-4点" the end inherits the start's meridiem when omitted.
+      timeEnd = parseClock(m[4] || m[1], +m[5], m[6] ? +m[6] : undefined);
+    }
+    strip(m);
+  } else {
+    m = text.match(/\b(\d{1,2})\s*(am|pm)\b/i);
+    if (m) {
+      time = parseClock(m[2].toLowerCase() === "pm" ? "下午" : "上午", +m[1], 0);
+      strip(m);
+    }
+  }
+
+  const at = (d: Date, t: { h: number; m: number }) =>
+    new Date(d.getFullYear(), d.getMonth(), d.getDate(), t.h, t.m).toISOString();
+
+  const out: QuickTodoParsed = {
+    content: text.replace(/^[\s,，。·\-]+|[\s,，。·\-]+$/g, "") || raw.trim(),
+  };
+  if (date) {
+    if (time && timeEnd) {
+      out.startAt = at(date, time);
+      out.endAt = at(date, timeEnd);
+    } else {
+      out.endAt = at(date, time ?? { h: 18, m: 0 });
+    }
+  } else if (time) {
+    const d = new Date(today);
+    if (time.h < now.getHours() || (time.h === now.getHours() && time.m <= now.getMinutes())) {
+      d.setDate(d.getDate() + 1);
+    }
+    out.endAt = at(d, time);
+  }
+  return out;
+}
 
 export function TodoView({ notify }: { notify: (msg: string) => void }) {
   const t = useT();
+  const { locale } = useLocale();
   const agentId = useAgentIdFromURL();
   const [initialTodo] = useState(() =>
     agentId ? readCache<FlashItem[]>(`kb-todo:${agentId}`) : undefined,
@@ -1464,16 +1654,26 @@ export function TodoView({ notify }: { notify: (msg: string) => void }) {
   const [newStart, setNewStart] = useState("");
   const [newEnd, setNewEnd] = useState("");
   const [creating, setCreating] = useState(false);
-  const [view, setView] = useState<"board" | "calendar" | "list">("board");
+  // quickAdd / quickDue drive the inline quick-capture input in the toolbar.
+  const [quickAdd, setQuickAdd] = useState("");
+  const [quickDue, setQuickDue] = useState("");
+  const quickInputRef = useRef<HTMLInputElement>(null);
+  const [view, setView] = useState<TodoViewMode>("board");
+  const [scope, setScope] = useState<TodoScope>("all");
+  const [boardGroup, setBoardGroup] = useState<TodoBoardGroup>("status");
+  const [sort, setSort] = useState<TodoSort>("default");
+  const [showBoardArchive, setShowBoardArchive] = useState(false);
   // calGran is the shared day-column granularity of the calendar + gantt
-  // panes: month grid, single week, or a single day (gantt goes hourly).
+  // views: month grid, single week, or a single day (gantt goes hourly).
   const [calGran, setCalGran] = useState<CalGran>("month");
-  // calAnchor is the shared range anchor of the calendar + gantt panes:
-  // paging either pane keeps both on the same month/week/day.
+  // calAnchor is the shared range anchor of the calendar + gantt views:
+  // paging either keeps both on the same month/week/day.
   const [calAnchor, setCalAnchor] = useState(() => new Date());
   const [deleteTarget, setDeleteTarget] = useState<FlashItem | null>(null);
   const [detailTarget, setDetailTarget] = useState<FlashItem | null>(null);
   const [archiveOpen, setArchiveOpen] = useState<Record<string, boolean>>({});
+  const [dayDialog, setDayDialog] = useState<{ day: string; items: FlashItem[] } | null>(null);
+  const [undatedOpen, setUndatedOpen] = useState(false);
   const [query, setQuery] = useState("");
 
   const load = useCallback(async () => {
@@ -1502,27 +1702,55 @@ export function TodoView({ notify }: { notify: (msg: string) => void }) {
     setDetailTarget((prev) => (prev ? todos.find((it) => it.src.id === prev.src.id) ?? null : prev));
   }, [todos]);
 
-  // openCreate opens the new-todo dialog with optional prefilled dates —
-  // calendar empty-cell clicks pass the clicked day as the due date.
-  const openCreate = useCallback((start?: string, end?: string) => {
-    setNewStart(start ?? "");
-    setNewEnd(end ?? "");
-    setNewOpen(true);
+  // openCreateAt carries a clicked calendar day into the inline quick-add
+  // input instead of opening a modal — one less step for dated capture.
+  const openCreateAt = useCallback((day: string) => {
+    const due = `${day}T09:00`;
+    setQuickDue(due);
+    quickInputRef.current?.focus();
   }, []);
 
-  const handleCreate = useCallback(async () => {
-    if (!agentId || !newContent.trim()) return;
+  const saveTodo = useCallback(async (content: string, startAt?: string, endAt?: string): Promise<boolean> => {
+    if (!agentId || !content.trim()) return false;
     setCreating(true);
     try {
-      const startAt = newStart ? new Date(newStart).toISOString() : undefined;
-      const endAt = newEnd ? new Date(newEnd).toISOString() : undefined;
-      const res = await kbSaveTodo(agentId, newContent.trim(), "pending", startAt, endAt);
-      if ("error" in res) notify(res.error!); else {
-        setNewOpen(false); setNewContent(""); setNewStart(""); setNewEnd(""); load();
-      }
-    } catch { notify(t("knowledge.failedAddText")); }
-    setCreating(false);
-  }, [agentId, newContent, newStart, newEnd, load, t]);
+      const res = await kbSaveTodo(agentId, content.trim(), "pending", startAt, endAt);
+      if ("error" in res) { notify(res.error!); return false; }
+      load();
+      return true;
+    } catch {
+      notify(t("knowledge.failedAddText"));
+      return false;
+    } finally {
+      setCreating(false);
+    }
+  }, [agentId, load, notify, t]);
+
+  const handleQuickCreate = useCallback(async () => {
+    if (!quickAdd.trim() || creating) return;
+    const parsed = parseQuickTodo(quickAdd);
+    const due = quickDue ? new Date(quickDue).toISOString() : undefined;
+    const ok = await saveTodo(parsed.content, parsed.startAt ?? undefined, parsed.endAt ?? due);
+    if (ok) { setQuickAdd(""); setQuickDue(""); }
+  }, [quickAdd, creating, quickDue, saveTodo]);
+
+  // openFullCreate seeds the dialog from whatever is in the quick-add line.
+  const openFullCreate = useCallback(() => {
+    const parsed = parseQuickTodo(quickAdd);
+    setNewContent(parsed.content);
+    setNewStart(parsed.startAt ? datetimeLocalValue(parsed.startAt) : "");
+    setNewEnd(parsed.endAt ? datetimeLocalValue(parsed.endAt) : quickDue);
+    setNewOpen(true);
+  }, [quickAdd, quickDue]);
+
+  const handleCreate = useCallback(async () => {
+    const ok = await saveTodo(
+      newContent,
+      newStart ? new Date(newStart).toISOString() : undefined,
+      newEnd ? new Date(newEnd).toISOString() : undefined,
+    );
+    if (ok) { setNewOpen(false); setNewContent(""); setNewStart(""); setNewEnd(""); setQuickAdd(""); setQuickDue(""); }
+  }, [newContent, newStart, newEnd, saveTodo]);
 
   const handleMove = useCallback(async (id: string, status: TodoStatus) => {
     if (!agentId) return;
@@ -1551,12 +1779,45 @@ export function TodoView({ notify }: { notify: (msg: string) => void }) {
     setDeleteTarget(todos.find((it) => it.src.id === id) ?? null);
   }, [todos]);
 
-  // visibleTodos applies the search-box content filter shared by the board,
-  // calendar and list views.
+  // scopeTodos is the single time-scope filter shared by every view; query
+  // and sort apply once here so board / calendar / list never disagree.
+  const scopedTodos = useMemo(() => {
+    const { now, eod } = dueBounds();
+    const eodMs = eod.getTime();
+    const dayStartMs = new Date(now).setHours(0, 0, 0, 0);
+    const active = (it: FlashItem) => it.src.status === "pending" || it.src.status === "in_progress";
+    return todos.filter((it) => {
+      if (scope === "all") return true;
+      if (!active(it)) return false;
+      const s = it.src.start_at ? new Date(it.src.start_at).getTime() : NaN;
+      const e = it.src.end_at ? new Date(it.src.end_at).getTime() : NaN;
+      const dated = !isNaN(s) || !isNaN(e);
+      if (scope === "undated") return !dated;
+      if (scope === "today") {
+        if (!dated) return false;
+        return (isNaN(s) || s <= eodMs) && (isNaN(e) || e >= dayStartMs);
+      }
+      return !isNaN(e) && e > eodMs; // upcoming
+    });
+  }, [todos, scope]);
+
+  // visibleTodos applies the search-box filter and sort order.
   const visibleTodos = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return q ? todos.filter((it) => it.content.toLowerCase().includes(q)) : todos;
-  }, [todos, query]);
+    const list = q ? scopedTodos.filter((it) => it.content.toLowerCase().includes(q)) : scopedTodos;
+    if (sort === "default") return list;
+    return [...list].sort((a, b) => {
+      if (sort === "title") {
+        return splitMarkdownTitle(a.content).title.localeCompare(splitMarkdownTitle(b.content).title);
+      }
+      const av = a.src.end_at || a.src.start_at || "";
+      const bv = b.src.end_at || b.src.start_at || "";
+      if (!av && !bv) return 0;
+      if (!av) return 1;
+      if (!bv) return -1;
+      return av.localeCompare(bv);
+    });
+  }, [scopedTodos, query, sort]);
 
   const byStatus = useMemo(() => {
     const m: Record<TodoStatus, FlashItem[]> = { pending: [], in_progress: [], done: [], cancelled: [] };
@@ -1573,7 +1834,7 @@ export function TodoView({ notify }: { notify: (msg: string) => void }) {
     const now = Date.now();
     const overdue: FlashItem[] = [];
     const today: FlashItem[] = [];
-    for (const it of visibleTodos) {
+    for (const it of todos) {
       if (it.src.status !== "pending" && it.src.status !== "in_progress") continue;
       if (!it.src.end_at) continue;
       const due = new Date(it.src.end_at).getTime();
@@ -1581,7 +1842,7 @@ export function TodoView({ notify }: { notify: (msg: string) => void }) {
       else if (due <= endOfToday(now)) today.push(it);
     }
     return { overdue, today };
-  }, [visibleTodos]);
+  }, [todos]);
 
   // listGroups buckets the visible todos by due date for the list view:
   // overdue / today / tomorrow / this week / later / undated, plus the done
@@ -1606,35 +1867,126 @@ export function TodoView({ notify }: { notify: (msg: string) => void }) {
     return g;
   }, [visibleTodos]);
 
+  // boardColumns drives the kanban grouping: by lifecycle status or by due
+  // bucket. Done/cancelled live in a collapsible archive below either mode.
+  const boardColumns = useMemo(() => {
+    const active = (["pending", "in_progress"] as const).map((st) => ({
+      key: st,
+      label: `knowledge.status_${st}`,
+      accent: statusAccent(st),
+      items: byStatus[st],
+      dropStatus: st,
+    }));
+    if (boardGroup === "status") return active;
+    return TODO_LIST_GROUPS.map(({ key, label, accent }) => ({
+      key,
+      label,
+      accent,
+      items: listGroups[key],
+      // Dropping a card into a time bucket keeps its status; the date bucket
+      // is derived from due_at, so only status columns accept drag moves.
+      dropStatus: null as TodoStatus | null,
+    }));
+  }, [boardGroup, byStatus, listGroups]);
+
+  // undated feeds the single UndatedStrip shared by the calendar/gantt views.
+  const undated = useMemo(() => visibleTodos.filter((it) => !it.src.start_at && !it.src.end_at), [visibleTodos]);
+  const rangeInfo = useMemo(() => {
+    const { start, days } = todoRange(calAnchor, calGran);
+    const last = new Date(start); last.setDate(start.getDate() + days - 1);
+    const firstK = dayKey(start), lastK = dayKey(last);
+    const n = visibleTodos.filter((it) => {
+      const s = it.src.start_at ? dayKey(new Date(it.src.start_at)) : "";
+      const e = it.src.end_at ? dayKey(new Date(it.src.end_at)) : "";
+      if (!s && !e) return false;
+      return !((e || s) < firstK || (s || e) > lastK);
+    }).length;
+    return { countKey: RANGE_COUNT_KEYS[calGran], n };
+  }, [calAnchor, calGran, visibleTodos]);
+
+  const labels = {
+    scope: {
+      today: t("knowledge.today"),
+      upcoming: t("knowledge.scopeUpcoming"),
+      undated: t("knowledge.noDate"),
+      all: t("knowledge.scopeAll"),
+    } as Record<TodoScope, string>,
+    view: {
+      board: t("knowledge.viewBoard"),
+      calendar: t("knowledge.viewCalendar"),
+      gantt: t("knowledge.viewGantt"),
+      list: t("knowledge.viewList"),
+    } as Record<TodoViewMode, string>,
+    gran: {
+      month: t("knowledge.gran_month"),
+      week: t("knowledge.gran_week"),
+      day: t("knowledge.gran_day"),
+    } as Record<CalGran, string>,
+    group: { status: t("knowledge.groupStatus"), due: t("knowledge.groupDue") } as Record<TodoBoardGroup, string>,
+    sort: { default: t("knowledge.sortDefault"), due: t("knowledge.sortDue"), title: t("knowledge.sortTitle") } as Record<TodoSort, string>,
+  };
+  const openDay = useCallback((day: string, items: FlashItem[]) => setDayDialog({ day, items }), []);
+
   return (
     <div className="flex h-full flex-col">
       <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2">
-        <SearchInput value={query} onChange={setQuery} placeholder={t("knowledge.searchTodos")} />
-        <div className="flex shrink-0 items-center rounded-md border p-0.5">
-          <button type="button" onClick={() => setView("board")} className={cn("rounded px-2 py-1 text-xs", view === "board" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground")}>{t("knowledge.viewBoard")}</button>
-          <button type="button" onClick={() => setView("calendar")} className={cn("rounded px-2 py-1 text-xs", view === "calendar" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground")}>{t("knowledge.viewCalendar")}</button>
-          <button type="button" onClick={() => setView("list")} className={cn("rounded px-2 py-1 text-xs", view === "list" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground")}>{t("knowledge.viewList")}</button>
-        </div>
-        {view === "calendar" && (
-          <div className="flex shrink-0 items-center rounded-md border p-0.5">
-            {CAL_GRANS.map((g) => (
-              <button
-                key={g}
-                type="button"
-                onClick={() => setCalGran(g)}
-                className={cn("rounded px-2 py-1 text-xs", calGran === g ? "bg-background text-foreground shadow-sm" : "text-muted-foreground")}
-              >
-                {t("knowledge.gran_" + g)}
-              </button>
-            ))}
-          </div>
+        <SearchInput value={query} onChange={setQuery} placeholder={t("knowledge.searchTodos")} className="max-w-44" />
+        <TodoSegmented value={scope} options={["today", "upcoming", "undated", "all"]} labels={labels.scope} onChange={setScope} />
+        <TodoSegmented value={view} options={["board", "calendar", "gantt", "list"]} labels={labels.view} onChange={setView} />
+        {(view === "calendar" || view === "gantt") && (
+          <TodoSegmented value={calGran} options={CAL_GRANS} labels={labels.gran} onChange={setCalGran} />
         )}
-        <ToolbarAddButton onClick={() => openCreate()}>{t("knowledge.todos")}</ToolbarAddButton>
+        {view === "board" && (
+          <>
+            <TodoToolbarMenu value={boardGroup} options={["status", "due"]} labels={labels.group} onChange={setBoardGroup} prefix={t("knowledge.groupBy")} />
+            <TodoToolbarMenu value={sort} options={["default", "due", "title"]} labels={labels.sort} onChange={setSort} icon={<ArrowDownUpIcon className="h-3 w-3" />} />
+          </>
+        )}
+        <form
+          onSubmit={(e) => { e.preventDefault(); handleQuickCreate(); }}
+          className="flex h-7 min-w-[180px] flex-1 items-center gap-1 rounded-md border bg-background px-2"
+        >
+          <PlusIcon className="size-3.5 shrink-0 text-muted-foreground" />
+          {quickDue && (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded bg-accent px-1.5 py-0.5 text-2xs text-foreground">
+              {fmtShort(quickDue)}
+              <button type="button" onClick={() => setQuickDue("")} aria-label={t("knowledge.clearDate")}>
+                <XIcon className="h-3 w-3" />
+              </button>
+            </span>
+          )}
+          <input
+            ref={quickInputRef}
+            value={quickAdd}
+            onChange={(e) => setQuickAdd(e.target.value)}
+            placeholder={t("knowledge.quickAddPlaceholder")}
+            className="min-w-0 flex-1 bg-transparent text-xs outline-none placeholder:text-muted-foreground"
+          />
+          <button
+            type="button"
+            onClick={openFullCreate}
+            className="shrink-0 text-2xs text-muted-foreground hover:text-foreground"
+            title={t("knowledge.moreFields")}
+          >
+            {t("knowledge.moreFields")}
+          </button>
+        </form>
       </div>
       {(overdueTodos.length > 0 || dueToday.length > 0) && (
         <div className="flex items-center gap-3 border-b px-4 py-1.5 text-xs">
-          {overdueTodos.length > 0 && <span className="font-medium text-destructive">{t("knowledge.overdue")} {overdueTodos.length}</span>}
-          {dueToday.length > 0 && <span className="font-medium text-warning">{t("knowledge.dueToday")} {dueToday.length}</span>}
+          {([
+            ["overdue", overdueTodos.length, "text-destructive"],
+            ["dueToday", dueToday.length, "text-warning"],
+          ] as const).filter(([, n]) => n > 0).map(([key, n, color]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setScope((s) => s === "today" ? "all" : "today")}
+              className={cn("font-medium hover:underline", color, scope === "today" && "underline")}
+            >
+              {t("knowledge." + key)} {n}
+            </button>
+          ))}
         </div>
       )}
       <ScrollArea className="flex-1 min-h-0">
@@ -1686,72 +2038,128 @@ export function TodoView({ notify }: { notify: (msg: string) => void }) {
               </>
             )}
           </div>
-        ) : view === "calendar" ? (
-          // Stacked, full-width panes: side-by-side squeezed both surfaces;
-          // each keeps its own MonthNav and scrolls in the shared area.
+        ) : view === "calendar" || view === "gantt" ? (
+          // Calendar and timeline are independent views; they share one
+          // MonthNav, one anchor/granularity and one undated strip.
           <div className="flex flex-col">
-            <div className="border-b">
+            <div className="px-3 pt-3 sm:px-4 sm:pt-4">
+              <MonthNav anchor={calAnchor} setAnchor={setCalAnchor} gran={calGran}>
+                <span className="ml-auto text-xs text-muted-foreground">{t(rangeInfo.countKey, { n: rangeInfo.n })}</span>
+              </MonthNav>
+            </div>
+            {view === "calendar" ? (
               <TodoCalendar
                 items={visibleTodos}
                 anchor={calAnchor}
-                setAnchor={setCalAnchor}
                 gran={calGran}
                 onOpenItem={setDetailTarget}
-                onCreateAt={(day) => openCreate(undefined, `${day}T09:00`)}
+                onCreateAt={openCreateAt}
+                onOpenDay={openDay}
                 onDelete={askDelete}
               />
-            </div>
-            <TodoGantt
-              items={visibleTodos}
-              loading={loading}
-              anchor={calAnchor}
-              setAnchor={setCalAnchor}
-              gran={calGran}
-              onOpenItem={setDetailTarget}
-              onDelete={askDelete}
-            />
+            ) : (
+              <TodoGantt
+                items={visibleTodos}
+                loading={loading}
+                anchor={calAnchor}
+                gran={calGran}
+                onOpenItem={setDetailTarget}
+              />
+            )}
+            {undated.length > 0 && (
+              <div className="px-3 pb-3 sm:px-4 sm:pb-4">
+                <UndatedStrip
+                  items={undated}
+                  open={undatedOpen}
+                  onToggle={() => setUndatedOpen((v) => !v)}
+                  onOpen={setDetailTarget}
+                  onDelete={askDelete}
+                />
+              </div>
+            )}
           </div>
         ) : (
         // Kanban columns: single stack below sm — phone drag-and-drop
         // doesn't exist (HTML5 DnD is pointer-only), so the side-by-side
         // column model buys nothing there and 2-up squeezed cards into
-        // 4-line wraps. sm keeps 2-up, lg restores the 4-column board.
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 p-4">
-          {TODO_STATUSES.map((st) => (
-            <div
-              key={st}
-              onDragOver={(e) => e.preventDefault()}
-              onDrop={(e) => {
-                e.preventDefault();
-                const id = e.dataTransfer.getData("text/plain");
-                if (id) handleMove(id, st);
-              }}
-              className="flex flex-col rounded-lg bg-muted/30 min-h-[200px] transition-colors"
-            >
-              <div className="p-2 border-b flex items-center justify-between">
-                <span className={cn("text-xs font-semibold uppercase tracking-wide", statusAccent(st))}>
-                  {t("knowledge.status_" + st)}
+        // 4-line wraps. Done/cancelled live in a collapsible archive below.
+        <div className={cn("space-y-3 p-4", boardGroup === "status" && "mx-auto max-w-4xl")}>
+          <div className={cn(
+            "grid grid-cols-1 sm:grid-cols-2 gap-3",
+            boardGroup === "status" ? "lg:grid-cols-2" : "lg:grid-cols-3 xl:grid-cols-6",
+          )}>
+            {boardColumns.map((col) => (
+              <TodoColumn
+                key={col.key}
+                label={t(col.label)}
+                accent={col.accent}
+                items={col.items}
+                loading={loading}
+                dropStatus={col.dropStatus}
+                minH="min-h-[200px]"
+                onDelete={askDelete}
+                onMove={handleMove}
+              />
+            ))}
+          </div>
+          {(byStatus.done.length > 0 || byStatus.cancelled.length > 0) && (
+            <div className="overflow-hidden rounded-lg border">
+              <button
+                type="button"
+                onClick={() => setShowBoardArchive((v) => !v)}
+                className="flex w-full items-center justify-between px-3 py-2 text-xs text-muted-foreground hover:text-foreground"
+              >
+                <span>
+                  {t("knowledge.archive")} · {t("knowledge.status_done")} {byStatus.done.length} / {t("knowledge.status_cancelled")} {byStatus.cancelled.length}
                 </span>
-                <Badge variant="outline" className="text-xs px-1.5 py-0">{byStatus[st].length}</Badge>
-              </div>
-              <div className="flex-1 p-2 space-y-2">
-                {loading ? (
-                  <p className="text-xs text-muted-foreground">{t("common.loading")}</p>
-                ) : byStatus[st].map(({ src, content }) => (
-                  <TodoCard
-                    key={src.id}
-                    src={src}
-                    content={content}
-                    onDelete={askDelete}
-                    onMove={handleMove}
-                  />
-                ))}
-              </div>
+                <ChevronDownIcon className={cn("h-3.5 w-3.5 transition-transform", showBoardArchive && "rotate-180")} />
+              </button>
+              {showBoardArchive && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 border-t p-3">
+                  {(["done", "cancelled"] as const).map((st) => (
+                    <TodoColumn
+                      key={st}
+                      label={t("knowledge.status_" + st)}
+                      accent={statusAccent(st)}
+                      items={byStatus[st]}
+                      loading={loading}
+                      dropStatus={null}
+                      minH="min-h-[120px]"
+                      onDelete={askDelete}
+                      onMove={handleMove}
+                    />
+                  ))}
+                </div>
+              )}
             </div>
-          ))}
+          )}
         </div>
         )}
       </ScrollArea>
+
+      <Dialog open={dayDialog !== null} onOpenChange={(o) => { if (!o) setDayDialog(null); }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{dayDialog ? dayTitle(dayDialog.day, locale) : ""}</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-1.5">
+            {(dayDialog?.items ?? []).length === 0 && (
+              <p className="text-sm text-muted-foreground">{t("knowledge.noTodos")}</p>
+            )}
+            {(dayDialog?.items ?? []).map((it) => (
+              <TodoRow key={it.src.id} item={it} onOpen={(x) => { setDayDialog(null); setDetailTarget(x); }} onDelete={askDelete} />
+            ))}
+          </div>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => { const dk = dayDialog?.day; setDayDialog(null); if (dk) openCreateAt(dk); }}
+            >
+              <PlusIcon className="mr-1 h-3 w-3" /> {t("knowledge.newTodo")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <ConfirmDeleteDialog
         open={deleteTarget !== null}
@@ -1764,14 +2172,16 @@ export function TodoView({ notify }: { notify: (msg: string) => void }) {
         }}
       />
 
-      <TodoDetailDialog
-        key={detailTarget?.src.id ?? "none"}
-        item={detailTarget}
-        onMove={handleMove}
-        onPatch={handlePatch}
-        onDelete={(id) => { setDetailTarget(null); askDelete(id); }}
-        onOpenChange={(o) => { if (!o) setDetailTarget(null); }}
-      />
+      {detailTarget && (
+        <TodoDetailSheet
+          key={detailTarget.src.id}
+          item={detailTarget}
+          onMove={handleMove}
+          onPatch={handlePatch}
+          onDelete={(id) => { setDetailTarget(null); askDelete(id); }}
+          onOpenChange={(o) => { if (!o) setDetailTarget(null); }}
+        />
+      )}
 
       <Dialog open={newOpen} onOpenChange={setNewOpen}>
         <DialogContent>
@@ -1803,6 +2213,45 @@ export function TodoView({ notify }: { notify: (msg: string) => void }) {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+    </div>
+  );
+}
+
+// TodoColumn renders a kanban lane for both active groups and the archive.
+// Only status lanes accept drops; time-bucket lanes pass dropStatus=null.
+function TodoColumn({
+  label, accent, items, loading, dropStatus, minH, onDelete, onMove,
+}: {
+  label: string;
+  accent: string;
+  items: FlashItem[];
+  loading: boolean;
+  dropStatus: TodoStatus | null;
+  minH: string;
+  onDelete: (id: string) => void;
+  onMove: (id: string, status: TodoStatus) => void;
+}) {
+  const t = useT();
+  return (
+    <div
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={(e) => {
+        e.preventDefault();
+        const id = e.dataTransfer.getData("text/plain");
+        if (id && dropStatus) onMove(id, dropStatus);
+      }}
+      className={cn("flex flex-col rounded-lg bg-muted/30 transition-colors", minH)}
+    >
+      <div className="p-2 border-b flex items-center justify-between">
+        <span className={cn("text-xs font-semibold uppercase tracking-wide", accent)}>{label}</span>
+        <Badge variant="outline" className="text-xs px-1.5 py-0">{items.length}</Badge>
+      </div>
+      <div className="flex-1 p-2 space-y-2">
+        {loading ? <p className="text-xs text-muted-foreground">{t("common.loading")}</p>
+          : items.map(({ src, content }) => (
+            <TodoCard key={src.id} src={src} content={content} onDelete={onDelete} onMove={onMove} />
+          ))}
+      </div>
     </div>
   );
 }
@@ -1923,23 +2372,27 @@ const TODO_TIP_CLASS = "max-w-sm border border-border bg-popover p-3 text-popove
 // dayKey lives in lib/time.ts — the join key between todo timestamps and
 // calendar cells (calendar days, not instants).
 
-// monthGrid returns the 42 days (6 weeks, Monday-first) covering anchor's
-// month so a todo spanning a week boundary still renders as aligned bars.
-function monthGrid(anchor: Date): Date[] {
-  const first = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
-  const start = new Date(first);
-  start.setDate(first.getDate() - ((first.getDay() + 6) % 7));
-  return Array.from({ length: 42 }, (_, i) => {
-    const d = new Date(start);
-    d.setDate(start.getDate() + i);
-    return d;
-  });
-}
-
 // CalGran is the day-column granularity shared by the calendar + gantt
-// panes; CAL_GRANS drives the toolbar segmented control in that order.
+// views; CAL_GRANS drives the toolbar segmented control in that order.
 type CalGran = "month" | "week" | "day";
 const CAL_GRANS: readonly CalGran[] = ["month", "week", "day"];
+const RANGE_COUNT_KEYS: Record<CalGran, string> = {
+  month: "knowledge.ganttThisMonth",
+  week: "knowledge.ganttThisWeek",
+  day: "knowledge.ganttThisDay",
+};
+
+// todoRange is the single source of truth for the visible range of the
+// calendar, gantt and header count: anchor's month, its Monday-first week,
+// or the anchor day alone.
+function todoRange(anchor: Date, gran: CalGran): { start: Date; days: number } {
+  if (gran === "month") {
+    const start = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
+    return { start, days: new Date(start.getFullYear(), start.getMonth() + 1, 0).getDate() };
+  }
+  if (gran === "week") return { start: startOfWeek(anchor), days: 7 };
+  return { start: startOfDay(anchor), days: 1 };
+}
 
 // startOfWeek returns the Monday (00:00) of anchor's week — the Monday-first
 // convention monthGrid uses, so week cells align with month-grid weeks.
@@ -2092,98 +2545,98 @@ function TodoRow({
   );
 }
 
-// TodoDetailDialog is the shared editor opened from calendar chips and list
-// rows: the markdown body (pencil toggles it into a raw textarea for content
-// edits), the four status pills and start/due datetime editing. Patched
-// fields left blank are simply omitted, so they leave the stored values
-// unchanged. The caller passes a key of the todo id so a different todo
-// remounts (and reseeds) the datetime inputs; edits that reload the same
-// todo keep the field values.
-function TodoDetailDialog({
+// TodoDetailSheet is the right-side editor opened from every todo surface:
+// the markdown body (pencil toggles it into a raw textarea for content edits),
+// the four status pills and start/due datetime editing. Patched fields left
+// blank are omitted, leaving stored values unchanged.
+function TodoDetailSheet({
   item,
   onMove,
   onPatch,
   onDelete,
   onOpenChange,
 }: {
-  item: FlashItem | null;
+  item: FlashItem;
   onMove: (id: string, status: TodoStatus) => void;
   onPatch: (id: string, patch: { content?: string; start_at?: string; end_at?: string }) => void | Promise<void>;
   onDelete: (id: string) => void;
   onOpenChange: (o: boolean) => void;
 }) {
   const t = useT();
-  const [start, setStart] = useState(() => (item?.src.start_at ? datetimeLocalValue(item.src.start_at) : ""));
-  const [end, setEnd] = useState(() => (item?.src.end_at ? datetimeLocalValue(item.src.end_at) : ""));
+  const [start, setStart] = useState(() => (item.src.start_at ? datetimeLocalValue(item.src.start_at) : ""));
+  const [end, setEnd] = useState(() => (item.src.end_at ? datetimeLocalValue(item.src.end_at) : ""));
   // Content editing: draft starts null (not editing); the pencil seeds it
   // with the current body and flips the preview into a textarea.
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState<string | null>(null);
-  const { title, details } = useMemo(() => splitMarkdownTitle(item?.content ?? ""), [item?.content]);
-  if (!item) return null;
+  const { title, details } = useMemo(() => splitMarkdownTitle(item.content), [item.content]);
   const cur = (item.src.status || "pending") as TodoStatus;
   const origStart = item.src.start_at ? datetimeLocalValue(item.src.start_at) : "";
   const origEnd = item.src.end_at ? datetimeLocalValue(item.src.end_at) : "";
   const contentDirty = draft !== null && draft.trim() !== item.content.trim();
   const dirty = start !== origStart || end !== origEnd || contentDirty;
   return (
-    <Dialog open onOpenChange={onOpenChange}>
-      <DialogContent>
-        <DialogHeader><DialogTitle>{t("knowledge.todoDetail")}</DialogTitle></DialogHeader>
-        {editing ? (
-          <textarea
-            className="flex max-h-64 min-h-[120px] w-full resize-y rounded-md border bg-transparent px-3 py-2 text-sm"
-            value={draft ?? ""}
-            onChange={(e) => setDraft(e.target.value)}
-            placeholder={t("knowledge.todoContentPlaceholder")}
-            autoFocus
-          />
-        ) : (
-          <div className="relative space-y-2">
-            <InlineMarkdown
-              text={title}
-              className={cn("block pr-7 text-base font-semibold leading-snug", cur === "cancelled" && "line-through opacity-70")}
+    <Sheet open onOpenChange={onOpenChange}>
+      <SheetContent side="right" className="w-full gap-0 sm:max-w-md">
+        <SheetHeader className="border-b">
+          <SheetTitle>{t("knowledge.todoDetail")}</SheetTitle>
+        </SheetHeader>
+        <div className="flex flex-1 flex-col gap-4 overflow-y-auto px-4 py-3">
+          {editing ? (
+            <textarea
+              className="flex min-h-[160px] w-full flex-1 resize-y rounded-md border bg-transparent px-3 py-2 text-sm"
+              value={draft ?? ""}
+              onChange={(e) => setDraft(e.target.value)}
+              placeholder={t("knowledge.todoContentPlaceholder")}
+              autoFocus
             />
-            {details && <DocMarkdown muted className="max-h-48 overflow-y-auto" text={details} />}
-            <button
-              type="button"
-              onClick={() => { setDraft(item.content); setEditing(true); }}
-              className="absolute right-0 top-0 rounded-md p-1 text-muted-foreground transition-colors hover:text-primary"
-              aria-label={t("common.edit")}
-              title={t("common.edit")}
-            >
-              <PencilIcon className="h-3.5 w-3.5" />
-            </button>
+          ) : (
+            <div className="relative space-y-2">
+              <InlineMarkdown
+                text={title}
+                className={cn("block pr-7 text-base font-semibold leading-snug", cur === "cancelled" && "line-through opacity-70")}
+              />
+              {details && <DocMarkdown muted className="max-h-[50vh] overflow-y-auto" text={details} />}
+              <button
+                type="button"
+                onClick={() => { setDraft(item.content); setEditing(true); }}
+                className="absolute right-0 top-0 rounded-md p-1 text-muted-foreground transition-colors hover:text-primary"
+                aria-label={t("common.edit")}
+                title={t("common.edit")}
+              >
+                <PencilIcon className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+          <div className="flex flex-wrap gap-1.5">
+            {TODO_STATUSES.map((st) => (
+              <button
+                key={st}
+                type="button"
+                onClick={() => onMove(item.src.id, st)}
+                className={cn(
+                  "rounded-md border px-2.5 py-1 text-xs transition-colors",
+                  cur === st
+                    ? cn("border-current font-medium", statusAccent(st))
+                    : "text-muted-foreground hover:border-foreground/30",
+                )}
+              >
+                {t("knowledge.status_" + st)}
+              </button>
+            ))}
           </div>
-        )}
-        <div className="flex flex-wrap gap-1.5">
-          {TODO_STATUSES.map((st) => (
-            <button
-              key={st}
-              type="button"
-              onClick={() => onMove(item.src.id, st)}
-              className={cn(
-                "rounded-md border px-2.5 py-1 text-xs transition-colors",
-                cur === st
-                  ? cn("border-current font-medium", statusAccent(st))
-                  : "text-muted-foreground hover:border-foreground/30",
-              )}
-            >
-              {t("knowledge.status_" + st)}
-            </button>
-          ))}
+          <div className="grid grid-cols-2 gap-2">
+            <div className="space-y-1">
+              <Label className="text-xs">{t("knowledge.startLabel")}</Label>
+              <Input type="datetime-local" value={start} onChange={(e) => setStart(e.target.value)} className="h-8 text-xs" />
+            </div>
+            <div className="space-y-1">
+              <Label className="text-xs">{t("knowledge.dueLabel")}</Label>
+              <Input type="datetime-local" value={end} onChange={(e) => setEnd(e.target.value)} className="h-8 text-xs" />
+            </div>
+          </div>
         </div>
-        <div className="grid grid-cols-2 gap-2">
-          <div className="space-y-1">
-            <Label className="text-xs">{t("knowledge.startLabel")}</Label>
-            <Input type="datetime-local" value={start} onChange={(e) => setStart(e.target.value)} className="h-8 text-xs" />
-          </div>
-          <div className="space-y-1">
-            <Label className="text-xs">{t("knowledge.dueLabel")}</Label>
-            <Input type="datetime-local" value={end} onChange={(e) => setEnd(e.target.value)} className="h-8 text-xs" />
-          </div>
-        </div>
-        <DialogFooter className="sm:justify-between">
+        <SheetFooter className="flex-row items-center justify-between border-t">
           <Button
             variant="ghost"
             size="sm"
@@ -2208,9 +2661,9 @@ function TodoDetailDialog({
           >
             {t("common.save")}
           </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+        </SheetFooter>
+      </SheetContent>
+    </Sheet>
   );
 }
 
@@ -2326,56 +2779,48 @@ function UndatedStrip({
 function TodoCalendar({
   items,
   anchor,
-  setAnchor,
   gran,
   onOpenItem,
   onCreateAt,
+  onOpenDay,
   onDelete,
 }: {
   items: FlashItem[];
   anchor: Date;
-  setAnchor: (d: Date) => void;
   gran: CalGran;
   onOpenItem: (it: FlashItem) => void;
   onCreateAt: (day: string) => void;
+  onOpenDay: (day: string, items: FlashItem[]) => void;
   onDelete: (id: string) => void;
 }) {
   const t = useT();
   const { locale } = useLocale();
-  const [undatedOpen, setUndatedOpen] = useState(false);
-  const [dayDialog, setDayDialog] = useState<{ day: string; items: FlashItem[] } | null>(null);
 
-  // The visible grid follows gran: the 42-day month, the anchor's single
-  // week (taller cells, more tracks), or just the anchor day (rendered as a
-  // full list below, not the 7-column grid).
+  // The visible grid follows gran: the anchor's month (42 aligned week rows),
+  // its single week (taller cells, more tracks), or just the anchor day.
   const grid = useMemo(() => {
-    if (gran === "month") return monthGrid(anchor);
-    if (gran === "week") {
-      const s = startOfWeek(anchor);
-      return Array.from({ length: 7 }, (_, i) => {
-        const d = new Date(s);
-        d.setDate(s.getDate() + i);
-        return d;
-      });
-    }
-    return [startOfDay(anchor)];
+    const { start, days } = todoRange(anchor, gran);
+    const count = gran === "month" ? 42 : days;
+    return Array.from({ length: count }, (_, i) => {
+      const d = new Date(start);
+      d.setDate(start.getDate() + i);
+      return d;
+    });
   }, [anchor, gran]);
   const todayK = dayKey(new Date());
 
   // Layout: per-day segments with track assignment. The lowest track free
   // across an event's whole in-grid span keeps a multi-day bar on one row,
   // so it reads as one continuous block across the week.
-  const { byDay, undated } = useMemo(() => {
+  const byDay = useMemo(() => {
     const gridKeys = grid.map(dayKey);
     const evs: { item: FlashItem; s: string; e: string }[] = [];
-    const undated: FlashItem[] = [];
     for (const it of items) {
       const s = it.src.start_at ? dayKey(new Date(it.src.start_at)) : "";
       const e = it.src.end_at ? dayKey(new Date(it.src.end_at)) : "";
       if (s && e && e >= s) evs.push({ item: it, s, e });
       else if (e) evs.push({ item: it, s: e, e }); // due only → single day
       else if (s) evs.push({ item: it, s, e: s }); // start only → single day
-      else undated.push(it);
     }
     evs.sort((a, b) => (a.s < b.s ? -1 : 1));
     const taken = new Map<number, Set<string>>();
@@ -2407,22 +2852,20 @@ function TodoCalendar({
         byDay.set(k, arr);
       }
     }
-    return { byDay, undated };
+    return byDay;
   }, [items, grid]);
 
   // 2024-01-01 is a Monday — enumerate the weekday labels Monday-first.
   const dowLabelList = weekLabels(locale);
-  const dayTitle = (k: string) =>
-    new Intl.DateTimeFormat(locale, { month: "short", day: "numeric", weekday: "short" }).format(new Date(`${k}T00:00`));
 
-  // Empty-cell click: desktop starts a new todo dated that day; mobile opens
-  // a day sheet instead (the chips are too cramped at 7 columns).
+  const openDay = (k: string) =>
+    onOpenDay(k, (byDay.get(k) ?? []).map((s) => s.item));
+  // Empty-cell click: desktop seeds the inline quick-add with that day;
+  // mobile opens the shared day sheet instead (chips are cramped at 7 cols).
   const cellClick = (k: string) => {
     if (window.matchMedia("(min-width: 640px)").matches) onCreateAt(k);
-    else setDayDialog({ day: k, items: (byDay.get(k) ?? []).map((s) => s.item) });
+    else openDay(k);
   };
-  const openDay = (k: string) =>
-    setDayDialog({ day: k, items: (byDay.get(k) ?? []).map((s) => s.item) });
 
   // Day granularity skips the 7-column grid: the day's todos render as full
   // rows (no track squeezing, whole titles visible) plus an add button.
@@ -2431,7 +2874,6 @@ function TodoCalendar({
     const list = (byDay.get(k) ?? []).map((s) => s.item);
     return (
       <div className="p-3 sm:p-4">
-        <MonthNav anchor={anchor} setAnchor={setAnchor} gran={gran} />
         <div className="rounded-lg border p-2">
           {list.length === 0 ? (
             <p className="px-1 py-2 text-sm text-muted-foreground">{t("knowledge.noTodos")}</p>
@@ -2451,41 +2893,16 @@ function TodoCalendar({
             <PlusIcon className="mr-1 h-3 w-3" /> {t("knowledge.newTodo")}
           </Button>
         </div>
-        {undated.length > 0 && <UndatedStrip items={undated} open={undatedOpen} onToggle={() => setUndatedOpen((v) => !v)} onOpen={onOpenItem} onDelete={onDelete} />}
-        <Dialog open={dayDialog !== null} onOpenChange={(o) => { if (!o) setDayDialog(null); }}>
-          <DialogContent>
-            <DialogHeader>
-              <DialogTitle>{dayDialog ? dayTitle(dayDialog.day) : ""}</DialogTitle>
-            </DialogHeader>
-            <div className="space-y-1.5">
-              {(dayDialog?.items ?? []).length === 0 && (
-                <p className="text-sm text-muted-foreground">{t("knowledge.noTodos")}</p>
-              )}
-              {(dayDialog?.items ?? []).map((it) => (
-                <TodoRow key={it.src.id} item={it} onOpen={(x) => { setDayDialog(null); onOpenItem(x); }} onDelete={onDelete} />
-              ))}
-            </div>
-            <DialogFooter>
-              <Button
-                variant="outline"
-                onClick={() => { const dk = dayDialog?.day; setDayDialog(null); if (dk) onCreateAt(dk); }}
-              >
-                <PlusIcon className="mr-1 h-3 w-3" /> {t("knowledge.newTodo")}
-              </Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
       </div>
     );
   }
 
-  // Week cells are taller and allow twice the bar tracks of the month grid.
-  const maxTracks = gran === "week" ? 6 : 3;
-  const cellMinH = gran === "week" ? "min-h-[110px] sm:min-h-[170px]" : "min-h-[76px] sm:min-h-[96px]";
+  // Week cells are taller and allow more bar tracks than the month grid.
+  const maxTracks = gran === "week" ? 8 : 4;
+  const cellMinH = gran === "week" ? "min-h-[140px] sm:min-h-[220px]" : "min-h-[100px] sm:min-h-[140px]";
 
   return (
     <div className="p-3 sm:p-4">
-      <MonthNav anchor={anchor} setAnchor={setAnchor} gran={gran} />
       <div className="overflow-hidden rounded-lg border">
         <div className="grid grid-cols-7 border-b bg-muted/30">
           {dowLabelList.map((d, i) => (
@@ -2573,32 +2990,14 @@ function TodoCalendar({
           })}
         </div>
       </div>
-      {undated.length > 0 && <UndatedStrip items={undated} open={undatedOpen} onToggle={() => setUndatedOpen((v) => !v)} onOpen={onOpenItem} onDelete={onDelete} />}
-      <Dialog open={dayDialog !== null} onOpenChange={(o) => { if (!o) setDayDialog(null); }}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{dayDialog ? dayTitle(dayDialog.day) : ""}</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-1.5">
-            {(dayDialog?.items ?? []).length === 0 && (
-              <p className="text-sm text-muted-foreground">{t("knowledge.noTodos")}</p>
-            )}
-            {(dayDialog?.items ?? []).map((it) => (
-              <TodoRow key={it.src.id} item={it} onOpen={(x) => { setDayDialog(null); onOpenItem(x); }} onDelete={onDelete} />
-            ))}
-          </div>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => { const k = dayDialog?.day; setDayDialog(null); if (k) onCreateAt(k); }}
-            >
-              <PlusIcon className="mr-1 h-3 w-3" /> {t("knowledge.newTodo")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
     </div>
   );
+}
+
+// dayTitle formats a YYYY-MM-DD key for the shared day-sheet dialog title.
+function dayTitle(k: string, locale: string): string {
+  return new Intl.DateTimeFormat(locale, { month: "short", day: "numeric", weekday: "short" })
+    .format(new Date(`${k}T00:00`));
 }
 
 // TodoTip is the hover preview shared by the gantt name cell, the gantt bar,
@@ -2728,18 +3127,14 @@ function TodoGantt({
   items,
   loading,
   anchor,
-  setAnchor,
   gran,
   onOpenItem,
-  onDelete,
 }: {
   items: FlashItem[];
   loading: boolean;
   anchor: Date;
-  setAnchor: (d: Date) => void;
   gran: CalGran;
   onOpenItem: (it: FlashItem) => void;
-  onDelete: (id: string) => void;
 }) {
   const t = useT();
   const { locale } = useLocale();
@@ -2782,14 +3177,7 @@ function TodoGantt({
 
   // The range follows gran: the anchor month, its Monday-first week, or the
   // anchor day alone (rendered as the 24-hour column grid below).
-  const { start, days } = useMemo(() => {
-    if (gran === "month") {
-      const s = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
-      return { start: s, days: new Date(s.getFullYear(), s.getMonth() + 1, 0).getDate() };
-    }
-    if (gran === "week") return { start: startOfWeek(anchor), days: 7 };
-    return { start: startOfDay(anchor), days: 1 };
-  }, [anchor, gran]);
+  const { start, days } = useMemo(() => todoRange(anchor, gran), [anchor, gran]);
 
   const cols = gran === "day" ? 24 : days;
   const gridCols = { gridTemplateColumns: "repeat(" + cols + ", minmax(0, 1fr))" };
@@ -2874,8 +3262,6 @@ function TodoGantt({
   }, [items, gran, start]);
 
   const laneCount = gran === "day" ? hourRows.length : rows.length;
-  const countKey = gran === "month" ? "knowledge.ganttThisMonth"
-    : gran === "week" ? "knowledge.ganttThisWeek" : "knowledge.ganttThisDay";
 
   // dayTicks shade weekends and highlight today; hourTicks draw the
   // now-line when the range is today. Both render behind every lane.
@@ -2904,9 +3290,6 @@ function TodoGantt({
 
   return (
     <div className="p-3 sm:p-4">
-      <MonthNav anchor={anchor} setAnchor={setAnchor} gran={gran}>
-        <span className="ml-auto text-xs text-muted-foreground">{t(countKey, { n: laneCount })}</span>
-      </MonthNav>
       {loading ? (
         <p className="text-xs text-muted-foreground">{t("common.loading")}</p>
       ) : laneCount === 0 ? (
