@@ -268,7 +268,7 @@ const en: Record<string, string> = {
   // Chat row actions (shared sidebar "..." menu)
   "chatActions.menuLabel": "Chat actions",
   "chatActions.deleteTitle": "Delete chat",
-  "chatActions.deleteConfirm": "Delete {title}? The full message history for this chat will be removed and cannot be recovered.",
+  "chatActions.deleteConfirm": "Delete {title}? The full message history and the workspace files this chat produced will be removed and cannot be recovered.",
   "chatActions.editTitle": "Edit chat title",
   "chatActions.editDesc": "Rename this chat so it's easier to find in the sidebar.",
   "chatActions.titlePlaceholder": "Chat title",

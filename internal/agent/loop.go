@@ -2302,7 +2302,7 @@ func (a *Agent) WebChatSessions() []session.WebSession {
 
 // DeleteWebChatSession removes a chat session (any channel) by the URL
 // token — accepts either session_key or legacy web chat_id.
-func (a *Agent) DeleteWebChatSession(sessionId string) error {
+func (a *Agent) DeleteWebChatSession(ctx context.Context, sessionId string) error {
 	// Capture the project before the row is gone, so the shared card's
 	// index row for this chat can be reconciled away right after.
 	key := a.sessions.ResolveSessionKey(sessionId)
@@ -2313,8 +2313,38 @@ func (a *Agent) DeleteWebChatSession(sessionId string) error {
 	if err := a.sessions.DeleteSessionByID(sessionId); err != nil {
 		return err
 	}
+	// Purge the chat's own scope: release the sandbox first so it can't
+	// write back mid-purge, then drop the workspace subtree. Both are
+	// best-effort — the row is already gone, so a failure only leaves the
+	// pre-fix orphan state. Project-root shared files and other chats'
+	// subtrees are untouched.
+	if key != "" {
+		a.releaseSandbox("DeleteWebChatSession", pid, key)
+		if a.workspaceStore != nil {
+			// The purge runs to completion once the row is gone: the
+			// request context may already be canceled by the time a large
+			// S3 scope finishes deleting.
+			if err := a.workspaceStore.DeleteScope(context.WithoutCancel(ctx), a.name, pid, key); err != nil {
+				slog.Warn("DeleteWebChatSession: workspace purge failed",
+					"agent", a.name, "session", key, "error", err)
+			}
+		}
+	}
 	a.reconcileProjectCardFor(pid)
 	return nil
+}
+
+// releaseSandbox tears down any live sandbox bound to this chat.
+// Best-effort: a release failure is logged, never fatal — the caller has
+// its own cleanup to finish.
+func (a *Agent) releaseSandbox(op, pid, key string) {
+	if a.sandboxPool == nil {
+		return
+	}
+	if err := a.sandboxPool.Release(a.name, pid, key); err != nil {
+		slog.Warn(op+": sandbox release failed",
+			"agent", a.name, "session", key, "error", err)
+	}
 }
 
 // RenameWebChatSession sets a custom title for a chat session (any
@@ -2378,12 +2408,7 @@ func (a *Agent) MoveWebChatSession(ctx context.Context, sessionId, projectID str
 	if oldProject == projectID {
 		return nil
 	}
-	if a.sandboxPool != nil {
-		if err := a.sandboxPool.Release(a.name, oldProject, key); err != nil {
-			slog.Warn("MoveWebChatSession: sandbox release failed",
-				"agent", a.name, "session", key, "error", err)
-		}
-	}
+	a.releaseSandbox("MoveWebChatSession", oldProject, key)
 	if a.workspaceStore != nil {
 		if err := a.workspaceStore.Move(ctx, a.name, oldProject, key, projectID, key); err != nil {
 			return fmt.Errorf("workspace move: %w", err)

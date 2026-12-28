@@ -268,7 +268,7 @@ const zhCN: Record<string, string> = {
   // Chat row actions (shared sidebar "..." menu)
   "chatActions.menuLabel": "聊天操作",
   "chatActions.deleteTitle": "删除聊天",
-  "chatActions.deleteConfirm": "删除 {title}？此聊天的完整消息历史将被移除，且无法恢复。",
+  "chatActions.deleteConfirm": "删除 {title}？此聊天的完整消息历史及其产生的工作区文件将被移除，且无法恢复。",
   "chatActions.editTitle": "编辑聊天标题",
   "chatActions.editDesc": "重命名此聊天，便于在侧边栏中查找。",
   "chatActions.titlePlaceholder": "聊天标题",

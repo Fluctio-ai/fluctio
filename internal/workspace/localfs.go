@@ -390,6 +390,20 @@ func isVenvLayout(entries []os.DirEntry) bool {
 	return cfg && sub
 }
 
+// DeleteScope drops the scope directory in one RemoveAll. scopeDir keeps
+// safeScopeSegment containment, so legacy chat-id keys with '@'/'.' fail
+// closed instead of escaping the workspace root.
+func (f *LocalFS) DeleteScope(_ context.Context, agentID, projectID, sessionID string) error {
+	if err := rejectAgentRootScope(projectID, sessionID); err != nil {
+		return err
+	}
+	dir, err := f.scopeDir(agentID, projectID, sessionID)
+	if err != nil {
+		return err
+	}
+	return os.RemoveAll(dir)
+}
+
 // Move renames the source scope dir to the destination scope dir.
 // LocalFS gets it for free as a single os.Rename — both source and
 // destination live under the same agent root, so the kernel handles

@@ -72,6 +72,14 @@ type Store interface {
 	// has no objects.
 	Move(ctx context.Context, agentID, fromProjectID, fromSessionID, toProjectID, toSessionID string) error
 
+	// DeleteScope removes every object in one (project, session) workspace
+	// scope — used when a chat is deleted so its files don't outlive it as
+	// an orphaned subtree. Implementations must reject both ids empty (the
+	// shared agent root) and keep scope-segment validation, so legacy
+	// chat-id keys with '@'/'.' fail closed. Local stores drop the scope
+	// directory in one RemoveAll; S3 streams batched deletes.
+	DeleteScope(ctx context.Context, agentID, projectID, sessionID string) error
+
 	SignedURL(ctx context.Context, agentID, projectID, sessionID, path string, ttl time.Duration) (string, error)
 }
 
@@ -117,6 +125,15 @@ func dirPrefix(p string) string {
 		return ""
 	}
 	return strings.Trim(p, "/") + "/"
+}
+
+// rejectAgentRootScope guards DeleteScope implementations: the shared
+// agent root (both ids empty) is never a deletable scope.
+func rejectAgentRootScope(projectID, sessionID string) error {
+	if projectID == "" && sessionID == "" {
+		return errors.New("workspace: refusing to delete the whole agent root")
+	}
+	return nil
 }
 
 // Common errors. Implementations should wrap these with fmt.Errorf("%w: ...")

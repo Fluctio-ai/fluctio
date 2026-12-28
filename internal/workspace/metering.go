@@ -13,8 +13,8 @@ import (
 type MeterFunc func(ctx context.Context, agentID string, bytes int64)
 
 // Metered wraps an existing Store to count bytes flowing through Put.
-// Get / Stat / List / ListPrefixes / Delete / SignedURL pass through
-// untouched.
+// Get / Stat / List / ListPrefixes / Delete / DeleteScope / SignedURL
+// pass through untouched.
 type Metered struct {
 	inner Store
 	meter MeterFunc
@@ -80,6 +80,10 @@ func (m *Metered) ListPrefixes(ctx context.Context, agentID, prefix string) ([]O
 
 func (m *Metered) Delete(ctx context.Context, agentID, projectID, sessionID, path string) error {
 	return m.inner.Delete(ctx, agentID, projectID, sessionID, path)
+}
+
+func (m *Metered) DeleteScope(ctx context.Context, agentID, projectID, sessionID string) error {
+	return m.inner.DeleteScope(ctx, agentID, projectID, sessionID)
 }
 
 func (m *Metered) Move(ctx context.Context, agentID, fromProjectID, fromSessionID, toProjectID, toSessionID string) error {

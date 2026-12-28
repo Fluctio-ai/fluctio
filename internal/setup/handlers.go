@@ -2280,7 +2280,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusNotFound, map[string]any{"error": "agent not found"})
 		return
 	}
-	if err := ag.DeleteWebChatSession(r.PathValue("key")); err != nil {
+	if err := ag.DeleteWebChatSession(r.Context(), r.PathValue("key")); err != nil {
 		if errors.Is(err, store.ErrSessionHasChildren) {
 			jsonResponse(w, http.StatusConflict, map[string]any{
 				"error": "this chat has forked branches — delete them first",

@@ -243,6 +243,13 @@ func (w *fakeWorkspace) Delete(ctx context.Context, agentID, projectID, sessionI
 	return nil
 }
 
+func (w *fakeWorkspace) DeleteScope(ctx context.Context, agentID, projectID, sessionID string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.objects, wsScopeKey(agentID, scopeForKey(projectID, sessionID)))
+	return nil
+}
+
 func (w *fakeWorkspace) Move(ctx context.Context, agentID, fromProjectID, fromSessionID, toProjectID, toSessionID string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()

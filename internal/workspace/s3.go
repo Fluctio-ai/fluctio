@@ -175,6 +175,37 @@ func (s *S3) listUnder(ctx context.Context, full, anchor string) ([]ObjectInfo, 
 	return out, nil
 }
 
+// DeleteScope streams the scope's keys into batched RemoveObjects calls
+// (minio packs 1000 keys per request). Keys are collected first so the
+// channel can be pre-filled and closed — no producer goroutine needed,
+// and a 33k-file scope costs ~33 requests instead of 33k single Deletes.
+func (s *S3) DeleteScope(ctx context.Context, agentID, projectID, sessionID string) error {
+	if err := rejectAgentRootScope(projectID, sessionID); err != nil {
+		return err
+	}
+	var keys []string
+	for obj := range s.client.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{
+		Prefix:    s.scopePrefix(agentID, projectID, sessionID),
+		Recursive: true,
+	}) {
+		if obj.Err != nil {
+			return obj.Err
+		}
+		keys = append(keys, obj.Key)
+	}
+	ch := make(chan minio.ObjectInfo, len(keys))
+	for _, k := range keys {
+		ch <- minio.ObjectInfo{Key: k}
+	}
+	close(ch)
+	for rerr := range s.client.RemoveObjects(ctx, s.bucket, ch, minio.RemoveObjectsOptions{}) {
+		if rerr.Err != nil {
+			return rerr.Err
+		}
+	}
+	return nil
+}
+
 func (s *S3) Delete(ctx context.Context, agentID, projectID, sessionID, p string) error {
 	err := s.client.RemoveObject(ctx, s.bucket, s.key(agentID, projectID, sessionID, p), minio.RemoveObjectOptions{})
 	if err != nil && !isS3NotFound(err) {

@@ -59,7 +59,7 @@ type AgentHandle interface {
 	RollbackPendingUserWeb(sessionId, projectIDHint string) bool
 	WebChatHistory(sessionId string, beforeSeq, limit int) ([]map[string]any, int, bool)
 	WebChatSessions() []session.WebSession
-	DeleteWebChatSession(sessionId string) error
+	DeleteWebChatSession(ctx context.Context, sessionId string) error
 	RenameWebChatSession(sessionId, title string) error
 	// SetWebChatSessionChatOnly flips the chat's pure-conversation mode
 	// (no tools sent to the LLM for turns in that session).
