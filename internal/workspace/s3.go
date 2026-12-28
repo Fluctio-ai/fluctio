@@ -135,15 +135,32 @@ func (s *S3) Stat(ctx context.Context, agentID, projectID, sessionID, p string) 
 
 func (s *S3) List(ctx context.Context, agentID, projectID, sessionID string) ([]ObjectInfo, error) {
 	prefix := s.scopePrefix(agentID, projectID, sessionID)
+	return s.listUnder(ctx, prefix, prefix)
+}
+
+// ListPrefixes implements Store.ListPrefixes: the objects under one
+// agent-relative directory prefix, one Prefix-scoped ListObjects stream.
+// There is no dependency-tree pruning here — keys stream from the remote
+// with no directory markers to stat; the paths that feed this (skills
+// mirror, scoped file panels) hold small object sets by construction.
+func (s *S3) ListPrefixes(ctx context.Context, agentID, prefix string) ([]ObjectInfo, error) {
+	base := s.scopePrefix(agentID, "", "")
+	return s.listUnder(ctx, base+dirPrefix(prefix), base)
+}
+
+// listUnder streams every object whose key starts with full, with its path
+// made relative to anchor — the scope prefix for List, the agent root for
+// ListPrefixes.
+func (s *S3) listUnder(ctx context.Context, full, anchor string) ([]ObjectInfo, error) {
 	var out []ObjectInfo
 	for obj := range s.client.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{
-		Prefix:    prefix,
+		Prefix:    full,
 		Recursive: true,
 	}) {
 		if obj.Err != nil {
 			return nil, obj.Err
 		}
-		rel := strings.TrimPrefix(obj.Key, prefix)
+		rel := strings.TrimPrefix(obj.Key, anchor)
 		ctype := obj.ContentType
 		if ctype == "" {
 			ctype = mime.TypeByExtension(filepath.Ext(rel))

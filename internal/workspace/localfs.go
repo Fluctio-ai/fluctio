@@ -215,12 +215,8 @@ func (f *LocalFS) Stat(ctx context.Context, agentID, projectID, sessionID, path 
 	if err != nil {
 		return nil, err
 	}
-	return &ObjectInfo{
-		Path:        path,
-		Size:        info.Size(),
-		ContentType: mime.TypeByExtension(filepath.Ext(path)),
-		ModTime:     info.ModTime().UTC(),
-	}, nil
+	o := objectInfo(path, info)
+	return &o, nil
 }
 
 // List walks files under the scope dir. With projectID and sessionID
@@ -284,18 +280,114 @@ func (f *LocalFS) List(ctx context.Context, agentID, projectID, sessionID string
 		if err != nil {
 			return err
 		}
-		out = append(out, ObjectInfo{
-			Path:        filepath.ToSlash(rel),
-			Size:        info.Size(),
-			ContentType: mime.TypeByExtension(filepath.Ext(p)),
-			ModTime:     info.ModTime().UTC(),
-		})
+		out = append(out, objectInfo(filepath.ToSlash(rel), info))
 		return nil
 	})
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	return out, nil
+}
+
+// ListPrefixes implements Store.ListPrefixes via an os.ReadDir recursion
+// (walkSubtree); pruning is enumeration-only, per the interface contract.
+func (f *LocalFS) ListPrefixes(ctx context.Context, agentID, prefix string) ([]ObjectInfo, error) {
+	dir, err := f.scopeDir(agentID, "", "")
+	if err != nil {
+		return nil, err
+	}
+	var out []ObjectInfo
+	if err := walkSubtree(ctx, dir, "", dirPrefix(prefix), &out); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	return out, nil
+}
+
+// walkSubtree appends the regular files under dir — whose agent-relative
+// slash path is rel, "" for the agent root — to out, reading each
+// directory once with os.ReadDir and descending only where kept:
+//
+//   - directories inside prefix, plus the ancestors leading into it
+//   - never the root itself, and never dependency trees: build-artifact
+//     dirs, __pycache__, and virtualenv roots (recognised from the
+//     directory's own entry list, so no per-directory marker stat)
+//
+// Symlinked directories are not followed — same as filepath.WalkDir.
+// Cancellation is checked once per directory.
+func walkSubtree(ctx context.Context, dir, rel, prefix string, out *[]ObjectInfo) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	if rel != "" && isVenvLayout(entries) {
+		return nil
+	}
+	for _, e := range entries {
+		erel := e.Name()
+		if rel != "" {
+			erel = rel + "/" + erel
+		}
+		if e.IsDir() {
+			if IsBuildArtifactDir(e.Name()) || e.Name() == "__pycache__" || !inPrefixScope(erel, prefix, true) {
+				continue
+			}
+			if err := walkSubtree(ctx, filepath.Join(dir, e.Name()), erel, prefix, out); err != nil {
+				return err
+			}
+			continue
+		}
+		if !inPrefixScope(erel, prefix, false) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			return err
+		}
+		*out = append(*out, objectInfo(erel, info))
+	}
+	return nil
+}
+
+// inPrefixScope reports whether the agent-relative slash path erel belongs
+// to prefix ("" = whole root). A directory also counts when it is an
+// ancestor of prefix, so the walk can reach the subtree.
+func inPrefixScope(erel, prefix string, dir bool) bool {
+	if prefix == "" || strings.HasPrefix(erel, prefix) {
+		return true
+	}
+	return dir && strings.HasPrefix(prefix, erel+"/")
+}
+
+// objectInfo assembles an ObjectInfo from a path (any form — Ext reads the
+// basename) and its file info; the single constructor for this file.
+func objectInfo(path string, info os.FileInfo) ObjectInfo {
+	return ObjectInfo{
+		Path:        path,
+		Size:        info.Size(),
+		ContentType: mime.TypeByExtension(filepath.Ext(path)),
+		ModTime:     info.ModTime().UTC(),
+	}
+}
+
+// isVenvLayout reports whether a directory's own entries mark it as a
+// Python virtualenv root: pyvenv.cfg (written by venv, virtualenv and uv
+// alike) plus the bin / Scripts / lib subtree a real venv always has. The
+// second check keeps a stray pyvenv.cfg dropped into a content directory
+// from hiding that directory wholesale.
+func isVenvLayout(entries []os.DirEntry) bool {
+	cfg, sub := false, false
+	for _, e := range entries {
+		switch e.Name() {
+		case "pyvenv.cfg":
+			cfg = true
+		case "bin", "Scripts", "lib", "Lib":
+			sub = sub || e.IsDir()
+		}
+	}
+	return cfg && sub
 }
 
 // Move renames the source scope dir to the destination scope dir.

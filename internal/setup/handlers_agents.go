@@ -1220,16 +1220,16 @@ func (s *Server) handleAgentFileList(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAgentReadable(w, r, id) {
 		return
 	}
-	// Always List with project + session both empty so returned paths
-	// stay agent-relative (e.g. "sessions/<sid>/foo.png" or
-	// "projects/<pid>/notes.md") — the download endpoint expects that
-	// shape, and filtering here is cheaper than two divergent code paths.
-	objects, err := s.workspaceStore.List(r.Context(), id, "", "")
+	scope := s.fileScopeForRequest(r, id)
+	// Walk only the scope's subtree (the agent-wide browser walks the
+	// whole root). Returned paths stay agent-relative either way —
+	// "sessions/<sid>/foo.png" / "projects/<pid>/notes.md" — which the
+	// download endpoint and the client's stripPrefixes both expect.
+	objects, err := scope.list(r.Context(), s.workspaceStore, id)
 	if err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	scope := s.fileScopeForRequest(r, id)
 	files := make([]map[string]any, 0, len(objects))
 	for _, o := range objects {
 		if !scope.acceptPath(o.Path) {
@@ -1278,9 +1278,26 @@ func (s *Server) handleAgentFileList(w http.ResponseWriter, r *http.Request) {
 // project root instead of as nested projects/<pid>/… folders. Empty
 // for the agent-wide browser (paths are already rootless there).
 type fileScope struct {
+	// walkPrefix is the agent-relative directory root list() enumerates;
+	// "" = whole agent root (admin browser). Project chats walk the
+	// project root so shared project-root files still surface (acceptPath
+	// drops sibling chats' entries).
+	walkPrefix string
+	// acceptPath reports whether an agent-relative path belongs to this
+	// scope. nil means the reject scope: nothing is in bounds, and list
+	// must not touch the store — a non-owner probing session ids on a
+	// public agent must not cost a walk.
 	acceptPath    func(string) bool
 	archiveSuffix string
 	stripPrefixes []string
+}
+
+// list enumerates the store for this scope.
+func (sc fileScope) list(ctx context.Context, st workspace.Store, agentID string) ([]workspace.ObjectInfo, error) {
+	if sc.acceptPath == nil {
+		return nil, nil
+	}
+	return st.ListPrefixes(ctx, agentID, sc.walkPrefix)
 }
 
 // stripScopePrefix removes the deepest known scope prefix from an
@@ -1323,7 +1340,7 @@ func stripScopePrefix(p string) string {
 // a non-owner can't widen into another user's files on a public agent
 // just by guessing/leaking a chat_id.
 func rejectAllScope() fileScope {
-	return fileScope{acceptPath: func(string) bool { return false }}
+	return fileScope{}
 }
 
 func (s *Server) fileScopeForRequest(r *http.Request, agentID string) fileScope {
@@ -1337,6 +1354,7 @@ func (s *Server) fileScopeForRequest(r *http.Request, agentID string) fileScope 
 	if rawSession == "" && rawProject != "" {
 		prefix := "projects/" + rawProject + "/"
 		return fileScope{
+			walkPrefix:    prefix,
 			acceptPath:    func(p string) bool { return strings.HasPrefix(p, prefix) },
 			archiveSuffix: rawProject,
 			stripPrefixes: []string{prefix},
@@ -1365,6 +1383,7 @@ func (s *Server) fileScopeForRequest(r *http.Request, agentID string) fileScope 
 		ownPrefix := "projects/" + pid + "/" + scopeKey + "/"
 		rootPrefix := "projects/" + pid + "/"
 		return fileScope{
+			walkPrefix: rootPrefix,
 			acceptPath: func(p string) bool {
 				if strings.HasPrefix(p, ownPrefix) {
 					return true
@@ -1397,6 +1416,7 @@ func (s *Server) fileScopeForRequest(r *http.Request, agentID string) fileScope 
 	}
 	prefix := "sessions/" + scopeKey + "/"
 	return fileScope{
+		walkPrefix:    prefix,
 		acceptPath:    func(p string) bool { return strings.HasPrefix(p, prefix) },
 		archiveSuffix: scopeKey,
 		stripPrefixes: []string{prefix},
@@ -1416,12 +1436,12 @@ func (s *Server) handleAgentFilesZip(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAgentReadable(w, r, id) {
 		return
 	}
-	objects, err := s.workspaceStore.List(r.Context(), id, "", "")
+	scope := s.fileScopeForRequest(r, id)
+	objects, err := scope.list(r.Context(), s.workspaceStore, id)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	scope := s.fileScopeForRequest(r, id)
 	archiveName := fmt.Sprintf("%s.zip", id)
 	if scope.archiveSuffix != "" {
 		archiveName = fmt.Sprintf("%s-%s.zip", id, scope.archiveSuffix)

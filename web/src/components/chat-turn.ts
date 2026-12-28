@@ -597,3 +597,27 @@ export function reconcileTurnFiles(opts: {
   }
   return { diffFiles, allFiles };
 }
+
+// attachProducedFiles patches history tool-group bubbles with the files
+// their tool calls produced, keeping only paths the workspace listing
+// confirms (extractProducedFiles supplies candidates, the listing the
+// sizes). Copy-on-write: returns `prev` itself when nothing matched, so a
+// React setState updater can skip the re-render entirely. Bubbles that
+// already carry files (the live streaming path attached them) stay put.
+export function attachProducedFiles(
+  prev: ChatMessage[],
+  scopePrefixes: string[],
+  sizeByPath: Map<string, number | undefined>,
+): ChatMessage[] {
+  let next = prev;
+  prev.forEach((m, idx) => {
+    if (m.role !== "tool-group" || !m.toolCalls || m.toolCalls.length === 0 || m.files) return;
+    const produced = extractProducedFiles(m.toolCalls, scopePrefixes, (p) => sizeByPath.has(p))
+      .filter((f) => sizeByPath.has(f.path))
+      .map((f) => ({ path: f.path, size: sizeByPath.get(f.path) ?? f.size }));
+    if (produced.length === 0) return;
+    if (next === prev) next = prev.slice();
+    next[idx] = { ...m, files: produced };
+  });
+  return next;
+}

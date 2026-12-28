@@ -230,6 +230,12 @@ func (w *fakeWorkspace) List(ctx context.Context, agentID, projectID, sessionID 
 	return out, nil
 }
 
+func (w *fakeWorkspace) ListPrefixes(ctx context.Context, agentID, prefix string) ([]workspace.ObjectInfo, error) {
+	// Test fake: same full listing, ignoring the prefix — nothing in the
+	// sandbox tests exercises prefix-scoped enumeration.
+	return w.List(ctx, agentID, "", "")
+}
+
 func (w *fakeWorkspace) Delete(ctx context.Context, agentID, projectID, sessionID, p string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()

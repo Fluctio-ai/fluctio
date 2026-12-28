@@ -45,6 +45,17 @@ func buildKey(skillName, relPath string) string {
 	return skillsKeyPrefix + "/" + skillName + "/" + rel
 }
 
+// splitSkillKey splits a skills/<name>/<file> store key into the path
+// under skills/ and the leading skill folder name ("" when the key has no
+// folder segment — e.g. a stray file directly under skills/).
+func splitSkillKey(key string) (rest, name string) {
+	rest = strings.TrimPrefix(key, skillsKeyPrefix+"/")
+	if n, _, ok := strings.Cut(rest, "/"); ok && n != "" {
+		name = n
+	}
+	return rest, name
+}
+
 // SyncSkillUp uploads every file under <rootDir>/<skillName>/ to the
 // object store under <owner>/skills/<skillName>/. Symlinks are followed
 // (os.Lstat filter excludes them to avoid duplicating targets). Safe to
@@ -107,16 +118,14 @@ func DeleteSkillUp(ctx context.Context, ws workspace.Store, owner, skillName str
 	if ws == nil {
 		return nil
 	}
-	objs, err := ws.List(ctx, owner, "", "")
+	// List only this skill's subtree — the store scopes the walk, so no
+	// in-memory filter is needed. buildKey(name, "") is skills/<name>/.
+	objs, err := ws.ListPrefixes(ctx, owner, buildKey(skillName, ""))
 	if err != nil {
 		return fmt.Errorf("list skills for %s: %w", owner, err)
 	}
-	prefix := skillsKeyPrefix + "/" + skillName + "/"
 	removed := 0
 	for _, o := range objs {
-		if !strings.HasPrefix(o.Path, prefix) {
-			continue
-		}
 		if err := ws.Delete(ctx, owner, "", "", o.Path); err != nil {
 			if errors.Is(err, workspace.ErrNotFound) {
 				continue
@@ -152,25 +161,24 @@ func HydrateSkillsDown(ctx context.Context, ws workspace.Store, owner, rootDir s
 	if ws == nil {
 		return nil
 	}
-	objs, err := ws.List(ctx, owner, "", "")
+	// Prefix-scoped listing: under the owner scope sit every session's and
+	// project's workspace files too, and full-listing them just to find
+	// skills/<name>/<file> keys walked the whole tree on every call —
+	// including once per turn via the agent loop's skill refresh. Every
+	// returned path is under skills/ by construction.
+	objs, err := ws.ListPrefixes(ctx, owner, skillsKeyPrefix)
 	if err != nil {
 		return fmt.Errorf("list object store skills for %s: %w", owner, err)
 	}
-	prefix := skillsKeyPrefix + "/"
 
 	// Remote view: which skill-name directories exist in the store.
 	remoteSkills := make(map[string]bool)
 	fetched := 0
 	for _, o := range objs {
-		if !strings.HasPrefix(o.Path, prefix) {
-			continue
+		rest, name := splitSkillKey(o.Path)
+		if name != "" {
+			remoteSkills[name] = true
 		}
-		rest := strings.TrimPrefix(o.Path, prefix)
-		slash := strings.IndexByte(rest, '/')
-		if slash > 0 {
-			remoteSkills[rest[:slash]] = true
-		}
-
 		target := filepath.Join(rootDir, filepath.FromSlash(rest))
 		if existing, statErr := os.Stat(target); statErr == nil && !existing.IsDir() {
 			// Same size → already hydrated. We overwrite remote keys on
@@ -256,22 +264,15 @@ func ListRemoteSkillNames(ctx context.Context, ws workspace.Store, owner string)
 	if ws == nil {
 		return nil, nil
 	}
-	objs, err := ws.List(ctx, owner, "", "")
+	objs, err := ws.ListPrefixes(ctx, owner, skillsKeyPrefix)
 	if err != nil {
 		return nil, err
 	}
-	prefix := skillsKeyPrefix + "/"
 	seen := make(map[string]bool)
 	for _, o := range objs {
-		if !strings.HasPrefix(o.Path, prefix) {
-			continue
+		if _, name := splitSkillKey(o.Path); name != "" {
+			seen[name] = true
 		}
-		rest := strings.TrimPrefix(o.Path, prefix)
-		slash := strings.IndexByte(rest, '/')
-		if slash <= 0 {
-			continue
-		}
-		seen[rest[:slash]] = true
 	}
 	out := make([]string, 0, len(seen))
 	for name := range seen {

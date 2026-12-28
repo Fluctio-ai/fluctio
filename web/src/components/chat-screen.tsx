@@ -24,8 +24,8 @@ import {
   type UserAttachment,
 } from "@/components/chat-events";
 import {
+  attachProducedFiles,
   createTurnEventHandler,
-  extractProducedFiles,
   reconcileTurnFiles,
   type ProducedFile,
   type TurnState,
@@ -1858,6 +1858,14 @@ export function ChatScreen() {
           return;
         }
         const built = buildChatMessages(history);
+        // Render as soon as history lands — the workspace listing below
+        // can take tens of seconds on a large store and must not hold
+        // the transcript hostage. File chips attach when it resolves.
+        setMessages(built);
+        earliestSeqRef.current = earliestSeq;
+        hasMoreRef.current = hasMore;
+        lastMsgSeqRef.current = latestHistorySeq(history);
+        setLoadedSessionId(sessionId);
         try {
           // Attribute files by the tool call that produced them, not by
           // filesystem mtime. mtime is wiped to "now" whenever the
@@ -1869,36 +1877,19 @@ export function ChatScreen() {
           // stay visible in the workspace browser (FilesSheet), which
           // lists listAgentFiles independently of bubble attribution.
           const listedRes = await listAgentFiles(selectedAgent, sessionId);
-          const listed = listedRes.files;
+          if (aborted) return;
           // The backend's scope resolution knows which project this chat
           // belongs to (the URL doesn't) — prefer its prefixes so shared
           // project-root files (math-course/…) attribute correctly too.
           setWsScopePrefixes(listedRes.scopePrefixes);
-          const sizeByPath = new Map(listed.map((f) => [f.path, f.size]));
-          // Ordinary agents scope project-chat writes to projects/<pid>/<sid>/
-          // while coding-root agents land at the project root — try the
-          // per-chat subdir first, fall back to the root (see
-          // extractProducedFiles). Loose chats have a single layout.
-          const scopePrefixes = listedRes.scopePrefixes.length
-            ? listedRes.scopePrefixes
-            : urlProjectId
-              ? [`projects/${urlProjectId}/${sessionId}/`, `projects/${urlProjectId}/`]
-              : [`sessions/${sessionId}/`];
-          for (let idx = 0; idx < built.length; idx++) {
-            const m = built[idx];
-            if (m.role !== "tool-group" || !m.toolCalls || m.toolCalls.length === 0) continue;
-            const produced = extractProducedFiles(m.toolCalls, scopePrefixes, (p) => sizeByPath.has(p))
-              .filter((f) => sizeByPath.has(f.path))
-              .map((f) => ({ path: f.path, size: sizeByPath.get(f.path) ?? f.size }));
-            if (produced.length > 0) built[idx] = { ...m, files: produced };
-          }
-        } catch { /* listing failed — fall back to no panel */ }
-        if (aborted) return;
-        setMessages(built);
-        earliestSeqRef.current = earliestSeq;
-        hasMoreRef.current = hasMore;
-        lastMsgSeqRef.current = latestHistorySeq(history);
-        setLoadedSessionId(sessionId);
+          const sizeByPath = new Map(listedRes.files.map((f) => [f.path, f.size]));
+          // scopePrefixes is authoritative — non-empty for any resolvable
+          // session — so the chat/<sid> layout knowledge stays in
+          // fileScopeForRequest instead of being re-derived here.
+          setMessages((prev) =>
+            attachProducedFiles(prev, listedRes.scopePrefixes || [], sizeByPath),
+          );
+        } catch { /* listing failed — transcript already rendered, chips just stay off */ }
       })
       .catch(() => {
         if (aborted) return;
@@ -1914,7 +1905,7 @@ export function ChatScreen() {
     return () => {
       aborted = true;
     };
-  }, [selectedAgent, sessionId, urlProjectId, setSessionInFlight]);
+  }, [selectedAgent, sessionId, setSessionInFlight]);
 
   // fetchOlderPage pulls one older page of history with the shared
   // cursor chain (before: earliestSeqRef) and prepends the rebuilt

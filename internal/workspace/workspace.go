@@ -16,6 +16,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"time"
 )
 
@@ -38,8 +39,9 @@ import (
 //	projectID="p", sid=""        → <root>/<agentID>/projects/p/<path>
 //
 // List with both empty returns EVERY object under the agent regardless
-// of project/session — used by the admin file browser. List with a
-// specific scope returns only that subtree.
+// of project/session, dependency trees included. List with a specific
+// scope returns only that subtree. UI enumeration (file browser, skills
+// mirror) goes through ListPrefixes instead.
 type Store interface {
 	Put(ctx context.Context, agentID, projectID, sessionID, path string, r io.Reader, size int64, contentType string) error
 
@@ -48,6 +50,13 @@ type Store interface {
 	Stat(ctx context.Context, agentID, projectID, sessionID, path string) (*ObjectInfo, error)
 
 	List(ctx context.Context, agentID, projectID, sessionID string) ([]ObjectInfo, error)
+
+	// ListPrefixes enumerates the objects under one agent-relative
+	// directory prefix ("" = whole agent root), paths kept agent-relative.
+	// It is a UI-facing view and prunes dependency trees — build-artifact
+	// dirs, __pycache__, Python virtualenvs — that List keeps returning so
+	// sandbox snapshot / hydrate can persist and restore them.
+	ListPrefixes(ctx context.Context, agentID, prefix string) ([]ObjectInfo, error)
 
 	Delete(ctx context.Context, agentID, projectID, sessionID, path string) error
 
@@ -99,6 +108,15 @@ func ScopeKeyPrefix(projectID, sessionID string) string {
 		return "sessions/" + sessionID
 	}
 	return ""
+}
+
+// dirPrefix canonicalizes a caller-supplied subtree prefix to the "a/b/"
+// form the backends match against; "" (whole agent root) stays "".
+func dirPrefix(p string) string {
+	if p == "" {
+		return ""
+	}
+	return strings.Trim(p, "/") + "/"
 }
 
 // Common errors. Implementations should wrap these with fmt.Errorf("%w: ...")
