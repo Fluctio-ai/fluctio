@@ -392,6 +392,7 @@ func (s *Server) Run(ctx context.Context) error {
 	mux.HandleFunc("POST /api/agents/{agentID}/research/{rid}/nodes/{nodeID}/stop", auth(s.handleResearchNodeStop))
 	mux.HandleFunc("POST /api/agents/{agentID}/research/{rid}/nodes/{nodeID}/retry", auth(s.handleResearchNodeRetry))
 	mux.HandleFunc("POST /api/agents/{agentID}/research/{rid}/compose", auth(s.handleResearchCompose))
+	mux.HandleFunc("GET /api/agents/{agentID}/research/{rid}/compose/status", auth(s.handleResearchComposeStatus))
 	mux.HandleFunc("POST /api/chat/stream", auth(s.handleChatStream))
 	mux.HandleFunc("POST /api/chat/team/stream", auth(s.handleTeamChatStream))
 	mux.HandleFunc("POST /api/chat/steer", auth(s.handleChatSteer))
@@ -525,6 +526,7 @@ func (s *Server) Run(ctx context.Context) error {
 	mux.HandleFunc("DELETE /api/agents/{id}/kb/sources/{sourceId}", auth(s.handleDeleteKBSource))
 	mux.HandleFunc("GET /api/agents/{id}/kb/sources/{sourceId}/entries", auth(s.handleListKBEntries))
 	mux.HandleFunc("GET /api/agents/{id}/kb/sources/{sourceId}/insights", agentAuth(s.handleKBGetInsights))
+	mux.HandleFunc("GET /api/agents/{id}/kb/sources/{sourceId}/insights/status", agentAuth(s.handleKBInsightStatus))
 	mux.HandleFunc("POST /api/agents/{id}/kb/sources/{sourceId}/insights/generate", agentAuth(s.handleKBGenerateInsights))
 	mux.HandleFunc("GET /api/agents/{id}/kb/stats", auth(s.handleGetKBStats))
 	mux.HandleFunc("POST /api/agents/{id}/kb/search", agentAuth(s.handleKBSearch))
@@ -557,6 +559,7 @@ func (s *Server) Run(ctx context.Context) error {
 	mux.HandleFunc("POST /api/agents/{id}/kb/cards/generate", agentAuth(s.handleKBCardsGenerate))
 	mux.HandleFunc("GET /api/agents/{id}/kb/pending", agentAuth(s.handleKBListPending))
 	mux.HandleFunc("POST /api/agents/{id}/kb/pending/{pendingId}/resolve", agentAuth(s.handleKBResolvePending))
+	mux.HandleFunc("GET /api/agents/{id}/kb/pending/{pendingId}/merge/status", agentAuth(s.handleKBMergeStatus))
 
 	// Wiki: LLM-generated structured pages derived from KB sources.
 	mux.HandleFunc("GET /api/agents/{id}/wiki/stats", agentAuth(s.handleWikiStats))
@@ -567,6 +570,7 @@ func (s *Server) Run(ctx context.Context) error {
 	mux.HandleFunc("PUT /api/agents/{id}/wiki/pages/{pageId}", agentAuth(s.handleWikiUpdatePage))
 	mux.HandleFunc("POST /api/agents/{id}/wiki/generate", agentAuth(s.handleWikiGenerate))
 	mux.HandleFunc("POST /api/agents/{id}/wiki/reindex-embed", agentAuth(s.handleWikiReindexEmbed))
+	mux.HandleFunc("GET /api/agents/{id}/wiki/reindex-embed/status", agentAuth(s.handleWikiReindexEmbedStatus))
 	mux.HandleFunc("GET /api/agents/{id}/wiki/progress", agentAuth(s.handleWikiProgress))
 	mux.HandleFunc("GET /api/agents/{id}/wiki/autogen-status", agentAuth(s.handleWikiAutogenStatus))
 
@@ -697,6 +701,7 @@ func (s *Server) Run(ctx context.Context) error {
 	mux.HandleFunc("GET /api/agents/{id}/memory", auth(s.handleGetAgentMemory))
 	mux.HandleFunc("PUT /api/agents/{id}/memory", auth(s.handleUpdateAgentMemory))
 	mux.HandleFunc("POST /api/agents/{id}/memory/reindex", auth(s.handleReindexAgentMemory))
+	mux.HandleFunc("GET /api/agents/{id}/memory/reindex/status", auth(s.handleReindexAgentMemoryStatus))
 	mux.HandleFunc("GET /api/agents/{id}/vectorization", auth(s.handleGetAgentVectorization))
 	mux.HandleFunc("PUT /api/agents/{id}/vectorization", auth(s.handleUpdateAgentVectorization))
 	mux.HandleFunc("GET /api/vectorization", auth(s.handleGetSystemVectorization))

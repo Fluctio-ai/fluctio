@@ -674,11 +674,11 @@ func (s *Server) kbInsightMaxTokens(agentID string) int {
 	return cfg.InsightMaxTokens
 }
 
-// handleKBGenerateInsights runs the deep-reading LLM pass synchronously and
-// returns the four generated sections. The call can take tens of seconds over
-// a long article, so the ctx gets a 180s budget and the web client shows a
-// loading state on the button. Errors are mapped to status codes so the client
-// can tell "not an article" (400) / "not found" (404) / "LLM failed" (500).
+// handleKBGenerateInsights starts the deep-reading LLM pass in the background
+// and returns 202 immediately. The call takes 1–4 minutes over a long article,
+// so holding the POST open hit gateway/mobile timeouts; the client polls
+// GET .../insights/status instead. The job context is detached from the
+// request so the work survives even a dropped poll connection.
 func (s *Server) handleKBGenerateInsights(w http.ResponseWriter, r *http.Request) {
 	agentID := r.PathValue("id")
 	sourceID := r.PathValue("sourceId")
@@ -697,38 +697,42 @@ func (s *Server) handleKBGenerateInsights(w http.ResponseWriter, r *http.Request
 		return
 	}
 	prov = s.scrubbedAgentProvider(r, agentID, prov)
-	// The generation runs detached from the client connection so gateway
-	// timeouts can't abort it mid-stream; the web client polls GET
-	// /insights when the POST comes back 502/504. 300s budget: 16384-token
-	// outputs on slower models can outgrow the old 180s.
-	ctx, cancel := detachedTimeout(r.Context(), 300*time.Second)
-	defer cancel()
 	insightBudget := s.kbInsightMaxTokens(agentID)
-	invoker := kb.InsightInvoker(func(ctx context.Context, messages []provider.Message) (string, error) {
-		return wiki.InvokeWithRetry(ctx, func(ctx context.Context, msgs []provider.Message) (string, error) {
-			// JSON mode: the insight payload embeds article quotes, where
-			// unescaped quotes are likeliest to break the downstream parse.
-			resp, err := prov.Chat(provider.WithJSONMode(ctx), msgs, nil, model, insightBudget, 0.3)
-			if err != nil {
-				return "", err
-			}
-			return resp.Content, nil
-		}, messages, 4)
-	})
-	ins, err := kbStore.GenerateInsights(ctx, agentID, sourceID, invoker, model, insightBudget)
-	if err != nil {
-		msg := err.Error()
-		status := http.StatusInternalServerError
-		switch {
-		case strings.Contains(msg, "not an article"):
-			status = http.StatusBadRequest
-		case strings.Contains(msg, "not found"), strings.Contains(msg, "no text"):
-			status = http.StatusNotFound
+	ok := asyncJobs.launch(r.Context(), insightsTaskKey(agentID, sourceID), 300*time.Second, func(ctx context.Context) (map[string]any, error) {
+		invoker := kb.InsightInvoker(func(ctx context.Context, messages []provider.Message) (string, error) {
+			return wiki.InvokeWithRetry(ctx, func(ctx context.Context, msgs []provider.Message) (string, error) {
+				// JSON mode: the insight payload embeds article quotes, where
+				// unescaped quotes are likeliest to break the downstream parse.
+				resp, err := prov.Chat(provider.WithJSONMode(ctx), msgs, nil, model, insightBudget, 0.3)
+				if err != nil {
+					return "", err
+				}
+				return resp.Content, nil
+			}, messages, 4)
+		})
+		ins, err := kbStore.GenerateInsights(ctx, agentID, sourceID, invoker, model, insightBudget)
+		if err != nil {
+			return nil, err
 		}
-		http.Error(w, msg, status)
+		return map[string]any{"source_id": ins.SourceID, "generated_at": ins.GeneratedAt}, nil
+	})
+	if !ok {
+		writeJSON(w, http.StatusConflict, map[string]any{"status": "already_running"})
 		return
 	}
-	writeJSON(w, http.StatusOK, ins)
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "started"})
+}
+
+// handleKBInsightStatus reports the in-flight/last generation state for one
+// article so the client can poll without holding the generate POST open.
+func (s *Server) handleKBInsightStatus(w http.ResponseWriter, r *http.Request) {
+	agentID := r.PathValue("id")
+	sourceID := r.PathValue("sourceId")
+	if agentID == "" || sourceID == "" {
+		http.Error(w, "missing id", http.StatusBadRequest)
+		return
+	}
+	writeAsyncStatus(w, insightsTaskKey(agentID, sourceID))
 }
 
 // handleKBListPending returns the agent's pending dedup entries — the cards
@@ -802,31 +806,46 @@ func (s *Server) handleKBResolvePending(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		prov = s.scrubbedAgentProvider(r, agentID, prov)
-		// Detached so the merge LLM rewrite survives gateway timeouts; the
-		// web client polls the pending list until this row disappears.
-		timeoutCtx, cancel := detachedTimeout(r.Context(), 180*time.Second)
-		defer cancel()
-		invoker := kb.InsightInvoker(func(ctx context.Context, messages []provider.Message) (string, error) {
-			return wiki.InvokeWithRetry(ctx, func(ctx context.Context, msgs []provider.Message) (string, error) {
-				resp, err := prov.Chat(ctx, msgs, nil, model, 8192, 0.3)
-				if err != nil {
-					return "", err
-				}
-				return resp.Content, nil
-			}, messages, 4)
+		// Backgrounded: the merge LLM rewrite takes long enough to hit gateway
+		// timeouts, so POST answers 202 and the client polls the merge status
+		// endpoint. The context is detached so a dropped connection can't
+		// cancel the rewrite or leave the pending row behind after success.
+		ok := asyncJobs.launch(r.Context(), kbMergeTaskKey(agentID, pendingID), 180*time.Second, func(timeoutCtx context.Context) (map[string]any, error) {
+			invoker := kb.InsightInvoker(func(ctx context.Context, messages []provider.Message) (string, error) {
+				return wiki.InvokeWithRetry(ctx, func(ctx context.Context, msgs []provider.Message) (string, error) {
+					resp, err := prov.Chat(ctx, msgs, nil, model, 8192, 0.3)
+					if err != nil {
+						return "", err
+					}
+					return resp.Content, nil
+				}, messages, 4)
+			})
+			if _, err := kbStore.MergeArticles(timeoutCtx, agentID, p.CandidateSourceID, p.Content, invoker, model, 8192); err != nil {
+				return nil, fmt.Errorf("merge failed: %w", err)
+			}
+			_ = kbStore.DeletePending(timeoutCtx, pendingID, agentID)
+			return map[string]any{"action": "merge", "source_id": p.CandidateSourceID}, nil
 		})
-		if _, err := kbStore.MergeArticles(timeoutCtx, agentID, p.CandidateSourceID, p.Content, invoker, model, 8192); err != nil {
-			http.Error(w, "merge failed: "+err.Error(), http.StatusInternalServerError)
+		if !ok {
+			writeJSON(w, http.StatusConflict, map[string]any{"action": "merge", "status": "already_running"})
 			return
 		}
-		// Delete with the detached ctx too — with r.Context() a gateway-cut
-		// client would leave this row behind right after a successful merge,
-		// and the web client polls for its disappearance.
-		_ = kbStore.DeletePending(timeoutCtx, pendingID, agentID)
-		writeJSON(w, http.StatusOK, map[string]any{"action": "merge", "source_id": p.CandidateSourceID})
+		writeJSON(w, http.StatusAccepted, map[string]any{"action": "merge", "status": "started"})
 	default:
 		http.Error(w, "unknown action (merge|create|skip)", http.StatusBadRequest)
 	}
+}
+
+// handleKBMergeStatus reports the in-flight/last merge state for one pending
+// entry (idle/running/done/failed + error/result).
+func (s *Server) handleKBMergeStatus(w http.ResponseWriter, r *http.Request) {
+	agentID := r.PathValue("id")
+	pendingID := r.PathValue("pendingId")
+	if agentID == "" || pendingID == "" {
+		http.Error(w, "missing id", http.StatusBadRequest)
+		return
+	}
+	writeAsyncStatus(w, kbMergeTaskKey(agentID, pendingID))
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

@@ -130,10 +130,11 @@ func (s *Server) handleTestReranker(w http.ResponseWriter, r *http.Request) {
 // --- /api/agents/{id}/memory/reindex (POST) ---
 //
 // Force re-vectorize every conversation summary for one agent: clears
-// the agent's existing vectors, re-embeds all summaries, returns counts.
-// Owner-only. Runs synchronously but the per-call pacing keeps it from
-// hammering the embedding API; for huge backlogs an operator should
-// rely on the background loop instead.
+// the agent's existing vectors, re-embeds all summaries in the background,
+// and returns 202 immediately — the client polls GET .../reindex/status for
+// the outcome. Per-call pacing keeps it from hammering the embedding API;
+// for huge backlogs an operator should rely on the background loop instead.
+// Owner-only.
 func (s *Server) handleReindexAgentMemory(w http.ResponseWriter, r *http.Request) {
 	if !s.requireWritable(w, r) {
 		return
@@ -166,19 +167,29 @@ func (s *Server) handleReindexAgentMemory(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Generous timeout — a full re-embed of many summaries + per-call
-	// pacing can take a while. Detached so the batch survives gateway
-	// timeouts; the client surfaces "continues in background" on 504.
-	ctx, cancel := detachedTimeout(r.Context(), 10*time.Minute)
-	defer cancel()
-	res, err := memoryindex.Reindex(ctx, db, emb, id, true, 200*time.Millisecond)
-	if err != nil {
-		jsonResponse(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+	// A full re-embed of many summaries + per-call pacing can take minutes,
+	// so it runs detached in the shared async job registry.
+	ok = asyncJobs.launch(r.Context(), memoryReindexTaskKey(id), 10*time.Minute, func(ctx context.Context) (map[string]any, error) {
+		res, err := memoryindex.Reindex(ctx, db, emb, id, true, 200*time.Millisecond)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "processed": res.Processed, "failed": res.Failed}, nil
+	})
+	if !ok {
+		jsonResponse(w, http.StatusConflict, map[string]any{"ok": false, "error": "reindex already running"})
 		return
 	}
-	jsonResponse(w, http.StatusOK, map[string]any{
-		"ok":        true,
-		"processed": res.Processed,
-		"failed":    res.Failed,
-	})
+	jsonResponse(w, http.StatusAccepted, map[string]any{"ok": true, "status": "started"})
+}
+
+// handleReindexAgentMemoryStatus reports the in-flight/last memory reindex
+// state for one agent (idle/running/done/failed + processed/failed counts).
+func (s *Server) handleReindexAgentMemoryStatus(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if id == "" {
+		http.Error(w, "missing agent id", http.StatusBadRequest)
+		return
+	}
+	writeAsyncStatus(w, memoryReindexTaskKey(id))
 }

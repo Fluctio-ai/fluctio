@@ -11,7 +11,7 @@
 // delegates to onDeleted(rid): the route page maps that to router.push on
 // the list, the list page clears its selection.
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -68,6 +68,9 @@ export function ResearchCanvasHost({
   const [composeInstruction, setComposeInstruction] = useState("");
   const [composeState, setComposeState] = useState<"idle" | "running" | "done" | "error">("idle");
   const [composeSummary, setComposeSummary] = useState("");
+  // Aborts the compose status poll when leaving the canvas / switching
+  // research — the compose turn itself keeps running server-side.
+  const composeAbortRef = useRef<AbortController | null>(null);
   // The node a follow-up was just spawned under. A fresh object per spawn is
   // the change signal; the outline enters that card's level so the new node
   // is visible immediately (only when it is a card in the current level).
@@ -121,6 +124,7 @@ export function ResearchCanvasHost({
     // Reset on rid change (same component instance, different id — the
     // list page swaps the selection in place) — stale nodes from the
     // previous research would otherwise flash before the new tree lands.
+    composeAbortRef.current?.abort();
     setLoading(true);
     setResearch(null);
     setNodes([]);
@@ -132,6 +136,8 @@ export function ResearchCanvasHost({
     setComposeInstruction("");
     load();
   }, [load]);
+
+  useEffect(() => () => { composeAbortRef.current?.abort(); }, []);
 
   // Poll every 2s while any node is running; the interval is torn down on
   // unmount and as soon as no node is running anymore.
@@ -186,14 +192,19 @@ export function ResearchCanvasHost({
 
   // Compose: organize the checked nodes into one document along their
   // question threads; the model writes it into the KB via its own tools.
-  // Synchronous and potentially minutes-long — the button stays in its
-  // running state until the report lands.
+  // The turn runs in the background (202 + status poll inside
+  // composeResearch) — the button stays in its running state until the
+  // report lands.
   const runCompose = async () => {
     if (!agentId || !rid || composeState === "running") return;
+    composeAbortRef.current?.abort();
+    const ac = new AbortController();
+    composeAbortRef.current = ac;
     setComposeState("running");
     setComposeSummary("");
     try {
-      const r = await composeResearch(agentId, rid, [...checkedIds], composeInstruction);
+      const r = await composeResearch(agentId, rid, [...checkedIds], composeInstruction, ac.signal);
+      if (ac.signal.aborted) return;
       if (r.ok) {
         setComposeSummary(r.summary || "");
         setComposeState("done");
@@ -202,8 +213,10 @@ export function ResearchCanvasHost({
         setComposeState("error");
       }
     } catch {
-      setComposeSummary(t("research.composeFailed"));
-      setComposeState("error");
+      if (!ac.signal.aborted) {
+        setComposeSummary(t("research.composeFailed"));
+        setComposeState("error");
+      }
     }
   };
 

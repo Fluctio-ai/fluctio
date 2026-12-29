@@ -46,30 +46,36 @@ func (s *Server) handleWikiReindexEmbed(w http.ResponseWriter, r *http.Request) 
 		jsonResponse(w, http.StatusOK, map[string]any{"ok": false, "error": "wiki store not available"})
 		return
 	}
-	// Detached so a full re-embed of many pages (one network call + 100ms
-	// pacing each) survives gateway timeouts; the client surfaces
-	// "continues in background" on 504.
-	// Per-agent dedup (same pattern as wikiGenLocks): overlapping
-	// force=true reindexes each clear all page embeddings first, then
-	// double-bill the embedding API and overwrite each other's vectors.
-	if _, loaded := wikiReindexLocks.LoadOrStore(id, true); loaded {
+	// Backgrounded + detached: a full re-embed of many pages (one network
+	// call + 100ms pacing each) outlives gateway timeouts, so POST answers
+	// 202 and the client polls GET .../reindex-embed/status. Per-agent dedup
+	// lives in the shared task registry: overlapping force=true reindexes
+	// each clear all page embeddings first, then double-bill the embedding
+	// API and overwrite each other's vectors.
+	force := r.URL.Query().Get("force") == "true"
+	ok = asyncJobs.launch(r.Context(), wikiReindexTaskKey(id), 5*time.Minute, func(ctx context.Context) (map[string]any, error) {
+		res, err := wiki.ReindexEmbeddings(ctx, ws, emb, id, force, 100*time.Millisecond)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "processed": res.Processed, "failed": res.Failed}, nil
+	})
+	if !ok {
 		jsonResponse(w, http.StatusConflict, map[string]any{"ok": false, "error": "reindex already running"})
 		return
 	}
-	defer wikiReindexLocks.Delete(id)
-	ctx, cancel := detachedTimeout(r.Context(), 5*time.Minute)
-	defer cancel()
-	force := r.URL.Query().Get("force") == "true"
-	res, err := wiki.ReindexEmbeddings(ctx, ws, emb, id, force, 100*time.Millisecond)
-	if err != nil {
-		jsonResponse(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+	jsonResponse(w, http.StatusAccepted, map[string]any{"ok": true, "status": "started"})
+}
+
+// handleWikiReindexEmbedStatus reports the in-flight/last wiki re-embed state
+// for one agent (idle/running/done/failed + processed/failed counts).
+func (s *Server) handleWikiReindexEmbedStatus(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if id == "" {
+		http.Error(w, "missing agent id", http.StatusBadRequest)
 		return
 	}
-	jsonResponse(w, http.StatusOK, map[string]any{
-		"ok":        true,
-		"processed": res.Processed,
-		"failed":    res.Failed,
-	})
+	writeAsyncStatus(w, wikiReindexTaskKey(id))
 }
 
 func (s *Server) handleWikiStats(w http.ResponseWriter, r *http.Request) {
@@ -261,12 +267,6 @@ func (s *Server) handleWikiUpdatePage(w http.ResponseWriter, r *http.Request) {
 
 // wikiGenLocks prevents concurrent generation for the same agent.
 var wikiGenLocks sync.Map // map[string]bool
-
-// wikiReindexLocks prevents concurrent reindex-embed runs for the same
-// agent: two overlapping force=true reindexes each clear the page
-// embeddings first, doubling the embedding API spend and repeatedly
-// overwriting each other's vectors.
-var wikiReindexLocks sync.Map // map[string]bool
 
 // wikiGenProgress tracks per-agent wiki generation progress for the UI.
 // The goroutine in runWikiGeneration mutates counters while

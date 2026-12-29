@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import { useT } from "@/lib/i18n";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -41,6 +41,7 @@ export default function AgentMemoryPage() {
   const [loading, setLoading] = useState(true);
   const [reindexing, setReindexing] = useState(false);
   const [reindexMsg, setReindexMsg] = useState<string | null>(null);
+  const reindexAbortRef = useRef<AbortController | null>(null);
   const [summaryModel, setSummaryModel] = useState("");
 
   const [embedding, setEmbedding] = useState<MemoryEmbeddingConfig>({
@@ -56,6 +57,7 @@ export default function AgentMemoryPage() {
   const [wikiThreshold, setWikiThreshold] = useState(0.45);
   const [wikiReindexing, setWikiReindexing] = useState(false);
   const [wikiReindexMsg, setWikiReindexMsg] = useState<string | null>(null);
+  const wikiReindexAbortRef = useRef<AbortController | null>(null);
 
   // System-level vectorization defaults (set from Runtime → 向量化服务默认值).
   // When embCustom/rerCustom is false the agent inherits these by saving
@@ -125,6 +127,13 @@ export default function AgentMemoryPage() {
 
   useEffect(() => { refresh(); }, [refresh]);
 
+  // Leaving the page aborts the status polls (the re-embed itself keeps
+  // running server-side; re-clicking on return resumes via 409 + status).
+  useEffect(() => () => {
+    reindexAbortRef.current?.abort();
+    wikiReindexAbortRef.current?.abort();
+  }, []);
+
   // SaveButton owns the saving/saved/error visuals — surface backend
   // {error} responses by throwing.
   const handleSave = async () => {
@@ -150,10 +159,14 @@ export default function AgentMemoryPage() {
   const handleReindex = async () => {
     if (!embedding.enabled) return;
     if (!window.confirm(t("memory.reindexConfirm") || "Force re-embed all summaries?")) return;
+    reindexAbortRef.current?.abort();
+    const ac = new AbortController();
+    reindexAbortRef.current = ac;
     setReindexing(true);
     setReindexMsg(null);
     try {
-      const res = await reindexAgentMemory(agentId);
+      const res = await reindexAgentMemory(agentId, ac.signal);
+      if (ac.signal.aborted) return;
       if (res.ok) {
         const failedPart = res.failed ? ` · ${res.failed} failed` : "";
         setReindexMsg(`${res.processed ?? 0} processed${failedPart}`);
@@ -161,19 +174,23 @@ export default function AgentMemoryPage() {
         setReindexMsg(`Failed: ${res.error || ""}`);
       }
     } catch (e) {
-      setReindexMsg(`Failed: ${e instanceof Error ? e.message : String(e)}`);
+      if (!ac.signal.aborted) setReindexMsg(`Failed: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
-      setReindexing(false);
+      if (!ac.signal.aborted) setReindexing(false);
     }
   };
 
   const handleWikiReindex = async (force: boolean) => {
     if (!wikiEmbedding) return;
     if (force && !window.confirm(t("memory.wikiReindexForceConfirm") || "将清空现有向量并对全部 wiki 页面重新 embedding，确定?")) return;
+    wikiReindexAbortRef.current?.abort();
+    const ac = new AbortController();
+    wikiReindexAbortRef.current = ac;
     setWikiReindexing(true);
     setWikiReindexMsg(null);
     try {
-      const res = await reindexWikiEmbeddings(agentId, force);
+      const res = await reindexWikiEmbeddings(agentId, force, ac.signal);
+      if (ac.signal.aborted) return;
       if (res.ok) {
         const failedPart = res.failed ? ` · ${res.failed} failed` : "";
         setWikiReindexMsg(`${res.processed ?? 0} processed${failedPart}`);
@@ -181,9 +198,9 @@ export default function AgentMemoryPage() {
         setWikiReindexMsg(`Failed: ${res.error || ""}`);
       }
     } catch (e) {
-      setWikiReindexMsg(`Failed: ${e instanceof Error ? e.message : String(e)}`);
+      if (!ac.signal.aborted) setWikiReindexMsg(`Failed: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
-      setWikiReindexing(false);
+      if (!ac.signal.aborted) setWikiReindexing(false);
     }
   };
 

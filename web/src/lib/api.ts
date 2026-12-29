@@ -2556,51 +2556,151 @@ export async function listKBPending(agentId: string): Promise<KBPending[]> {
   return Array.isArray(data) ? data : [];
 }
 
-// Gateway-shaped failures mean "the connection was cut, the task may still
-// be running detached server-side" — anything else is a real error from the
-// daemon and must not be waited on. Shared by the long-task endpoints below
-// (nginx's default proxy_read_timeout is 60s; merge/reindex/insights runs
-// take longer).
+// --- Background task polling (long LLM / embedding runs) ---
 //
-// networkErr is the exception a failed apiFetch threw: fetch signals a
-// network-layer failure (gateway cutting the connection — or the request
-// never making it out) as a TypeError. Only that shape may count as a
-// possible gateway drop; status===null with any other exception kind is a
-// bug in our own code, not a reason to poll for 4+ minutes.
-function isGatewayTimeout(status: number | null, networkErr?: unknown): boolean {
-  if (status === 502 || status === 503 || status === 504) return true;
-  return status === null && networkErr instanceof TypeError;
+// Endpoints that used to hold one HTTP connection open for minutes (deep
+// reading, KB merge, research compose, reindexes) now answer 202 right away
+// and run detached server-side. The client polls a small status endpoint
+// instead — short requests that survive mobile gateways, CDNs, page refresh
+// and app backgrounding, where one long-lived connection gets cut.
+export interface AsyncTaskStatus<T = Record<string, unknown>> {
+  status: "idle" | "running" | "done" | "failed";
+  error?: string;
+  result?: T;
+  updated_at?: string;
+}
+
+const POLL_INTERVAL_MS = 3000;
+
+async function readAsyncStatus<T = Record<string, unknown>>(statusUrl: string): Promise<AsyncTaskStatus<T> | null> {
+  try {
+    const res = await apiFetch(statusUrl);
+    if (!res.ok) return null;
+    return (await res.json()) as AsyncTaskStatus<T>;
+  } catch {
+    return null;
+  }
+}
+
+export async function pollAsyncTask<T>(
+  statusUrl: string,
+  opts?: { maxWaitMs?: number; signal?: AbortSignal },
+): Promise<{ ok: true; result: T } | { ok: false; error: string }> {
+  const deadline = Date.now() + (opts?.maxWaitMs ?? 10 * 60_000);
+  const check = async (): Promise<{ ok: true; result: T } | { ok: false; error: string } | null> => {
+    if (opts?.signal?.aborted) return { ok: false, error: "cancelled" };
+    try {
+      const res = await apiFetch(statusUrl, opts?.signal ? { signal: opts.signal } : undefined);
+      if (!res.ok) {
+        // Transient gateway failures (5xx/408/429) keep waiting; any other
+        // 4xx is a real answer (auth expired, route gone) — stop polling.
+        if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+          return { ok: false, error: `HTTP ${res.status}` };
+        }
+        return null;
+      }
+      const st = (await res.json()) as AsyncTaskStatus<T>;
+      if (st.status === "done") return { ok: true, result: (st.result ?? {}) as T };
+      if (st.status === "failed") return { ok: false, error: st.error || "background task failed" };
+      if (st.status === "idle") {
+        return { ok: false, error: "background task is not running — the request may have been lost; please retry" };
+      }
+      return null; // still running
+    } catch (err) {
+      // Only a fetch-level network failure (TypeError) is retryable; a bug
+      // in our own handling should surface instead of looping for minutes.
+      if (err instanceof TypeError) return null;
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  };
+  while (true) {
+    const r = await check();
+    if (r) return r;
+    if (Date.now() >= deadline) {
+      // Last check past the deadline: mobile browsers freeze timers while
+      // backgrounded, so a task that finished meanwhile must still land.
+      const last = await check();
+      return last ?? {
+        ok: false,
+        error: "timed out waiting for the background task — it may still finish; reopen the page to check",
+      };
+    }
+    await sleep(POLL_INTERVAL_MS);
+  }
+}
+
+type PostAsyncOutcome<T> =
+  | { kind: "done"; result: T }
+  | { kind: "error"; error: string }
+  | { kind: "response"; res: Response };
+
+// postAsyncTask POSTs to startUrl for a background-task endpoint. When the
+// server accepts the job (202), reports it already running (409), or the
+// start request is dropped on the network, it polls statusUrl to completion.
+// A synchronous 200 body comes back as done; any other HTTP error is handed
+// to the caller for endpoint-specific message parsing.
+async function postAsyncTask<T>(
+  startUrl: string,
+  init: RequestInit,
+  statusUrl: string,
+  opts: { maxWaitMs: number; signal?: AbortSignal; probeNetworkError?: boolean },
+): Promise<PostAsyncOutcome<T>> {
+  let res: Response | null = null;
+  try {
+    res = await apiFetch(startUrl, init);
+  } catch { res = null; }
+  const poll = async (): Promise<PostAsyncOutcome<T>> => {
+    const p = await pollAsyncTask<T>(statusUrl, opts);
+    return p.ok ? { kind: "done", result: p.result } : { kind: "error", error: p.error };
+  };
+  if (!res) {
+    if (!opts.probeNetworkError) return poll();
+    // The POST may still have reached the server — read status once before
+    // deciding between "keeps running", a real failure, and "never started".
+    const st = await readAsyncStatus<T>(statusUrl);
+    if (!st) return { kind: "error", error: "connection lost — please retry" };
+    if (st.status === "failed") return { kind: "error", error: st.error || "background task failed" };
+    if (st.status === "done") return { kind: "done", result: (st.result ?? {}) as T };
+    if (st.status === "running") return poll();
+    return { kind: "error", error: "connection lost — the task did not start; please retry" };
+  }
+  if (res.status === 202 || res.status === 409) return poll();
+  if (res.ok) {
+    const data = await res.json().catch(() => ({}));
+    return { kind: "done", result: data as T };
+  }
+  return { kind: "response", res };
 }
 
 export async function resolveKBPending(
   agentId: string,
   pendingId: string,
   action: "merge" | "create" | "skip",
+  signal?: AbortSignal,
 ): Promise<{ action?: string; source_id?: string; error?: string }> {
-  let status: number | null = null;
-  let networkErr: unknown = null;
-  try {
-    const res = await apiFetch(`/api/agents/${agentId}/kb/pending/${pendingId}/resolve`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action }),
-    });
-    if (res.ok) return res.json();
-    status = res.status;
-  } catch (err) {
-    networkErr = err; // fetch-level failure — only a TypeError may poll
+  const resolveUrl = `/api/agents/${agentId}/kb/pending/${pendingId}/resolve`;
+  const init: RequestInit = {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action }),
+  };
+  // merge is an LLM rewrite that runs in the background (202) — or is already
+  // running (409). Poll its status instead of holding the POST open; a lost
+  // POST response still reconciles by polling status.
+  if (action === "merge") {
+    const r = await postAsyncTask<{ action?: string; source_id?: string }>(
+      resolveUrl, init,
+      `/api/agents/${agentId}/kb/pending/${pendingId}/merge/status`,
+      { maxWaitMs: 5 * 60_000, signal },
+    );
+    if (r.kind === "done") return { action: r.result.action ?? "merge", source_id: r.result.source_id };
+    if (r.kind === "error") return { error: r.error };
+    return { error: `HTTP ${r.res.status}` };
   }
-  if (!isGatewayTimeout(status, networkErr)) return { error: `HTTP ${status}` };
-  // The merge path runs an LLM rewrite that outlives gateway timeouts, but
-  // the server keeps it running detached from the connection. Poll the
-  // pending list until this row disappears (= merge done and persisted).
-  for (let i = 0; i < 60; i++) {
-    await sleep(4000);
-    try {
-      const remaining = await listKBPending(agentId);
-      if (!remaining.some((p) => p.id === pendingId)) return { action };
-    } catch { /* transient poll failure — keep waiting */ }
-  }
-  return { error: "merge still running after timeout" };
+  let res: Response | null = null;
+  try { res = await apiFetch(resolveUrl, init); } catch { res = null; }
+  if (!res) return { error: "network error" };
+  if (!res.ok) return { error: `HTTP ${res.status}` };
+  return res.json();
 }
 // --- Article deep-reading insights (深度解读): summary / quotes / actions / sprouts. ---
 export interface InsightPoint { label: string; text: string; }
@@ -2625,36 +2725,40 @@ export async function kbGetInsights(agentId: string, sourceId: string): Promise<
   if (!res.ok) return null;
   return res.json().catch(() => null);
 }
-export async function kbGenerateInsights(agentId: string, sourceId: string): Promise<ArticleInsights | { error?: string }> {
-  const startedAt = Date.now();
-  let status: number | null = null;
-  let networkErr: unknown = null;
-  try {
-    const res = await apiFetch(`/api/agents/${agentId}/kb/sources/${sourceId}/insights/generate`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-    });
-    if (res.ok) return res.json();
-    status = res.status;
-  } catch (err) {
-    networkErr = err; // fetch-level failure — only a TypeError may poll
+// null = the status could not be read (network/auth), distinct from a task
+// that is genuinely idle.
+export async function kbInsightsStatus(agentId: string, sourceId: string): Promise<AsyncTaskStatus | null> {
+  return readAsyncStatus(`/api/agents/${agentId}/kb/sources/${sourceId}/insights/status`);
+}
+async function readGeneratedInsights(agentId: string, sourceId: string): Promise<ArticleInsights | { error?: string }> {
+  const ins = await kbGetInsights(agentId, sourceId);
+  return ins ?? { error: "insights missing after generation" };
+}
+// kbWaitInsights polls the background generation status and fetches the
+// stored insights once it lands. Shared by a fresh generate click and by
+// re-selecting an article whose generation is still running (e.g. after a
+// reload or app switch).
+export async function kbWaitInsights(agentId: string, sourceId: string, signal?: AbortSignal): Promise<ArticleInsights | { error?: string }> {
+  const p = await pollAsyncTask(
+    `/api/agents/${agentId}/kb/sources/${sourceId}/insights/status`,
+    { maxWaitMs: 10 * 60_000, signal },
+  );
+  if (!p.ok) return { error: p.error };
+  return readGeneratedInsights(agentId, sourceId);
+}
+export async function kbGenerateInsights(agentId: string, sourceId: string, signal?: AbortSignal): Promise<ArticleInsights | { error?: string }> {
+  const r = await postAsyncTask(
+    `/api/agents/${agentId}/kb/sources/${sourceId}/insights/generate`,
+    { method: "POST", headers: { "Content-Type": "application/json" } },
+    `/api/agents/${agentId}/kb/sources/${sourceId}/insights/status`,
+    { maxWaitMs: 10 * 60_000, signal, probeNetworkError: true },
+  );
+  if (r.kind === "error") return { error: r.error };
+  if (r.kind === "response") {
+    const msg = await r.res.text().catch(() => "");
+    return { error: msg || `HTTP ${r.res.status}` };
   }
-  if (!isGatewayTimeout(status, networkErr)) return { error: `HTTP ${status}` };
-  // The synchronous POST outlives gateway timeouts (nginx cuts at 60s;
-  // generation takes 1-4 min), but the server keeps running it detached
-  // from the connection. Poll GET until insights land — requiring a
-  // generated_at newer than this click (minus slack for clock drift) so a
-  // stale row from an earlier run can't masquerade as success.
-  for (let i = 0; i < 80; i++) {
-    await sleep(4000);
-    try {
-      const ins = await kbGetInsights(agentId, sourceId);
-      if (ins) {
-        const gen = Date.parse(ins.generated_at);
-        if (!Number.isNaN(gen) && gen >= startedAt - 120_000) return ins;
-      }
-    } catch { /* transient poll failure — keep waiting */ }
-  }
-  return { error: "insights generation timed out" };
+  return readGeneratedInsights(agentId, sourceId);
 }
 
 export async function generateWiki(agentId: string, sourceIds: string[], force?: boolean): Promise<{ status?: string; error?: string }> {
@@ -3022,42 +3126,37 @@ export interface VectorizationConfig {
   wikiThreshold?: number;
   [k: string]: any;
 }
-// postReindex drives one reindex endpoint. A full re-embed outlives gateway
-// timeouts (nginx cuts at 60s) but runs detached server-side — there's no
-// progress endpoint to poll, so on a gateway-shaped failure we say so instead
-// of reporting a hard error.
-async function postReindex(url: string): Promise<{ ok?: boolean; processed?: number; failed?: number; error?: string }> {
-  let res: Response | null = null;
-  let networkErr: unknown = null;
-  try {
-    res = await apiFetch(url, { method: "POST" });
-  } catch (err) {
-    networkErr = err; // gateway cut the connection — or the request never left
-  }
-  if (res && res.ok) return res.json().catch(() => ({ ok: true }));
-  const status = res ? res.status : null;
-  if (isGatewayTimeout(status, networkErr)) {
-    return {
-      // status === null means fetch itself threw (TypeError): we cannot
-      // know whether the request reached the daemon, so the message stays
-      // honest instead of asserting a background run that may not exist.
-      error: (status === null
-        ? "connection lost — if the request reached the server, reindex continues in background; re-open this page in a few minutes to verify"
-        : `HTTP ${status} — reindex continues in background, re-open this page in a few minutes to verify`),
-    };
-  }
-  return { error: `HTTP ${status}` };
+// postReindex starts a background re-embed (202) and polls its status
+// endpoint. A 409 means an identical run is already in flight — poll that
+// one instead of erroring. A dropped start response is reconciled by
+// polling status too (idle = the request never reached the server).
+async function postReindex(startUrl: string, statusUrl: string, signal?: AbortSignal): Promise<{ ok?: boolean; processed?: number; failed?: number; error?: string }> {
+  const r = await postAsyncTask<{ ok?: boolean; processed?: number; failed?: number }>(
+    startUrl, { method: "POST" }, statusUrl, { maxWaitMs: 15 * 60_000, signal },
+  );
+  if (r.kind === "response") return { error: `HTTP ${r.res.status}` };
+  if (r.kind === "error") return { error: r.error };
+  return { ok: true, processed: r.result.processed ?? 0, failed: r.result.failed ?? 0 };
 }
 
-export async function reindexAgentMemory(agentId: string): Promise<{ ok?: boolean; processed?: number; failed?: number; error?: string }> {
-  return postReindex(`/api/agents/${agentId}/memory/reindex`);
+export async function reindexAgentMemory(agentId: string, signal?: AbortSignal): Promise<{ ok?: boolean; processed?: number; failed?: number; error?: string }> {
+  return postReindex(
+    `/api/agents/${agentId}/memory/reindex`,
+    `/api/agents/${agentId}/memory/reindex/status`,
+    signal,
+  );
 }
 
 // reindexWikiEmbeddings re-vectorizes wiki pages for an agent. By default it
 // only embeds pages that lack a vector (incremental backfill); pass force=true
-// to clear and re-embed every page (model switch).
-export async function reindexWikiEmbeddings(agentId: string, force?: boolean): Promise<{ ok?: boolean; processed?: number; failed?: number; error?: string }> {
-  return postReindex(`/api/agents/${agentId}/wiki/reindex-embed${force ? "?force=true" : ""}`);
+// to clear and re-embed every page (model switch). Runs in the background,
+// polled via its status endpoint.
+export async function reindexWikiEmbeddings(agentId: string, force?: boolean, signal?: AbortSignal): Promise<{ ok?: boolean; processed?: number; failed?: number; error?: string }> {
+  return postReindex(
+    `/api/agents/${agentId}/wiki/reindex-embed${force ? "?force=true" : ""}`,
+    `/api/agents/${agentId}/wiki/reindex-embed/status`,
+    signal,
+  );
 }
 
 // testEmbedding pings /v1/embeddings with the inline credentials from the
@@ -4015,23 +4114,29 @@ export async function createResearchNode(
 
 // composeResearch runs the organize-and-save turn over the selected done
 // canvas nodes: the model composes along the question threads and writes
-// the result into the KB via its own note/flash/todo tools. Synchronous —
-// can run for minutes; the reply carries the model's report text.
+// the result into the KB via its own note/flash/todo tools. The turn takes
+// minutes and runs in the background (202); poll its status endpoint and
+// return the model's report text once it lands.
 export async function composeResearch(
   agentId: string,
   researchId: string,
   nodeIds: string[],
   instruction: string,
+  signal?: AbortSignal,
 ): Promise<{ ok: boolean; summary?: string; error?: string }> {
-  const res = await apiFetch(
+  const r = await postAsyncTask<{ ok?: boolean; summary?: string }>(
     `/api/agents/${agentId}/research/${encodeURIComponent(researchId)}/compose`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ nodeIds, instruction }),
     },
+    `/api/agents/${agentId}/research/${encodeURIComponent(researchId)}/compose/status`,
+    { maxWaitMs: 12 * 60_000, signal },
   );
-  return res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+  if (r.kind === "done") return { ok: true, summary: r.result.summary || "" };
+  if (r.kind === "error") return { ok: false, error: r.error };
+  return r.res.json().catch(() => ({ ok: false, error: `HTTP ${r.res.status}` }));
 }
 
 export async function stopResearchNode(

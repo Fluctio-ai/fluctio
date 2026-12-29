@@ -389,15 +389,17 @@ func (s *Server) resolveResearch(r *http.Request) (agentID, rid string, ok bool)
 }
 
 // researchComposeTimeout bounds one compose turn (LLM organize + KB tool
-// writes) on the request path — heavier than the insights 180s budget:
+// writes) in the background — heavier than the insights 180s budget:
 // the turn may save a note and re-read it.
 const researchComposeTimeout = 10 * time.Minute
 
 // handleResearchCompose — POST /api/agents/{agentID}/research/{rid}/compose
 // Body {"nodeIds": [...], "instruction": "..."}: organizes the selected
 // done nodes along their question threads into one document and lets the
-// model write it into the KB via its note/flash/todo tools. Synchronous
-// (insights dialect); the reply carries the model's report text.
+// model write it into the KB via its note/flash/todo tools. Runs in the
+// background (202) and the client polls GET .../compose/status — a compose
+// turn takes minutes, and holding the POST open let gateway/mobile timeouts
+// cancel the turn mid-write.
 func (s *Server) handleResearchCompose(w http.ResponseWriter, r *http.Request) {
 	agentID := r.PathValue("agentID")
 	rid := r.PathValue("rid")
@@ -482,15 +484,40 @@ func (s *Server) handleResearchCompose(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusNotFound, map[string]any{"ok": false, "error": "no matching done nodes"})
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), researchComposeTimeout)
-	defer cancel()
-	summary, err := ag.RunResearchComposeTurn(ctx, res.Question, picked, body.Instruction)
-	if err != nil {
-		slog.Warn("research compose turn failed", "agent", agentID, "research", rid, "err", err)
-		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+	ok := asyncJobs.launch(r.Context(), composeTaskKey(agentID, rid), researchComposeTimeout, func(ctx context.Context) (map[string]any, error) {
+		summary, err := ag.RunResearchComposeTurn(ctx, res.Question, picked, body.Instruction)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "summary": summary, "composed": len(picked)}, nil
+	})
+	if !ok {
+		jsonResponse(w, http.StatusConflict, map[string]any{"ok": false, "status": "already_running", "error": "compose already running"})
 		return
 	}
-	jsonResponse(w, http.StatusOK, map[string]any{"ok": true, "summary": summary, "composed": len(picked)})
+	jsonResponse(w, http.StatusAccepted, map[string]any{"ok": true, "status": "started"})
+}
+
+// handleResearchComposeStatus reports the in-flight/last compose state for a
+// research so the client can poll while the background turn runs.
+func (s *Server) handleResearchComposeStatus(w http.ResponseWriter, r *http.Request) {
+	agentID := r.PathValue("agentID")
+	rid := r.PathValue("rid")
+	if s.resolveAgent(r, agentID) == nil {
+		jsonResponse(w, http.StatusNotFound, map[string]any{"ok": false, "error": "research not found"})
+		return
+	}
+	key := composeTaskKey(agentID, rid)
+	v := asyncJobs.snapshot(key)
+	if v.Status == "idle" {
+		// A key only exists after a POST that already resolved the research,
+		// so only an idle/unknown one pays for the DB existence check.
+		if _, err := s.dataStore.GetResearch(r.Context(), agentID, rid); err != nil {
+			jsonResponse(w, http.StatusNotFound, map[string]any{"ok": false, "error": "research not found"})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, v)
 }
 
 // decodeResearchQuestion reads {"question": "..."} bodies.

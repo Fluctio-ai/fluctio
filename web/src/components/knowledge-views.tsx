@@ -76,6 +76,8 @@ import {
   updateBookmark,
   kbGetInsights,
   kbGenerateInsights,
+  kbInsightsStatus,
+  kbWaitInsights,
   listKBPending,
   resolveKBPending,
   type ArticleInsights,
@@ -250,6 +252,16 @@ export function ArticleView({ notify }: { notify: (msg: string) => void }) {
   const [insightsLoading, setInsightsLoading] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [detailTab, setDetailTab] = useState<DetailTab>("text");
+  // Bumped on every article selection change so a slow background status
+  // poll (insights generation) can't write into a different article's state.
+  const pollEpochRef = useRef(0);
+  // Aborts the in-flight status poll when leaving / switching the article so
+  // stale loops don't keep hitting the status endpoint for minutes.
+  const pollAbortRef = useRef<AbortController | null>(null);
+  // Pending entry whose merge is running in the background (buttons disabled
+  // while we wait for the status poll).
+  const [resolvingPendingId, setResolvingPendingId] = useState<string | null>(null);
+  const pendingAbortRef = useRef<AbortController | null>(null);
 
   // Resizable left pane (mirrors the wiki page's drag divider). Width in px,
   // clamped to 220–520 so the source list can't collapse off-screen.
@@ -277,9 +289,22 @@ export function ArticleView({ notify }: { notify: (msg: string) => void }) {
 
   const handleResolvePending = useCallback(async (pendingId: string, action: "merge" | "create" | "skip") => {
     if (!agentId) return;
-    await resolveKBPending(agentId, pendingId, action);
-    await loadData();
-  }, [agentId, loadData]);
+    pendingAbortRef.current?.abort();
+    const ac = new AbortController();
+    pendingAbortRef.current = ac;
+    setResolvingPendingId(pendingId);
+    try {
+      // merge runs an LLM rewrite in the background and returns {error} on
+      // failure instead of throwing — surface it rather than silently
+      // leaving the card in place.
+      const res = await resolveKBPending(agentId, pendingId, action, ac.signal);
+      if (ac.signal.aborted) return;
+      if (res.error) notify(res.error);
+      await loadData();
+    } finally {
+      setResolvingPendingId((cur) => (cur === pendingId ? null : cur));
+    }
+  }, [agentId, loadData, notify]);
 
   useEffect(() => { loadData(); }, [loadData]);
 
@@ -289,12 +314,74 @@ export function ArticleView({ notify }: { notify: (msg: string) => void }) {
     return q ? sources.filter((s) => s.title.toLowerCase().includes(q)) : sources;
   }, [sources, query]);
 
+  // invalidatePoll drops the current epoch and aborts its in-flight poll so
+  // stale loops can't write into the article state or keep hitting status.
+  const invalidatePoll = useCallback(() => {
+    const epoch = ++pollEpochRef.current;
+    pollAbortRef.current?.abort();
+    pollAbortRef.current = null;
+    return epoch;
+  }, []);
+  const newPollSignal = useCallback(() => {
+    pollAbortRef.current?.abort();
+    const ac = new AbortController();
+    pollAbortRef.current = ac;
+    return ac.signal;
+  }, []);
+
+  // Leaving the view (unmount) must invalidate the epoch and abort any poll.
+  useEffect(() => () => {
+    invalidatePoll();
+    pendingAbortRef.current?.abort();
+  }, [invalidatePoll]);
+
+  // closeArticle clears the article selection and its generation state.
+  const closeArticle = useCallback(() => {
+    invalidatePoll();
+    setSelectedSource(null);
+    setEntries([]);
+    setInsights(null);
+    setDetailTab("text");
+    setGenerating(false);
+  }, [invalidatePoll]);
+
+  // runInsights owns the generating flag + epoch/abort plumbing for both the
+  // fresh generate click and the resumed poll on article re-select.
+  const runInsights = useCallback(async (
+    start: (signal: AbortSignal) => Promise<ArticleInsights | { error?: string }>,
+  ) => {
+    const epoch = pollEpochRef.current;
+    const signal = newPollSignal();
+    setGenerating(true);
+    try {
+      const res = await start(signal);
+      if (pollEpochRef.current !== epoch) return;
+      if ("error" in res) {
+        notify(res.error || t("knowledge.generateFailed"));
+      } else {
+        setInsights(res as ArticleInsights);
+        setDetailTab("summary");
+      }
+    } catch {
+      if (pollEpochRef.current === epoch) notify(t("knowledge.generateFailed"));
+    } finally {
+      if (pollEpochRef.current === epoch) setGenerating(false);
+    }
+  }, [newPollSignal, notify, t]);
+
+  const awaitInsights = useCallback((srcId: string) => {
+    if (!agentId) return;
+    return runInsights((signal) => kbWaitInsights(agentId, srcId, signal));
+  }, [agentId, runInsights]);
+
   const handleSelectSource = useCallback(async (src: KBSource) => {
     if (!agentId) return;
+    const epoch = invalidatePoll();
     setSelectedSource(src);
     setEntries([]);
     setInsights(null);
     setDetailTab("text");
+    setGenerating(false);
     setEntriesLoading(true);
     setInsightsLoading(true);
     try {
@@ -302,15 +389,26 @@ export function ArticleView({ notify }: { notify: (msg: string) => void }) {
         listKBEntries(agentId, src.id),
         kbGetInsights(agentId, src.id),
       ]);
+      if (pollEpochRef.current !== epoch) return;
       setEntries(es);
       setInsights(ins);
+      setEntriesLoading(false);
+      setInsightsLoading(false);
+      // Off the critical path: render the article first, then check whether a
+      // background generation survived a reload / app switch and resume.
+      const st = await kbInsightsStatus(agentId, src.id);
+      if (st && st.status === "running" && pollEpochRef.current === epoch) {
+        void awaitInsights(src.id);
+      }
     } catch {
-      setEntries([]);
-      setInsights(null);
+      if (pollEpochRef.current === epoch) {
+        setEntries([]);
+        setInsights(null);
+        setEntriesLoading(false);
+        setInsightsLoading(false);
+      }
     }
-    setEntriesLoading(false);
-    setInsightsLoading(false);
-  }, [agentId]);
+  }, [agentId, awaitInsights, invalidatePoll]);
 
   // articleText stitches the stored chunks back into one article. The
   // chunker splits on paragraph boundaries with no overlap, so a blank-line
@@ -323,24 +421,15 @@ export function ArticleView({ notify }: { notify: (msg: string) => void }) {
     return [first, ...entries.slice(1).map((e) => e.content)].join("\n\n");
   }, [entries, selectedSource]);
 
-  // handleGenerate triggers the synchronous deep-reading LLM pass for the
-  // selected article, swapping to the insights tab on success.
-  const handleGenerate = useCallback(async () => {
+  // handleGenerate kicks off the background deep-reading LLM pass for the
+  // selected article and polls its status, swapping to the insights tab on
+  // success.
+  const handleGenerate = useCallback(() => {
     if (!agentId || !selectedSource) return;
-    setGenerating(true);
-    try {
-      const res = await kbGenerateInsights(agentId, selectedSource.id);
-      if ("error" in res) {
-        notify(res.error!);
-      } else {
-        setInsights(res as ArticleInsights);
-        setDetailTab("summary");
-      }
-    } catch {
-      notify(t("knowledge.generateFailed"));
-    }
-    setGenerating(false);
-  }, [agentId, selectedSource, t]);
+    return runInsights(
+      (signal) => kbGenerateInsights(agentId, selectedSource.id, signal),
+    );
+  }, [agentId, selectedSource, runInsights]);
 
   // Drag the vertical divider to resize the source list vs. detail pane.
   // Pointer events attach to the document so the drag keeps tracking when the
@@ -398,11 +487,11 @@ export function ArticleView({ notify }: { notify: (msg: string) => void }) {
     try {
       const res = await deleteKBSource(agentId, sourceId);
       if ("error" in res) notify(res.error!); else {
-        if (selectedSource?.id === sourceId) { setSelectedSource(null); setEntries([]); }
+        if (selectedSource?.id === sourceId) closeArticle();
         loadData();
       }
     } catch {}
-  }, [agentId, loadData, selectedSource]);
+  }, [agentId, loadData, selectedSource, closeArticle]);
 
   const confirmDeleteSource = useCallback(async () => {
     if (!deleteTarget) return;
@@ -434,13 +523,13 @@ export function ArticleView({ notify }: { notify: (msg: string) => void }) {
                     ≈ {p.candidate_title}（{(p.similarity * 100).toFixed(0)}%）
                   </p>
                   <div className="mt-1.5 flex gap-1">
-                    <Button size="sm" variant="outline" className="h-6 flex-1 text-xs" onClick={() => handleResolvePending(p.id, "merge")}>
-                      {t("knowledge.pendingMerge")}
+                    <Button size="sm" variant="outline" className="h-6 flex-1 text-xs" disabled={resolvingPendingId === p.id} onClick={() => handleResolvePending(p.id, "merge")}>
+                      {resolvingPendingId === p.id ? t("knowledge.generating") : t("knowledge.pendingMerge")}
                     </Button>
-                    <Button size="sm" variant="outline" className="h-6 flex-1 text-xs" onClick={() => handleResolvePending(p.id, "create")}>
+                    <Button size="sm" variant="outline" className="h-6 flex-1 text-xs" disabled={resolvingPendingId === p.id} onClick={() => handleResolvePending(p.id, "create")}>
                       {t("knowledge.pendingCreate")}
                     </Button>
-                    <Button size="sm" variant="ghost" className="h-6 text-xs" onClick={() => handleResolvePending(p.id, "skip")}>
+                    <Button size="sm" variant="ghost" className="h-6 text-xs" disabled={resolvingPendingId === p.id} onClick={() => handleResolvePending(p.id, "skip")}>
                       {t("knowledge.pendingSkip")}
                     </Button>
                   </div>
@@ -542,7 +631,7 @@ export function ArticleView({ notify }: { notify: (msg: string) => void }) {
               <div className="flex items-center gap-3">
                 <button
                   type="button"
-                  onClick={() => { setSelectedSource(null); setEntries([]); setInsights(null); setDetailTab("text"); }}
+                  onClick={closeArticle}
                   className="md:hidden -ml-1 shrink-0 text-muted-foreground hover:text-foreground"
                   aria-label={t("common.back")}
                 >
