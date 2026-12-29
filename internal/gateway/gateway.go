@@ -27,14 +27,13 @@ import (
 	"github.com/fluctio-ai/fluctio/internal/bus"
 	"github.com/fluctio-ai/fluctio/internal/channels"
 	"github.com/fluctio-ai/fluctio/internal/config"
-	"github.com/fluctio-ai/fluctio/internal/pubimg"
 	"github.com/fluctio-ai/fluctio/internal/cron"
-	"github.com/fluctio-ai/fluctio/internal/users"
+	"github.com/fluctio-ai/fluctio/internal/memoryindex"
 	"github.com/fluctio-ai/fluctio/internal/plugin"
+	"github.com/fluctio-ai/fluctio/internal/pubimg"
 	"github.com/fluctio-ai/fluctio/internal/rediscoord"
 	coderuntime "github.com/fluctio-ai/fluctio/internal/runtime"
 	"github.com/fluctio-ai/fluctio/internal/sandbox"
-	"github.com/fluctio-ai/fluctio/internal/memoryindex"
 	"github.com/fluctio-ai/fluctio/internal/scope"
 	"github.com/fluctio-ai/fluctio/internal/session"
 	"github.com/fluctio-ai/fluctio/internal/store"
@@ -46,6 +45,7 @@ import (
 	"github.com/fluctio-ai/fluctio/internal/toolproviders/webfetch"
 	"github.com/fluctio-ai/fluctio/internal/toolproviders/websearch"
 	"github.com/fluctio-ai/fluctio/internal/usage"
+	"github.com/fluctio-ai/fluctio/internal/users"
 	"github.com/fluctio-ai/fluctio/internal/webhook"
 	"github.com/fluctio-ai/fluctio/internal/workspace"
 	"github.com/redis/go-redis/v9"
@@ -582,11 +582,12 @@ func New(env *config.EnvConfig) (*Gateway, error) {
 			}
 		}()
 
-		// IM channels show only the final reply — no per-tool_call
-		// progress messages. Users see a typing indicator (above)
-		// during the run; intermediate "calling X…" lines added too
-		// much noise on multi-tool turns. Web UI subscribes to chat
-		// events directly via HandleWebChatStream and is unaffected.
+		// IM channels receive the final reply via the OutboundMessage
+		// below plus each completed intermediate assistant segment (for
+		// example the sentence emitted before a tool call) as soon as
+		// that segment finishes. Tool call/result details are not pushed.
+		// Web UI subscribes to chat events directly via
+		// HandleWebChatStream and is unaffected.
 
 		// Snapshot the workspace before the turn. The post-turn media
 		// fallback must only attach files created by this turn; sandbox
@@ -605,6 +606,34 @@ func New(env *config.EnvConfig) (*Gateway, error) {
 				ctx = agent.ContextWithStream(ctx, nil, g.store, g.chatEvents, task.OwnerUserID, task.AgentID, sess.SessionKey())
 				webStreamed = true
 			}
+		}
+
+		// IM turns push each completed non-final assistant paragraph as
+		// its own outbound message right away, instead of waiting for the
+		// whole tool loop to finish. The final reply still goes through
+		// the full media/options pipeline below; the agent loop excludes
+		// early-sent segments from its returned reply so nothing repeats.
+		outChannel, outAccount, outChat := outboundRouteFor(task.Message)
+		splitReplies := ag.SplitReplies()
+		if channels.IsIMChannel(outChannel) {
+			ctx = agent.ContextWithSegmentEmitter(ctx, func(text string) {
+				out := bus.OutboundMessage{
+					Channel:      outChannel,
+					AccountID:    outAccount,
+					AgentID:      task.AgentID,
+					ChatID:       outChat,
+					Text:         text,
+					ReplyToMsgID: task.Message.MessageID,
+					ParseMode:    "Markdown",
+					AllowSplit:   splitReplies,
+				}
+				select {
+				case mb.Outbound <- out:
+				case <-ctx.Done():
+					slog.Warn("intermediate segment enqueue cancelled",
+						"agent", task.AgentID, "chat", task.Message.ChatID)
+				}
+			})
 		}
 
 		reply := ag.HandleMessage(ctx, task.Message)
@@ -680,14 +709,6 @@ func New(env *config.EnvConfig) (*Gateway, error) {
 		// destination is a pure background job (deliver=false) — skip the
 		// outbound enqueue entirely so routeOutbound doesn't log an
 		// "unknown outbound channel" warning on every fire.
-		outChannel := task.Message.Channel
-		outAccount := task.Message.AccountID
-		outChat := task.Message.ChatID
-		if task.Message.ReplyRoute != nil {
-			outChannel = task.Message.ReplyRoute.Channel
-			outAccount = task.Message.ReplyRoute.AccountID
-			outChat = task.Message.ReplyRoute.ChatID
-		}
 		if outChannel == "heartbeat" {
 			slog.Info("background reply discarded (deliver=false)", "agent", task.AgentID, "chat", task.Message.ChatID)
 			return reply, nil
@@ -705,7 +726,7 @@ func New(env *config.EnvConfig) (*Gateway, error) {
 			// for multi-bubble output. Sourced from the originating
 			// agent's per-agent setting (or the system fallback baked
 			// into it at boot) — see Agent.SplitReplies.
-			AllowSplit: ag.SplitReplies(),
+			AllowSplit: splitReplies,
 		}
 		// Quick-reply buttons / fallback for the ACTUAL destination
 		// channel (ReplyRoute may redirect away from the inbound one).
@@ -742,6 +763,16 @@ func New(env *config.EnvConfig) (*Gateway, error) {
 	}
 
 	return g, nil
+}
+
+// outboundRouteFor resolves the destination triple for an inbound
+// message: its own channel/account/chat unless a ReplyRoute override
+// redirects the reply (cron jobs with deliver=true).
+func outboundRouteFor(msg bus.InboundMessage) (channel, accountID, chatID string) {
+	if msg.ReplyRoute != nil {
+		return msg.ReplyRoute.Channel, msg.ReplyRoute.AccountID, msg.ReplyRoute.ChatID
+	}
+	return msg.Channel, msg.AccountID, msg.ChatID
 }
 
 // UserSpaceFor returns the resolved user's UserSpace, lazy-loading on

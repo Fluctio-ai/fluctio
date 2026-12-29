@@ -289,7 +289,7 @@ func TestPlanOutboundPartsQQPassiveQuota(t *testing.T) {
 		MediaItems: []bus.MediaItem{{Filename: "a.png"}},
 		Buttons:    [][]bus.OutboundButton{{{Text: "ok"}}},
 	}
-	parts := planOutboundParts(q, "qq", msg, policy)
+	parts := planOutboundParts("qq", msg, policy, qqPassiveQuota(q, msg))
 	if len(parts) != 7 {
 		t.Fatalf("want 7 parts, got %d", len(parts))
 	}
@@ -320,9 +320,10 @@ func TestPlanOutboundPartsQQPassiveQuota(t *testing.T) {
 		t.Errorf("last part should carry media/buttons")
 	}
 
-	groupParts := planOutboundParts(q, "qq", bus.OutboundMessage{
+	groupMsg := bus.OutboundMessage{
 		Channel: "qq", ChatID: "group-chat", Text: text, ReplyToMsgID: "msg-2",
-	}, policy)
+	}
+	groupParts := planOutboundParts("qq", groupMsg, policy, qqPassiveQuota(q, groupMsg))
 	passive := 0
 	for _, p := range groupParts {
 		if p.msg.ReplyToMsgID != "" {
@@ -333,9 +334,8 @@ func TestPlanOutboundPartsQQPassiveQuota(t *testing.T) {
 		t.Errorf("group passive quota = %d parts, want 5", passive)
 	}
 
-	activeParts := planOutboundParts(q, "qq", bus.OutboundMessage{
-		Channel: "qq", ChatID: "dm-chat", Text: text,
-	}, policy)
+	activeMsg := bus.OutboundMessage{Channel: "qq", ChatID: "dm-chat", Text: text}
+	activeParts := planOutboundParts("qq", activeMsg, policy, 0)
 	for i, p := range activeParts {
 		if p.msg.ReplyToMsgID != "" {
 			t.Errorf("proactive part %d should not carry msg_id", i)
@@ -343,6 +343,46 @@ func TestPlanOutboundPartsQQPassiveQuota(t *testing.T) {
 		if p.minGap != policy.ActiveChatInterval {
 			t.Errorf("proactive part %d should use active gap", i)
 		}
+	}
+}
+
+func TestSendControllerQQPassiveQuotaSharedAcrossSegments(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	fc := newFakeChannel("qq", "a1")
+	p := fastPolicy("qq")
+	p.ChatInterval = time.Millisecond
+	p.ActiveChatInterval = time.Millisecond
+	p.MaxAttempts = 1
+	ctrl := newSendController(ctx, func(string) Channel { return fc },
+		func(string) SendPolicy { return p }, nil)
+
+	// Five separate OutboundMessages share one ReplyToMsgID (early
+	// paragraphs + final reply). Only the first four may carry msg_id.
+	for i := 0; i < 5; i++ {
+		ctrl.Submit(ctx, "qq:a1", bus.OutboundMessage{
+			Channel: "qq", AccountID: "a1", ChatID: "dm", Text: "segment", ReplyToMsgID: "m1",
+		})
+	}
+	waitUntil(t, 2*time.Second, func() bool { return len(fc.snapshot()) >= 5 }, "five qq segments")
+	sends := fc.snapshot()
+	for i, s := range sends {
+		if i < 4 && s.msg.ReplyToMsgID != "m1" {
+			t.Errorf("segment %d should carry passive msg_id, got %q", i, s.msg.ReplyToMsgID)
+		}
+		if i >= 4 && s.msg.ReplyToMsgID != "" {
+			t.Errorf("segment %d beyond passive quota should drop msg_id, got %q", i, s.msg.ReplyToMsgID)
+		}
+	}
+
+	// A new inbound ReplyToMsgID resets the passive budget.
+	ctrl.Submit(ctx, "qq:a1", bus.OutboundMessage{
+		Channel: "qq", AccountID: "a1", ChatID: "dm", Text: "next turn", ReplyToMsgID: "m2",
+	})
+	waitUntil(t, 2*time.Second, func() bool { return len(fc.snapshot()) >= 6 }, "next turn segment")
+	if got := fc.snapshot()[5].msg.ReplyToMsgID; got != "m2" {
+		t.Errorf("new turn should regain passive msg_id, got %q", got)
 	}
 }
 

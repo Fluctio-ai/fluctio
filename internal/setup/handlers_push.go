@@ -11,6 +11,7 @@ import (
 
 	"github.com/fluctio-ai/fluctio/internal/auth"
 	"github.com/fluctio-ai/fluctio/internal/bus"
+	"github.com/fluctio-ai/fluctio/internal/channels"
 	"github.com/fluctio-ai/fluctio/internal/config"
 	"github.com/fluctio-ai/fluctio/internal/push"
 	"github.com/fluctio-ai/fluctio/internal/store"
@@ -111,15 +112,6 @@ func (s *Server) handleWebPushOutbound(msg bus.OutboundMessage) {
 	s.pushReply(msg, msg.ChatID, "chat_reply")
 }
 
-// imChannels is the allowlist of chat surfaces whose replies are mirrored
-// into the mobile queue. Deliberately explicit: plugin channels, "api"
-// (programmatic completions) and "heartbeat" are not conversations the
-// phone should ring for.
-var imChannels = map[string]bool{
-	"telegram": true, "wechat": true, "qq": true,
-	"discord": true, "slack": true, "feishu": true, "line": true,
-}
-
 // OutboundObserver is the callback the composition root installs as the
 // channel manager's outbound observer (channels.Manager.SetOutboundObserver).
 // One entry point so the dispatch goroutine never blocks on a store write.
@@ -138,7 +130,7 @@ func (s *Server) OutboundObserver(msg bus.OutboundMessage) {
 // and the suppression check's key. An unresolvable chat (no session row
 // yet) falls back to skipping — there is nothing to link to.
 func (s *Server) handleIMPushOutbound(msg bus.OutboundMessage) {
-	if s.dataStore == nil || !imChannels[msg.Channel] {
+	if s.dataStore == nil || !channels.IsIMChannel(msg.Channel) {
 		return
 	}
 	if strings.TrimSpace(msg.AgentID) == "" || strings.TrimSpace(msg.ChatID) == "" {

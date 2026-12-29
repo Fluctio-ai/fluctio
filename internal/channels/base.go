@@ -224,6 +224,15 @@ func SplitOutboundText(text string) []string {
 	return out
 }
 
+// IsIMChannel reports whether channel is an IM surface.
+func IsIMChannel(channel string) bool {
+	switch channel {
+	case "wechat", "qq", "telegram", "discord", "slack", "line", "feishu":
+		return true
+	}
+	return false
+}
+
 // Channel is the interface that all channel implementations must satisfy.
 type Channel interface {
 	// Name returns the channel type identifier (e.g. "telegram").

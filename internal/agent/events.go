@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"strings"
 )
 
 // ChatEvent represents a real-time event emitted during the agent ReAct loop.
@@ -14,7 +15,39 @@ type ChatEvent struct {
 
 type chatEventsKey struct{}
 
-// ChatEventsFromContext retrieves the events channel from context, if present.
+type segmentEmitterKey struct{}
+
+// ContextWithSegmentEmitter attaches a callback that delivers completed
+// non-final assistant text segments (e.g. the line before a tool call)
+// immediately. Gateway IM turns install one so each completed paragraph
+// reaches the channel while the turn is still running; without it the
+// loop accumulates every segment and the caller only receives the
+// joined reply at turn end.
+func ContextWithSegmentEmitter(ctx context.Context, fn func(string)) context.Context {
+	return context.WithValue(ctx, segmentEmitterKey{}, fn)
+}
+
+func segmentEmitterFromContext(ctx context.Context) func(string) {
+	fn, _ := ctx.Value(segmentEmitterKey{}).(func(string))
+	return fn
+}
+
+// emitCompletedSegment pushes a completed intermediate segment through
+// the context emitter if one is installed. It returns true when an
+// emitter handled the segment (even if it was blank) so the caller
+// skips replyParts accumulation and the final outbound doesn't repeat
+// text that already shipped early.
+func emitCompletedSegment(ctx context.Context, text string) bool {
+	fn := segmentEmitterFromContext(ctx)
+	if fn == nil {
+		return false
+	}
+	if strings.TrimSpace(text) != "" {
+		fn(text)
+	}
+	return true
+}
+
 //
 // Deprecated: prefer ContextWithStream which carries the persistence
 // sink + hub alongside the legacy channel. Kept for callers that only

@@ -63,9 +63,9 @@ type Agent struct {
 	// mcpCatalog is the deferred-disclosure catalog (buildMCPCatalog) when
 	// the session's MCP tool count exceeds mcpToolInlineLimit; empty in
 	// inline mode. Reset per rebuild alongside the manager.
-	mcpCatalog    string
-	hooks         *HookRegistry
-	model         string
+	mcpCatalog string
+	hooks      *HookRegistry
+	model      string
 	// summaryModel overrides model for conversation-summary extraction;
 	// empty falls back to model. Set by the manager from memory config.
 	summaryModel string
@@ -100,15 +100,15 @@ type Agent struct {
 	// mode slash commands (/new /undo /retry /compact /model /personality).
 	// Keyed by channel name (e.g. "discord" → ["123...", "456..."]). Empty
 	// or absent → no gate, anyone can run the command (legacy default).
-	admins            map[string][]string
-	skillsCfg         config.SkillsConfig
-	globalSkillsCfg   config.SkillsCfg
-	messageBus        *bus.MessageBus
-	subAgentSpawner   tools.SubAgentSpawner
-	ftsStore          *store.FTSStore
+	admins          map[string][]string
+	skillsCfg       config.SkillsConfig
+	globalSkillsCfg config.SkillsCfg
+	messageBus      *bus.MessageBus
+	subAgentSpawner tools.SubAgentSpawner
+	ftsStore        *store.FTSStore
 	piiScrubEnabled bool
 	piiOpts         privacy.Options
-	memoryCfg         config.MemoryCfg
+	memoryCfg       config.MemoryCfg
 	// splitReplies is the per-agent multi-bubble toggle. Gates the
 	// per-turn system-prompt hint that advertises SplitMessageMarker
 	// to the LLM (see renderChannelHints) AND stamps
@@ -156,10 +156,10 @@ type Agent struct {
 	// maxConcurrent lets turns on different chats of the SAME agent run
 	// in parallel — runPostTurn's increment and the auto-persist gate's
 	// read would otherwise be a data race.
-	turnCount atomic.Int64
-	engine    *sdkEngine
-	costTracker    *costtracker.Tracker
-	agentID        string
+	turnCount   atomic.Int64
+	engine      *sdkEngine
+	costTracker *costtracker.Tracker
+	agentID     string
 	// meter is the admin-level token meter. Non-nil only when the
 	// gateway wires it in via SetMeter at boot — local-only dev runs
 	// leave it nil and metering becomes a no-op via meterTokens().
@@ -2851,11 +2851,7 @@ func renderChannelHints(msg bus.InboundMessage, splitEnabled bool) string {
 // messages reads naturally. Web/API channels render long replies in
 // place — splitting there adds nothing.
 func isIMChannel(channel string) bool {
-	switch channel {
-	case "wechat", "qq", "telegram", "discord", "slack", "line", "feishu":
-		return true
-	}
-	return false
+	return channels.IsIMChannel(channel)
 }
 
 // renderSender emits a per-turn system block naming who the message
@@ -3127,7 +3123,7 @@ func (a *Agent) appendSteer(ctx context.Context, sess *session.Session, messages
 // replays and the next turn see clean bubbles).
 func steerNudge() provider.Message {
 	return provider.Message{
-		Role: "system",
+		Role:    "system",
 		Content: "The user sent new message(s) while you were working (the user message(s) right above). They are mid-task additions, not a new task: continue the current work, fold them in, and address them as part of this turn. Do not discard or restart the work already done.",
 	}
 }
@@ -4221,14 +4217,25 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	// spent this turn (see enforceTodoGate).
 	todoRounds := 0
 
-	// replyParts accumulates every non-empty assistant text segment
-	// emitted across iterations (preamble lines before tool calls + the
-	// final answer). IM channels deliver a single OutboundMessage per
-	// turn, so without accumulation only the last segment reaches WeChat
-	// while the chat panel shows all of them. Joined with
+	// replyParts accumulates non-empty assistant text segments for
+	// callers without an early segment emitter (web, API, cron, etc.).
+	// When ctx carries a segment emitter (gateway IM turns), completed
+	// intermediate segments are delivered immediately via
+	// emitCompletedSegment and left out of replyParts so the final
+	// outbound doesn't repeat them. Joined with
 	// channels.SplitMessageMarker at return time; manager.dispatchOutbound
 	// splits on it (AllowSplit=true) or collapses to newlines otherwise.
 	var replyParts []string
+	// Completed non-final segments go out immediately when an IM emitter
+	// is attached; otherwise they accumulate for the final joined reply.
+	recordIntermediate := func(text string) {
+		if text == "" {
+			return
+		}
+		if !emitCompletedSegment(ctx, text) {
+			replyParts = append(replyParts, text)
+		}
+	}
 	var kbSources []kb.KnowledgeSource                                                         // cached [K#] citation sources from this turn's KB retrieval
 	ctx = kb.WithSourcesAccumulator(ctx, &kbSources)                                           // KB tool calls append their citation sources here
 	ctx = kb.WithSourceOrigin(ctx, kb.SourceOrigin{SessionID: sess.Key(), Seq: len(messages)}) // L1 dedup: same session+seq = rewrite of captured content
@@ -4424,7 +4431,7 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 				asst := provider.Message{Role: "assistant", Content: resp.Content, Thinking: resp.Thinking, Metadata: kbSourcesMetadata(kbSources), Timestamp: time.Now().UnixMilli(), RawAssistant: resp.RawAssistant}
 				sess.Append(asst)
 				emitEvent(ctx, ChatEvent{Type: "content", Data: map[string]any{"content": resp.Content}})
-				replyParts = append(replyParts, resp.Content)
+				recordIntermediate(resp.Content)
 				messages = append(messages, asst)
 				messages = append(messages, continuationNudge())
 				continue
@@ -4441,7 +4448,7 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 				asst := provider.Message{Role: "assistant", Content: resp.Content, Thinking: resp.Thinking, Metadata: kbSourcesMetadata(kbSources), Timestamp: time.Now().UnixMilli(), RawAssistant: resp.RawAssistant}
 				sess.Append(asst)
 				emitEvent(ctx, ChatEvent{Type: "content", Data: map[string]any{"content": resp.Content}})
-				replyParts = append(replyParts, resp.Content)
+				recordIntermediate(resp.Content)
 				messages = append(messages, asst)
 				messages = append(messages, danglingActionNudge())
 				continue
@@ -4450,9 +4457,6 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 			asst := provider.Message{Role: "assistant", Content: resp.Content, Thinking: resp.Thinking, Metadata: kbMeta, Timestamp: time.Now().UnixMilli(), RawAssistant: resp.RawAssistant}
 			sess.Append(asst)
 			emitEvent(ctx, ChatEvent{Type: "content", Data: map[string]any{"content": resp.Content, "metadata": kbMeta}})
-			if resp.Content != "" {
-				replyParts = append(replyParts, resp.Content)
-			}
 			// End-of-turn steer race: a message buffered after the last
 			// between-rounds drain but before we declare the turn done.
 			// Fold it in and keep going instead of returning, so the
@@ -4463,6 +4467,7 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 				// assistant message is an invalid turn for Anthropic
 				// (an assistant turn needs a non-empty content block),
 				// and this is the only path that would re-send one.
+				recordIntermediate(resp.Content)
 				if resp.Content != "" {
 					messages = append(messages, asst)
 				}
@@ -4479,11 +4484,15 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 			// rounds, streak breaker, chat-only) asking would only burn rounds.
 			if reminder := a.enforceTodoGate(ctx, chatterUID, todoRounds, toolOffered(callTools, "edit_file")); reminder != nil {
 				todoRounds++
+				recordIntermediate(resp.Content)
 				if resp.Content != "" {
 					messages = append(messages, asst)
 				}
 				messages = append(messages, *reminder)
 				continue
+			}
+			if resp.Content != "" {
+				replyParts = append(replyParts, resp.Content)
 			}
 			a.emitDone(ctx, sess)
 			a.runPostTurn(ctx, msg, messages, messages[turnBase:], totalToolCalls, chatterMem)
@@ -4493,7 +4502,7 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 		// Emit assistant content before tool calls if present
 		if resp.Content != "" {
 			emitEvent(ctx, ChatEvent{Type: "content", Data: map[string]any{"content": resp.Content}})
-			replyParts = append(replyParts, resp.Content)
+			recordIntermediate(resp.Content)
 		}
 
 		// Emit tool_call events
@@ -5919,11 +5928,11 @@ func looksTruncated(resp *provider.Response, maxTokens int) bool {
 // looksDanglingAction reports whether a no-tool-call assistant reply reads
 // as an unfinished action announcement rather than a complete answer:
 //
-//   (a) it ends with a colon ("：" or ":"), optionally followed by closing
-//       markdown emphasis/backticks/quotes — the model said it was about to
-//       do something and then stopped; or
-//   (b) it ends with the exact same short clause (4–60 runes) repeated
-//       back-to-back twice.
+//	(a) it ends with a colon ("：" or ":"), optionally followed by closing
+//	    markdown emphasis/backticks/quotes — the model said it was about to
+//	    do something and then stopped; or
+//	(b) it ends with the exact same short clause (4–60 runes) repeated
+//	    back-to-back twice.
 //
 // Used only after tool calls have already run this turn, as a nudge trigger.
 func looksDanglingAction(content string) bool {
@@ -5978,7 +5987,7 @@ func danglingActionNudge() provider.Message {
 // where it stopped rather than restarting the answer.
 func continuationNudge() provider.Message {
 	return provider.Message{
-		Role: "system",
+		Role:    "system",
 		Content: "Your previous response appears to have been cut off by the maximum output length. Continue exactly where you left off — do not repeat what you already wrote, just complete the remaining content and finish the answer.",
 	}
 }
@@ -5991,7 +6000,7 @@ func continuationNudge() provider.Message {
 // (messages-only, never persisted to the session).
 func emptyResponseNudge() provider.Message {
 	return provider.Message{
-		Role: "system",
+		Role:    "system",
 		Content: "Your previous response came back completely empty (no text and no tool calls), so the user received nothing and is still waiting. Answer the user's latest message now in plain text using the information you already have from this turn. Do not call any more tools unless the answer is impossible without one, and do not return an empty response again.",
 	}
 }

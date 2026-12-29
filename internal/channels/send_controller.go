@@ -102,6 +102,12 @@ type chatState struct {
 	lastTurnID string
 	usedSends  int
 	deferred   []*sendPart
+
+	// QQ passive reply budget is shared across every outbound message
+	// of one inbound turn (early paragraphs + final reply all carry the
+	// same ReplyToMsgID).
+	qqTurnID      string
+	qqPassiveUsed int
 }
 
 type accountWorker struct {
@@ -179,17 +185,35 @@ func (w *accountWorker) enqueue(msg bus.OutboundMessage) {
 	}
 	ch := w.ctrl.resolve(w.key)
 	policy := w.ctrl.policy(channelName)
-	parts := planOutboundParts(ch, channelName, msg, policy)
+	chat := w.chats[msg.ChatID]
+
+	passiveQuota := 0
+	if channelName == "qq" {
+		passiveQuota = qqPassiveQuota(ch, msg)
+		if msg.ReplyToMsgID != "" && chat != nil && chat.qqTurnID == msg.ReplyToMsgID {
+			passiveQuota = max(0, passiveQuota-chat.qqPassiveUsed)
+		}
+	}
+
+	parts := planOutboundParts(channelName, msg, policy, passiveQuota)
 	if len(parts) == 0 {
 		return
+	}
+	if chat == nil {
+		chat = w.ensureChat(msg.ChatID)
 	}
 	w.seq++
 	jobID := w.seq
 	for _, p := range parts {
 		p.jobID = jobID
 	}
-
-	chat := w.ensureChat(msg.ChatID)
+	if channelName == "qq" && msg.ReplyToMsgID != "" {
+		if chat.qqTurnID != msg.ReplyToMsgID {
+			chat.qqTurnID = msg.ReplyToMsgID
+			chat.qqPassiveUsed = 0
+		}
+		chat.qqPassiveUsed += min(passiveQuota, len(parts))
+	}
 	if policy.MaxPerTurn > 0 && channelName == "wechat" {
 		parts = w.applyWeChatQuota(chat, parts, policy, msg.ReplyToMsgID)
 	}
@@ -236,7 +260,7 @@ func (w *accountWorker) acceptWeChatParts(chat *chatState, parts []*sendPart, ma
 	return accepted, used
 }
 
-func planOutboundParts(ch Channel, channelName string, msg bus.OutboundMessage, policy SendPolicy) []*sendPart {
+func planOutboundParts(channelName string, msg bus.OutboundMessage, policy SendPolicy, passiveQuota int) []*sendPart {
 	texts := splitOutboundTexts(msg.Text, msg.AllowSplit, policy.TextLimit)
 	if len(texts) == 0 {
 		return nil
@@ -266,9 +290,8 @@ func planOutboundParts(ch Channel, channelName string, msg bus.OutboundMessage, 
 		parts = append(parts, &sendPart{msg: out})
 	}
 	if channelName == "qq" {
-		quota := qqPassiveQuota(ch, msg)
 		for i, p := range parts {
-			if i < quota {
+			if i < passiveQuota {
 				p.msg.ReplyToMsgID = msg.ReplyToMsgID
 			} else {
 				p.msg.ReplyToMsgID = ""
