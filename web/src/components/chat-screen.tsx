@@ -3352,15 +3352,15 @@ export function ChatScreen() {
                         onClick={handleToggleChatOnly}
                         disabled={!canUseComposer}
                         aria-pressed={chatOnly}
+                        aria-label={t("chat.chatOnly")}
                         title={t("chat.chatOnlyHint")}
-                        className={`flex h-9 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-xs transition-colors ${
+                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-md border transition-colors ${
                           chatOnly
                             ? "border-primary/60 bg-primary/10 text-primary"
                             : "border-border text-muted-foreground hover:bg-muted hover:text-foreground"
                         } disabled:opacity-50`}
                       >
-                        <MessageCircle className="h-3.5 w-3.5" />
-                        {t("chat.chatOnly")}
+                        <MessageCircle className="h-4 w-4" />
                       </button>
                       {/* Thinking toggle — the web twin of the android
                           composer's brain chip. Click flips reasoning

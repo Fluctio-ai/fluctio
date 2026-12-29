@@ -33,6 +33,8 @@ const SWIPE_PX = 90;
 const SWIPE_PY = 110;
 // CLICK_PX distinguishes a tap (flip) from a drag (swipe).
 const CLICK_PX = 8;
+// Keyboard scroll for a face that overflows its card: px per key press.
+const FACE_SCROLL_KEYS: Record<string, number> = { ArrowUp: -40, ArrowDown: 40, PageUp: -200, PageDown: 200 };
 // FLY_MS is the fly-off animation before the next card advances.
 const FLY_MS = 240;
 
@@ -84,6 +86,9 @@ export function CardDeck({
   const [dragging, setDragging] = useState(false);
   const dragStartRef = useRef({ x: 0, y: 0 });
   const movedRef = useRef(false);
+  // True while the card's face is taller than the card and scrolls.
+  const [faceScrollable, setFaceScrollable] = useState(false);
+  const faceRef = useRef<HTMLDivElement>(null);
   const resultRef = useRef(result);
   useEffect(() => { resultRef.current = result; }, [result]);
   const closedRef = useRef(false);
@@ -248,6 +253,21 @@ export function CardDeck({
   const next = queue !== null && idx + 1 < queue.length ? queue[idx + 1] : null;
   const next2 = queue !== null && idx + 2 < queue.length ? queue[idx + 2] : null;
 
+  // The deck fills a host of fixed height, so a card is capped at the pile
+  // (max-h-full below) and a taller face scrolls inside it. The face's
+  // touch-action follows: touch-action isn't inherited and the chain stops
+  // at the nearest scroll container, so the face carries its own value —
+  // while it scrolls it takes vertical touch pans, otherwise the card's
+  // touch-none keeps every drag a swipe.
+  const cardId = card?.id;
+  useEffect(() => {
+    const el = faceRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setFaceScrollable(el.scrollHeight > el.clientHeight + 1));
+    ro.observe(el); // observing reports the face's initial size: every face gets measured
+    return () => ro.disconnect();
+  }, [flipped, cardId]);
+
   const body = (() => {
     if (queue === null) {
       return (
@@ -277,8 +297,8 @@ export function CardDeck({
         {/* the pile: front card + up to two peeking behind. Both variants
             cap at max-w-md so the card spans exactly the grade-button row
             below (忘了+模糊+记得 combined width). */}
-        <div className={cn("relative flex flex-1 items-center justify-center", variant === "inline" ? "px-2" : "px-6")}>
-          <div className="relative w-full max-w-md">
+        <div className={cn("relative flex min-h-0 flex-1 items-center justify-center", variant === "inline" ? "px-2" : "px-6")}>
+          <div className="relative flex max-h-full w-full max-w-md flex-col">
             {/* The peeking pile is a full-review flourish; the dashboard's
                 inline module is height-constrained between its siblings,
                 where two stacked cards + the front card's shadow read as
@@ -306,7 +326,17 @@ export function CardDeck({
                 onPointerMove={onPointerMove}
                 onPointerUp={onPointerUp}
                 onPointerCancel={() => { setDragging(false); setDragX(0); setDragY(0); }}
-                onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setFlipped((f) => !f); } }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    setFlipped((f) => !f);
+                  } else if (faceScrollable && e.key in FACE_SCROLL_KEYS) {
+                    // The card holds the focus: arrows / page keys read the face.
+                    e.preventDefault();
+                    e.stopPropagation();
+                    faceRef.current?.scrollBy({ top: FACE_SCROLL_KEYS[e.key] });
+                  }
+                }}
                 style={{
                   transform:
                     anim === "out-left" ? "translateX(-130%) rotate(-14deg)"
@@ -316,8 +346,13 @@ export function CardDeck({
                   transition: dragging ? "none" : "transform 220ms cubic-bezier(.2,.8,.3,1)",
                 }}
                 className={cn(
-                  "relative z-10 min-h-[280px] cursor-grab select-none rounded-2xl border bg-card p-6 text-left",
+                  "relative z-10 flex min-h-[280px] flex-col cursor-grab select-none rounded-2xl border bg-card p-6 text-left",
                   variant === "inline" ? "shadow-sm" : "shadow-lg",
+                  // Height contract with chat-dashboard.tsx: its md+ grid
+                  // rows are 264px, so two rows (544px) hold the inline deck —
+                  // pane title 32 + progress row 52 + this floor + grade row
+                  // 76. Raising the floor or those paddings overflows that
+                  // fixed pane.
                   variant === "inline" && "min-h-[320px] md:min-h-[380px]",
                   "touch-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary",
                   flipped ? "border-primary/50" : "hover:border-primary/30",
@@ -358,53 +393,68 @@ export function CardDeck({
                     </span>
                   )}
                 </div>
-                {flipped ? (
-                  <div className="space-y-3">
-                    <DocMarkdown muted className="break-words text-sm" text={card.question} />
-                    <DocMarkdown className="break-words text-lg font-medium leading-relaxed" text={card.answer} />
-                    {card.source_excerpt && (
-                      <DocMarkdown
-                        muted
-                        className="break-words border-l-2 border-border pl-3 text-xs"
-                        text={card.source_excerpt}
-                      />
-                    )}
-                    {/* Source deep link — new tab so the review session
-                        stays mounted underneath. Pointer handlers stop
-                        propagation or a tap on the link would flip the
-                        card before the click navigates. */}
-                    {(card.source_type === "diary" || card.source_type === "wiki") && card.source_ref && (
-                      <a
-                        href={
-                          card.source_type === "diary"
-                            ? `/agents/${agentId}/knowledge/diary/?date=${encodeURIComponent(card.source_ref)}`
-                            : `/agents/${agentId}/wiki/?page=${encodeURIComponent(card.source_ref)}`
-                        }
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onPointerUp={(e) => e.stopPropagation()}
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        {card.source_type === "diary" ? (
-                          <CalendarIcon className="size-3" />
-                        ) : (
-                          <FileTextIcon className="size-3" />
-                        )}
-                        {card.source_type === "diary"
-                          ? t("cards.fromDiary", { date: card.source_ref })
-                          : wikiTitle ?? t("cards.viewWiki")}
-                        <ExternalLinkIcon className="size-3" />
-                      </a>
-                    )}
-                  </div>
-                ) : (
-                  <DocMarkdown className="break-words pt-2 text-xl font-medium leading-relaxed" text={card.question} />
-                )}
-                {!flipped && (
-                  <p className="pt-6 text-xs text-muted-foreground">{t("cards.flipHint")}</p>
-                )}
+                {/* The card face: a fresh node per face (key) starts scroll at
+                    the top. It spans to the card's inner edges (negative margins
+                    + padding back) so the scrollbar hugs the border and a
+                    clipped line runs to the card's bottom. touch-action follows
+                    scrollability: a scrolling face takes vertical touch pans,
+                    otherwise the card's touch-none keeps every drag a swipe. */}
+                <div
+                  key={`${card.id}-${flipped}`}
+                  ref={faceRef}
+                  className={cn(
+                    "-mx-6 -mb-6 min-h-0 flex-1 overflow-y-auto rounded-b-2xl px-6 pb-6",
+                    faceScrollable ? "touch-pan-y" : "touch-none",
+                  )}
+                >
+                  {flipped ? (
+                    <div className="space-y-3">
+                      <DocMarkdown muted className="break-words text-sm" text={card.question} />
+                      <DocMarkdown className="break-words text-lg font-medium leading-relaxed" text={card.answer} />
+                      {card.source_excerpt && (
+                        <DocMarkdown
+                          muted
+                          className="break-words border-l-2 border-border pl-3 text-xs"
+                          text={card.source_excerpt}
+                        />
+                      )}
+                      {/* Source deep link — new tab so the review session
+                          stays mounted underneath. Pointer handlers stop
+                          propagation or a tap on the link would flip the
+                          card before the click navigates. */}
+                      {(card.source_type === "diary" || card.source_type === "wiki") && card.source_ref && (
+                        <a
+                          href={
+                            card.source_type === "diary"
+                              ? `/agents/${agentId}/knowledge/diary/?date=${encodeURIComponent(card.source_ref)}`
+                              : `/agents/${agentId}/wiki/?page=${encodeURIComponent(card.source_ref)}`
+                          }
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onPointerUp={(e) => e.stopPropagation()}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {card.source_type === "diary" ? (
+                            <CalendarIcon className="size-3" />
+                          ) : (
+                            <FileTextIcon className="size-3" />
+                          )}
+                          {card.source_type === "diary"
+                            ? t("cards.fromDiary", { date: card.source_ref })
+                            : wikiTitle ?? t("cards.viewWiki")}
+                          <ExternalLinkIcon className="size-3" />
+                        </a>
+                      )}
+                    </div>
+                  ) : (
+                    <DocMarkdown className="break-words pt-2 text-xl font-medium leading-relaxed" text={card.question} />
+                  )}
+                  {!flipped && (
+                    <p className="pt-6 text-xs text-muted-foreground">{t("cards.flipHint")}</p>
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -413,7 +463,7 @@ export function CardDeck({
         {/* grade buttons — mirror the swipe directions (↓ = 模糊) so the
             deck is fully operable without dragging. Inline runs compact
             (px-2 row / px-1 text-xs buttons): the dashboard pane is
-            ~218px at 5 columns and en's "Remembered" needs the slack. */}
+            ~320px at the narrowest xl and en's "Remembered" needs the slack. */}
         <div className={cn("pb-6 pt-2", variant === "inline" ? "px-2" : "px-4")}>
           <div className="mx-auto flex max-w-md gap-2">
             <Button
@@ -513,7 +563,7 @@ export function CardDeck({
         )}
         {(finished || queue === null) && <div className="flex-1" />}
         {/* Inline delete lives up here, not beside the grade row: the
-            dashboard's 4/5-column panes are ~220px wide, where a fourth
+            dashboard pane is ~320px wide at the narrowest xl, where a fourth
             button overflows the row and gets clipped by the pane. Same
             double-tap arm as the overlay's row button. */}
         {variant === "inline" && queue !== null && !finished && (
