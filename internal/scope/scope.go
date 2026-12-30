@@ -31,6 +31,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sort"
 
 	"github.com/fluctio-ai/fluctio/internal/config"
 	"github.com/fluctio-ai/fluctio/internal/store"
@@ -83,29 +84,50 @@ func ScopeFromOwnership(userID, agentID string) (scope, scopeID string) {
 // system → agent chain (user layer retired in the single-user flatten,
 // pinned in fallback_test.go). Pass agentID="" for the system-only view.
 func Providers(ctx context.Context, st store.Store, agentID string) (map[string]config.ProviderConfig, error) {
+	recs, err := ProvidersResolved(ctx, st, agentID)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]config.ProviderConfig, len(recs))
+	for _, r := range recs {
+		out[r.Name] = providerToConfig(r)
+	}
+	return out, nil
+}
+
+// ProvidersResolved walks the same system → agent chain as Providers
+// but keeps the winning ConfigRecord of each name shadowing instead of
+// collapsing to bare configs, so HTTP callers can emit row id + scope
+// provenance alongside the merged view. Records are sorted by name for
+// stable rendering. Pass agentID="" for the system-only view.
+func ProvidersResolved(ctx context.Context, st store.Store, agentID string) ([]store.ConfigRecord, error) {
 	if st == nil {
 		return nil, errors.New("scope.Providers: store is required")
 	}
-	out := map[string]config.ProviderConfig{}
-	apply := func(rows []store.ConfigRecord) {
+	byName := map[string]store.ConfigRecord{}
+	load := func(agentScope string) error {
+		rows, err := st.ListConfigs(ctx, store.KindProvider, agentScope)
+		if err != nil {
+			return err
+		}
 		for _, r := range rows {
-			out[r.Name] = providerToConfig(r)
+			byName[r.Name] = r
 		}
+		return nil
 	}
-	// system layer
-	if rows, err := st.ListConfigs(ctx, store.KindProvider, ""); err != nil {
+	if err := load(""); err != nil {
 		return nil, err
-	} else {
-		apply(rows)
 	}
-	// agent layer
 	if agentID != "" {
-		if rows, err := st.ListConfigs(ctx, store.KindProvider, agentID); err != nil {
+		if err := load(agentID); err != nil {
 			return nil, err
-		} else {
-			apply(rows)
 		}
 	}
+	out := make([]store.ConfigRecord, 0, len(byName))
+	for _, r := range byName {
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
 }
 

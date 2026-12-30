@@ -160,16 +160,44 @@ func scopeFromQuery(r *http.Request) (string, string) {
 
 func (s *Server) handleListProviders(w http.ResponseWriter, r *http.Request) {
 	sc, scopeID := scopeFromQuery(r)
+	// merged=1 asks for the runtime resolution view over the system →
+	// agent chain (scope.ProvidersResolved) instead of one scope's raw
+	// rows: agent rows shadow same-name system rows wholesale, so a
+	// model *switcher* can offer only resolvable options. Raw single-
+	// scope rows stay the editing view (web agents/{id}/models).
+	merged := r.URL.Query().Get("merged") == "1"
+	if merged && sc != scope.Agent {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "merged=1 requires scope=agent"})
+		return
+	}
 	if !s.authorizeScope(w, r, sc, scopeID, scopeRead) {
 		return
 	}
-	rows, err := s.listConfigsByScope(r.Context(), store.KindProvider, sc, scopeID)
+	var records []store.ConfigRecord
+	var err error
+	if merged {
+		records, err = scope.ProvidersResolved(r.Context(), s.dataStore, scopeID)
+	} else {
+		records, err = s.listConfigsByScope(r.Context(), store.KindProvider, sc, scopeID)
+	}
 	if err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	out := make([]map[string]any, 0, len(rows))
-	for _, r := range rows {
+	resp := map[string]any{"providers": providerRows(records), "scope": sc, "scopeId": scopeID}
+	if merged {
+		resp["merged"] = true
+	}
+	jsonResponse(w, http.StatusOK, resp)
+}
+
+// providerRows shapes provider config records into dashboard list rows;
+// keys are masked on the way out. Each row carries the provenance of
+// the record it came from (id/scope/scopeId) — in the merged view that
+// is the winning row of the name shadowing.
+func providerRows(records []store.ConfigRecord) []map[string]any {
+	out := make([]map[string]any, 0, len(records))
+	for _, r := range records {
 		pc := config.ProviderConfig{}
 		if blob, err := json.Marshal(r.Data); err == nil {
 			_ = json.Unmarshal(blob, &pc)
@@ -188,7 +216,7 @@ func (s *Server) handleListProviders(w http.ResponseWriter, r *http.Request) {
 			"updatedAt": r.UpdatedAt,
 		})
 	}
-	jsonResponse(w, http.StatusOK, map[string]any{"providers": out, "scope": sc, "scopeId": scopeID})
+	return out
 }
 
 type writeProviderRequest struct {
