@@ -3679,7 +3679,7 @@ function BtwPanel({ agentId, sessionId, workspaceRoot }: BtwPanelProps) {
 
   if (!open) {
     return (
-      <div className="flex justify-center pb-1">
+      <div className="flex justify-center pt-3 pb-1">
         <button
           type="button"
           onClick={() => setOpen(true)}
@@ -3696,7 +3696,7 @@ function BtwPanel({ agentId, sessionId, workspaceRoot }: BtwPanelProps) {
     // The outer wrapper carries the horizontal insets (including the
     // scrollbar-gutter inset the composer reserves), the inner one the
     // max-w-2xl cap; only the innermost div draws the border/background.
-    <div className="shrink-0 pl-4 pr-[calc(1rem+6px)] pb-2">
+    <div className="shrink-0 pl-4 pr-[calc(1rem+6px)] pt-3 pb-2">
       <div className="mx-auto max-w-2xl">
         <div className="rounded-lg border border-border bg-card/60 p-3">
           <div className="mb-2 flex items-center justify-between">
