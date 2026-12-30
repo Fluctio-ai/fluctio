@@ -3172,22 +3172,6 @@ export function ChatScreen() {
           <BtwPanel key={sessionId} agentId={selectedAgent} sessionId={sessionId} workspaceRoot={workspaceRoot} />
         )}
 
-        {/* Pinned working indicator: unlike a bubble at the end of the
-            transcript, this stays visible while scrolled up reading older
-            history, so a long turn never looks idle. */}
-        {sending && (
-          <div className="shrink-0 pl-4 pr-[calc(1rem+6px)] pt-1" role="status">
-            <div className="mx-auto flex max-w-2xl items-center gap-2 text-xs text-muted-foreground">
-              <span className="flex items-center gap-1" aria-hidden="true">
-                <span className="typing-dot inline-block h-1.5 w-1.5 rounded-full bg-primary/80" style={{ animationDelay: "0ms" }} />
-                <span className="typing-dot inline-block h-1.5 w-1.5 rounded-full bg-primary/80" style={{ animationDelay: "200ms" }} />
-                <span className="typing-dot inline-block h-1.5 w-1.5 rounded-full bg-primary/80" style={{ animationDelay: "400ms" }} />
-              </span>
-              <span className="truncate">{workingLabel}</span>
-            </div>
-          </div>
-        )}
-
         {/* Input — right inset matches the messages' reserved scrollbar gutter
             (6px) so the composer's edges line up with the message rows above. */}
         <div className="shrink-0 pl-4 pr-[calc(1rem+6px)] pb-6 pt-2">
