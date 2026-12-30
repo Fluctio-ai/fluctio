@@ -65,6 +65,25 @@ const formatDateTime = (ts: number) => {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 };
 
+/** Quick-reply option buttons shared by chat bubbles and the /btw panel. */
+function ReplyOptions({ options, onSelect, disabled, className }: {
+  options?: string[];
+  onSelect: (opt: string) => void;
+  disabled?: boolean;
+  className?: string;
+}) {
+  if (!options?.length) return null;
+  return (
+    <div className={`flex flex-wrap gap-2 ${className ?? ""}`}>
+      {options.map((opt) => (
+        <Button key={opt} size="sm" variant="outline" disabled={disabled} onClick={() => onSelect(opt)} className="h-8">
+          {opt}
+        </Button>
+      ))}
+    </div>
+  );
+}
+
 const RegularBubble = memo(function RegularBubble({
   msg,
   selectedAgent,
@@ -221,21 +240,7 @@ const RegularBubble = memo(function RegularBubble({
               </span>
             </div>
           )}
-          {replySplit && replySplit.options.length > 0 && (
-            <div className="mt-3 flex flex-wrap gap-2">
-              {replySplit.options.map((opt) => (
-                <Button
-                  key={opt}
-                  size="sm"
-                  variant="outline"
-                  onClick={() => onQuickReply(opt)}
-                  className="h-8"
-                >
-                  {opt}
-                </Button>
-              ))}
-            </div>
-          )}
+          <ReplyOptions options={replySplit?.options} onSelect={onQuickReply} className="mt-3" />
           {msg.role === "agent" && msg.authOptions && msg.authOptions.options.length > 0 && (
             <div className="mt-3 flex flex-wrap gap-2">
               {msg.authOptions.options.map((opt) => (
@@ -3164,7 +3169,7 @@ export function ChatScreen() {
             context of the newly opened session. The component owns its
             own state; no effect syncing needed. */}
         {sending && !isReadOnlyView && Boolean(sessionId) && (
-          <BtwPanel key={sessionId} agentId={selectedAgent} sessionId={sessionId} />
+          <BtwPanel key={sessionId} agentId={selectedAgent} sessionId={sessionId} workspaceRoot={workspaceRoot} />
         )}
 
         {/* Pinned working indicator: unlike a bubble at the end of the
@@ -3616,6 +3621,7 @@ export function ChatScreen() {
 interface BtwPanelProps {
   agentId: string;
   sessionId: string;
+  workspaceRoot?: string;
 }
 
 /** Side question (/btw) panel, mounted only while the main turn streams.
@@ -3624,7 +3630,7 @@ interface BtwPanelProps {
  *  closing the tab cancels the request. Owns all of its state so the
  *  parent needs no effect syncing; the parent's key={sessionId} rebuilds
  *  it per session. */
-function BtwPanel({ agentId, sessionId }: BtwPanelProps) {
+function BtwPanel({ agentId, sessionId, workspaceRoot }: BtwPanelProps) {
   const t = useT();
   const [open, setOpen] = useState(false);
   const [question, setQuestion] = useState("");
@@ -3632,14 +3638,15 @@ function BtwPanel({ agentId, sessionId }: BtwPanelProps) {
   const [running, setRunning] = useState(false);
   const [error, setError] = useState("");
   const ctrlRef = useRef<AbortController | null>(null);
+  const reply = splitReplyOptions(answer);
 
   // Abort the in-flight side question on unmount (session switch / turn
   // end): the response is attached to the request context server-side, so
   // dropping the connection is what stops the token burn.
   useEffect(() => () => { ctrlRef.current?.abort(); }, []);
 
-  const ask = useCallback(async () => {
-    const q = question.trim();
+  const ask = useCallback(async (input: string) => {
+    const q = input.trim();
     if (!q || running) return;
     const ctrl = new AbortController();
     ctrlRef.current = ctrl;
@@ -3660,7 +3667,7 @@ function BtwPanel({ agentId, sessionId }: BtwPanelProps) {
       if (ctrlRef.current === ctrl) ctrlRef.current = null;
       if (!ctrl.signal.aborted) setRunning(false);
     }
-  }, [question, agentId, sessionId, running, t]);
+  }, [agentId, sessionId, running, t]);
 
   const close = useCallback(() => {
     ctrlRef.current?.abort();
@@ -3703,10 +3710,14 @@ function BtwPanel({ agentId, sessionId }: BtwPanelProps) {
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
-          {answer && (
-            <div className="mb-2 max-h-48 overflow-y-auto whitespace-pre-wrap text-sm">{answer}</div>
+          {reply.text && (
+            <div className="mb-2 max-h-48 overflow-y-auto">
+              <ChatMarkdown text={reply.text} agentId={agentId} sessionId={sessionId} workspaceRoot={workspaceRoot} />
+            </div>
           )}
-          {running && !answer && (
+          {/* Follow-ups stay inside the side conversation: never steer or send to the main turn. */}
+          <ReplyOptions options={reply.options} onSelect={ask} disabled={running} className="mb-2" />
+          {running && !reply.text && !reply.options.length && (
             <div className="mb-2 text-xs text-muted-foreground">{t("chat.btw.running")}</div>
           )}
           {error && (
@@ -3719,7 +3730,7 @@ function BtwPanel({ agentId, sessionId }: BtwPanelProps) {
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                   e.preventDefault();
-                  ask();
+                  ask(question);
                 }
               }}
               placeholder={t("chat.btw.placeholder")}
@@ -3728,7 +3739,7 @@ function BtwPanel({ agentId, sessionId }: BtwPanelProps) {
             />
             <button
               type="button"
-              onClick={ask}
+              onClick={() => ask(question)}
               disabled={running || !question.trim()}
               className="rounded-md border px-2 py-1 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground disabled:opacity-50"
             >
