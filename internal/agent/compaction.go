@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/fluctio-ai/fluctio/internal/provider"
+	"github.com/fluctio-ai/fluctio/internal/session"
 )
 
 const (
@@ -147,12 +148,98 @@ func formatTokenCount(n int) string {
 	return strconv.Itoa(n)
 }
 
+// logCompactionCacheImpact emits the C6 cache-loss stats for one compaction
+// (拍板 2026-12-31): the prompt cache accumulated before the compaction is
+// destroyed by the ReplaceMessages rewrite — these numbers quantify that
+// one-off loss next to the token delta. No-op without provider usage.
+func logCompactionCacheImpact(lu provider.Usage, r *CompactResult) {
+	if lu.ContextUsed() <= 0 {
+		return
+	}
+	slog.Info("compaction cache impact",
+		"cached_before", lu.CacheReadTokens,
+		"used_before", lu.ContextUsed(),
+		"cache_hit_ratio", lu.CacheHitRatio(),
+		"tokens_after", r.TokensAfter)
+}
+
+// usageGateConfirmed is the C4 anti-thrash gate (拍板 2026-12-31, 用户确认:
+// (b) cached 比例作灵敏度调节器 + 窗口净增长定义 + 暂不做阈值校正):
+//   - cache_hit_ratio < 1/2: the provider's prompt cache is not effectively
+//     serving this session, so compaction costs nothing to break — crossing
+//     the threshold is enough, no growth confirmation required.
+//   - cache_hit_ratio >= 1/2: the prefix carries real value, so crossing the
+//     threshold must ALSO show net growth across the per-turn usage window
+//     (newest minus oldest > noise floor) before compaction fires — a flat
+//     or shrinking window means the crossing was usage jitter, not growth.
+//
+// window is the per-turn footprints (oldest first, from
+// Session.UsageWindow). Fewer than 3 samples = no verdict yet → false
+// (session starts are small contexts; a genuinely oversized turn is caught
+// by the PTL backstop one turn later at worst). noiseFloor is the minimum
+// net growth that counts as real: 未拍板具体幅度，暂取阈值 1% 并至少 1K，
+// 过滤 provider usage 抖动.
+func usageGateConfirmed(cachedRatio float64, window []int, threshold int) bool {
+	const highCacheRatio = 0.5
+	if cachedRatio < highCacheRatio {
+		return true
+	}
+	if len(window) < 3 {
+		return false
+	}
+	noiseFloor := threshold / 100
+	if noiseFloor < 1000 {
+		noiseFloor = 1000
+	}
+	return window[len(window)-1]-window[0] > noiseFloor
+}
+
+// measuredTriggerTokens returns the C4 双轨 trigger input for one turn
+// (the two auto-compaction paths in loop.go). It samples the per-turn
+// window first (the previous turn's final ContextUsed), then — only when
+// the raw measured footprint has crossed the threshold — applies the
+// anti-thrash gate: a crossing the gate refuses degrades to the estimate
+// channel (which still has the pre-gate behavior, keeping a conservative
+// fallback). 0 = no usable measured input.
+func measuredTriggerTokens(sess *session.Session, threshold int) int {
+	lu := sess.LastUsage()
+	measured := lu.ContextUsed()
+	if measured <= 0 {
+		return 0
+	}
+	sess.RecordTurnUsage(measured)
+	if measured >= threshold {
+		cachedRatio := lu.CacheHitRatio()
+		window := sess.UsageWindow()
+		if !usageGateConfirmed(cachedRatio, window, threshold) {
+			slog.Debug("compaction trigger gated by usage window",
+				"measured", measured, "cached_ratio", cachedRatio,
+				"window", window)
+			return 0
+		}
+	}
+	return measured
+}
+
 // CompactMessages prunes and optionally compresses the message history when it exceeds the token threshold.
 // Step 1 (Pruning): For messages older than PruneTurnAge, strip tool result content.
 // Step 2 (Compression): If still over threshold after pruning, summarize older messages
 // using the LLM and write full history to a log file.
-func CompactMessages(messages []provider.Message, workspace string, prov provider.Provider, model string, threshold int) (*CompactResult, error) {
-	tokens := EstimateTokens(messages)
+//
+// measuredUsed is the C4 双轨 trigger input (拍板 2026-12-31): when the
+// provider reported usage on the last call (typically
+// sess.LastUsage().ContextUsed()), the trigger compares that real context
+// footprint against the threshold instead of EstimateTokens — chars/4
+// undercounts CJK 30-50%, so the estimate trigger fired late (or never,
+// until the PTL backstop). Pass 0 when no usage is available (usage-less
+// providers, forced compaction) to fall back to the estimate.
+func CompactMessages(messages []provider.Message, workspace string, prov provider.Provider, model string, threshold int, measuredUsed int) (*CompactResult, error) {
+	tokens := measuredUsed
+	if tokens <= 0 {
+		tokens = EstimateTokens(messages)
+	} else {
+		slog.Debug("compaction trigger on measured usage", "measured", measuredUsed)
+	}
 	if threshold <= 0 {
 		threshold = DefaultTokenThreshold // defensive: caller passed 0
 	}
@@ -485,6 +572,47 @@ func betterCheckpointDraft(a, b string) string {
 	return a
 }
 
+// lightRebuildBudgetBytes caps the clean transcript the C5 light rebuild
+// may produce (拍板 2026-12-31: ≤64–96KB). Over budget → fall back to the
+// LLM checkpoint.
+const lightRebuildBudgetBytes = 96 * 1024
+
+// lightRebuildTranscript restructures the pre-cutoff history into a clean
+// user/reply transcript (C5 轻量重建档): genuine user turns and substantive
+// assistant replies only — tool trajectories, synthetic tool pairs,
+// runtime injections and turn markers are dropped. Verbatim beats summary:
+// zero information loss for what it keeps, no summarizer call, no
+// cache-busting rewrite of the whole pre-cutoff shape.
+//
+// Returns ""+false when there is nothing to keep or the transcript blows
+// the budget — the caller then falls through to the LLM checkpoint. The
+// reopen-cost consideration from the 方案 is moot here: by the time
+// compression runs, pruneOldToolResults has already stripped the big tool
+// results down to placeholders, so the transcript drops nothing the LLM
+// checkpoint would have kept.
+func lightRebuildTranscript(older []provider.Message) (string, bool) {
+	var b strings.Builder
+	for _, m := range older {
+		if m.Origin != provider.OriginUser || (m.Role != "user" && m.Role != "assistant") {
+			continue
+		}
+		content := strings.TrimSpace(m.Content)
+		if content == "" {
+			// Assistant tool-call round trips (ToolCalls, empty prose)
+			// carry no transcript content.
+			continue
+		}
+		fmt.Fprintf(&b, "[%s] %s\n\n", m.Role, content)
+		if b.Len() > lightRebuildBudgetBytes {
+			return "", false
+		}
+	}
+	if b.Len() == 0 {
+		return "", false
+	}
+	return b.String(), true
+}
+
 // compressOlderMessages asks the LLM to summarize older messages into a compact summary.
 func compressOlderMessages(messages []provider.Message, prov provider.Provider, model string) ([]provider.Message, error) {
 	if len(messages) <= PruneTurnAge {
@@ -500,6 +628,26 @@ func compressOlderMessages(messages []provider.Message, prov provider.Provider, 
 	// every turn in a loop of wasted LLM calls.
 	if cutoff == 0 {
 		return messages, nil
+	}
+
+	// C5 light rebuild (拍板 2026-12-31): try the cheap deterministic
+	// restructure before paying the summarizer. Success → the compaction
+	// output is a clean verbatim transcript + the unchanged tail; the
+	// stats land in the log event (previous bytes/turns) for the C6
+	// diagnostics.
+	if transcript, ok := lightRebuildTranscript(olderMessages); ok {
+		slog.Info("compaction light rebuild",
+			"transcript_bytes", len(transcript),
+			"older_messages", len(olderMessages),
+			"older_history_tokens", EstimateTokens(olderMessages))
+		compressed := make([]provider.Message, 0, PruneTurnAge+1)
+		compressed = append(compressed, provider.Message{
+			Role: "user",
+			Content: "[Earlier Conversation]\nThe verbatim transcript of the earlier conversation follows " +
+				"(tool trajectories omitted; the recent messages below are unchanged):\n\n" + transcript,
+		})
+		compressed = append(compressed, messages[cutoff:]...)
+		return compressed, nil
 	}
 
 	// Build a text representation of older messages for summarization.

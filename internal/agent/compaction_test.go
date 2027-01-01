@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -58,13 +59,17 @@ func (f *fakeSummarizer) ChatStream(_ context.Context, _ []provider.Message, _ [
 func TestCompactionDropsGoalContextFromSummary(t *testing.T) {
 	// Build a history that's longer than PruneTurnAge so
 	// compression actually runs. Interleave goal_context messages
-	// among real user/assistant turns.
+	// among real user/assistant turns. The filler forces the C5 light
+	// rebuild over its budget so the LLM checkpoint path (whose input
+	// filter this test pins) is the one that runs.
+	filler := strings.Repeat("x", 6000)
 	var msgs []provider.Message
 	for i := 0; i < PruneTurnAge+5; i++ {
 		msgs = append(msgs,
-			provider.Message{Role: "user", Content: "real user message", Origin: provider.OriginUser},
+			provider.Message{Role: "user", Content: "real user message " + filler, Origin: provider.OriginUser},
 			provider.Message{Role: "user", Content: "RUNTIME_AUDIT_PROMPT", Origin: provider.OriginGoalContext},
-			provider.Message{Role: "assistant", Content: "real assistant reply", Origin: provider.OriginUser},
+			provider.Message{Role: "assistant", Content: "real assistant reply " + filler, Origin: provider.OriginUser},
+			provider.Message{Role: "tool", ToolCallID: "t1", Content: "real tool result " + filler, Origin: provider.OriginUser},
 		)
 	}
 
@@ -73,8 +78,22 @@ func TestCompactionDropsGoalContextFromSummary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compress: %v", err)
 	}
+	if f.calls == 0 {
+		t.Fatalf("over-budget transcript must fall back to the LLM checkpoint, but the summarizer never ran")
+	}
 	if !strings.Contains(f.gotSummaryRequest, "real user message") {
 		t.Errorf("summary input lost real user content: %s", f.gotSummaryRequest)
+	}
+	// OriginUser ("" — the zero value every production append path leaves
+	// untouched for real assistant/tool messages) must ride through the
+	// filter: only runtime-injected origins are excluded from the summary.
+	// If this ever flips, the LLM checkpoint degrades to a user-only
+	// transcript and silently loses every reply and tool result.
+	if !strings.Contains(f.gotSummaryRequest, "real assistant reply") {
+		t.Errorf("summary input lost real assistant content — OriginUser filter must keep assistant messages:\n%s", f.gotSummaryRequest)
+	}
+	if !strings.Contains(f.gotSummaryRequest, "real tool result") {
+		t.Errorf("summary input lost real tool result content:\n%s", f.gotSummaryRequest)
 	}
 	if strings.Contains(f.gotSummaryRequest, "RUNTIME_AUDIT_PROMPT") {
 		t.Errorf("summary input included runtime-injected goal_context — should have been filtered:\n%s",
@@ -109,6 +128,132 @@ func TestCompactionPreservesContentWhenShortCircuits(t *testing.T) {
 	}
 	if len(out) != 2 {
 		t.Errorf("short input should pass through; got %d messages", len(out))
+	}
+}
+
+// TestCompactionLightRebuildTranscript pins the C5 轻量重建档 (拍板
+// 2026-12-31): when the pre-cutoff history restructures into a clean
+// user/reply transcript within budget, compression emits that verbatim
+// transcript WITHOUT calling the summarizer — zero information loss, no
+// LLM call. Tool trajectories, injected origins and empty assistant round
+// trips are dropped; the recent tail rides through unchanged.
+func TestCompactionLightRebuildTranscript(t *testing.T) {
+	var msgs []provider.Message
+	for i := 0; i < PruneTurnAge+5; i++ {
+		msgs = append(msgs,
+			provider.Message{Role: "user", Content: fmt.Sprintf("user turn %d", i), Origin: provider.OriginUser},
+			provider.Message{Role: "assistant", Content: "", ToolCalls: []provider.ToolCall{{ID: "c", Type: "function", Function: provider.FunctionCall{Name: "exec", Arguments: "{}"}}}, Origin: provider.OriginUser},
+			provider.Message{Role: "tool", ToolCallID: "c", Content: "tool noise", Origin: provider.OriginUser},
+			provider.Message{Role: "assistant", Content: fmt.Sprintf("assistant reply %d", i), Origin: provider.OriginUser},
+			provider.Message{Role: "user", Content: "[MEM] injected block", Origin: provider.OriginInjected},
+		)
+	}
+
+	f := &fakeSummarizer{}
+	out, err := compressOlderMessages(msgs, f, "fake-model")
+	if err != nil {
+		t.Fatalf("compress: %v", err)
+	}
+	if f.calls != 0 {
+		t.Fatalf("light rebuild must skip the summarizer, got %d calls", f.calls)
+	}
+	if len(out) != 1+len(msgs)-len(olderSegment(msgs)) {
+		t.Fatalf("output must be transcript + untouched tail: got %d messages", len(out))
+	}
+	head := out[0].Content
+	if !strings.HasPrefix(head, "[Earlier Conversation]") {
+		t.Fatalf("light rebuild output must start with the transcript header: %q", head[:80])
+	}
+	if !strings.Contains(head, "user turn 0") || !strings.Contains(head, "assistant reply 0") {
+		t.Fatalf("transcript must keep user turns and assistant replies verbatim")
+	}
+	if strings.Contains(head, "tool noise") || strings.Contains(head, "[MEM] injected block") {
+		t.Fatalf("transcript must drop tool trajectories and injected blocks")
+	}
+	tail := msgs[len(olderSegment(msgs)):]
+	if len(out)-1 != len(tail) {
+		t.Fatalf("output must be transcript + untouched tail")
+	}
+	for i := range tail {
+		if out[i+1].Role != tail[i].Role || out[i+1].Content != tail[i].Content || out[i+1].Origin != tail[i].Origin {
+			t.Fatalf("tail must ride through unchanged at index %d", i)
+		}
+	}
+}
+
+// olderSegment mirrors compressOlderMessages' cutoff selection closely
+// enough for the test above: the tail is the last PruneTurnAge messages
+// extended to hold minUserMessagesInTail user messages (userAwareCutoff),
+// then advanced past leading tool messages (safeCompactionCutoff). The
+// light rebuild test only needs its LENGTH.
+func olderSegment(msgs []provider.Message) []provider.Message {
+	cutoff := safeCompactionCutoff(msgs, userAwareCutoff(msgs, len(msgs)-PruneTurnAge))
+	return msgs[:cutoff]
+}
+
+// overBudgetTurns builds n user/assistant turn pairs whose content blows
+// the C5 light-rebuild budget, forcing the LLM checkpoint path the tests
+// above pin (the summarizer must run; the OriginUser filter is asserted
+// there).
+func overBudgetTurns(n int) []provider.Message {
+	msgs := make([]provider.Message, 0, 2*n)
+	for i := 0; i < n; i++ {
+		msgs = append(msgs,
+			provider.Message{Role: "user", Content: "real user message " + strings.Repeat("x", 6000), Origin: provider.OriginUser},
+			provider.Message{Role: "assistant", Content: "real assistant reply " + strings.Repeat("x", 6000), Origin: provider.OriginUser},
+		)
+	}
+	return msgs
+}
+
+// TestCompactionLightRebuildOverBudgetFallsBack: a transcript over the
+// budget must not ship — the LLM checkpoint path takes over (also the
+// path where the OriginUser filter assertions live).
+func TestCompactionLightRebuildOverBudgetFallsBack(t *testing.T) {
+	msgs := overBudgetTurns(PruneTurnAge + 5)
+	f := &fakeSummarizer{}
+	if _, err := compressOlderMessages(msgs, f, "fake-model"); err != nil {
+		t.Fatalf("compress: %v", err)
+	}
+	if f.calls == 0 {
+		t.Fatalf("over-budget transcript must fall back to the summarizer")
+	}
+}
+
+// TestCompactMessagesMeasuredUsageTrigger pins the C4 双轨 trigger (拍板
+// 2026-12-31): with a provider-reported context footprint above the
+// threshold, compaction fires even though the chars/4 estimate would
+// have stayed under it (CJK undercount). measured=0 falls back to the
+// estimate.
+func TestCompactMessagesMeasuredUsageTrigger(t *testing.T) {
+	// 50 messages × 1000 chars → estimate 12500 tokens.
+	msgs := make([]provider.Message, 50)
+	for i := range msgs {
+		msgs[i] = provider.Message{Role: "user", Content: strings.Repeat("x", 1000), Origin: provider.OriginUser}
+	}
+
+	// Estimate (12500) is under the threshold → no compaction, even with
+	// a small measured value.
+	out, err := CompactMessages(msgs, t.TempDir(), &fakeSummarizer{}, "", 15000, 13000)
+	if err != nil {
+		t.Fatalf("CompactMessages: %v", err)
+	}
+	if out.Pruned {
+		t.Fatalf("measured under threshold must not compact")
+	}
+	if out.TokensBefore != 13000 {
+		t.Fatalf("TokensBefore should report the measured usage, got %d", out.TokensBefore)
+	}
+
+	// Measured above the estimate: measured 18000 > 15000 → trigger even
+	// though the estimate (12500) stays under. Prune phase then brings the
+	// estimate below threshold → pruned, not compressed.
+	out, err = CompactMessages(msgs, t.TempDir(), &fakeSummarizer{}, "", 15000, 18000)
+	if err != nil {
+		t.Fatalf("CompactMessages measured: %v", err)
+	}
+	if !out.Pruned {
+		t.Fatalf("measured over threshold must compact")
 	}
 }
 
@@ -327,7 +472,7 @@ func TestCompactMessagesHandlesOversizedToolResult(t *testing.T) {
 	msgs[len(msgs)-1] = provider.Message{
 		Role: "tool", ToolCallID: "huge", Content: huge,
 	}
-	out, err := CompactMessages(msgs, t.TempDir(), &fakeSummarizer{}, "", DefaultTokenThreshold)
+	out, err := CompactMessages(msgs, t.TempDir(), &fakeSummarizer{}, "", DefaultTokenThreshold, 0)
 	if err != nil {
 		t.Fatalf("CompactMessages: %v", err)
 	}
@@ -349,7 +494,7 @@ func TestCompactMessagesThresholdControlsTrigger(t *testing.T) {
 	}
 
 	// High threshold → compaction should NOT trigger.
-	out, err := CompactMessages(msgs, t.TempDir(), &fakeSummarizer{}, "", 10_000_000)
+	out, err := CompactMessages(msgs, t.TempDir(), &fakeSummarizer{}, "", 10_000_000, 0)
 	if err != nil {
 		t.Fatalf("CompactMessages high threshold: %v", err)
 	}
@@ -361,7 +506,7 @@ func TestCompactMessagesThresholdControlsTrigger(t *testing.T) {
 	}
 
 	// Low threshold → compaction SHOULD trigger.
-	out2, err := CompactMessages(msgs, t.TempDir(), &fakeSummarizer{}, "", 1000)
+	out2, err := CompactMessages(msgs, t.TempDir(), &fakeSummarizer{}, "", 1000, 0)
 	if err != nil {
 		t.Fatalf("CompactMessages low threshold: %v", err)
 	}
@@ -606,13 +751,7 @@ func TestCheckpointSectionsValid(t *testing.T) {
 // draft triggers exactly one corrective retry (which receives the draft as
 // assistant context), and the retry's on-protocol reply is what gets used.
 func TestCompressOlderMessagesCheckpointRetriesOnce(t *testing.T) {
-	msgs := make([]provider.Message, 0, PruneTurnAge+10)
-	for i := 0; i < PruneTurnAge+5; i++ {
-		msgs = append(msgs,
-			provider.Message{Role: "user", Content: "real user message", Origin: provider.OriginUser},
-			provider.Message{Role: "assistant", Content: "real assistant reply", Origin: provider.OriginUser},
-		)
-	}
+	msgs := overBudgetTurns(PruneTurnAge + 5)
 	f := &fakeSummarizer{responses: []string{
 		"Here is a summary of our chat, let me know if you need anything else!",
 		validCheckpoint(),
@@ -646,13 +785,7 @@ func TestCompressOlderMessagesCheckpointRetriesOnce(t *testing.T) {
 // off-protocol, the better of the two substantive drafts is still used — a
 // degraded summary beats failing and re-triggering compaction every turn.
 func TestCompressOlderMessagesCheckpointSoftFallback(t *testing.T) {
-	msgs := make([]provider.Message, 0, PruneTurnAge+10)
-	for i := 0; i < PruneTurnAge+5; i++ {
-		msgs = append(msgs,
-			provider.Message{Role: "user", Content: "real user message", Origin: provider.OriginUser},
-			provider.Message{Role: "assistant", Content: "real assistant reply", Origin: provider.OriginUser},
-		)
-	}
+	msgs := overBudgetTurns(PruneTurnAge + 5)
 	// Substantive prose (>= 80 runes) that ignores the English heading
 	// protocol — the quality gate must accept it as a soft fallback.
 	first := "The conversation covered the parser refactor in some depth: the lexer, the token stream, " +
@@ -676,13 +809,7 @@ func TestCompressOlderMessagesCheckpointSoftFallback(t *testing.T) {
 // pre-cutoff history with it would erase the conversation, so compaction
 // must fail and let the caller keep the pruned messages.
 func TestCompressOlderMessagesRejectsJunkSoftFallback(t *testing.T) {
-	msgs := make([]provider.Message, 0, PruneTurnAge+10)
-	for i := 0; i < PruneTurnAge+5; i++ {
-		msgs = append(msgs,
-			provider.Message{Role: "user", Content: "real user message", Origin: provider.OriginUser},
-			provider.Message{Role: "assistant", Content: "real assistant reply", Origin: provider.OriginUser},
-		)
-	}
+	msgs := overBudgetTurns(PruneTurnAge + 5)
 	for _, drafts := range [][]string{
 		{"好的", "junk"},
 		{"I can't help with that.", "好的"},
@@ -698,18 +825,22 @@ func TestCompressOlderMessagesRejectsJunkSoftFallback(t *testing.T) {
 // (existing behavior) — replacing the whole history with a stub is worse
 // than keeping the pruned list.
 func TestCompressOlderMessagesEmptySummaryFails(t *testing.T) {
-	msgs := make([]provider.Message, 0, PruneTurnAge+10)
-	for i := 0; i < PruneTurnAge+5; i++ {
-		msgs = append(msgs,
-			provider.Message{Role: "user", Content: "real user message", Origin: provider.OriginUser},
-			provider.Message{Role: "assistant", Content: "real assistant reply", Origin: provider.OriginUser},
-		)
-	}
+	msgs := overBudgetTurns(PruneTurnAge + 5)
 	f := &fakeSummarizer{responses: []string{"  "}}
 	if _, err := compressOlderMessages(msgs, f, "fake-model"); err == nil {
 		t.Fatal("empty summary must fail")
 	}
 	if f.calls != 1 {
 		t.Errorf("calls = %d, want 1 (no retry on empty)", f.calls)
+	}
+}
+
+// TestMergeSeqSegments pins the seq-segment merge used by the 03b audit #1
+// fix: incremental rewrites union the fed window into a continuing topic's
+// pointer, so overlapping/adjacent ranges must collapse cleanly.
+func TestMergeSeqSegments(t *testing.T) {
+	got := mergeSeqSegments([]seqSegment{{S: 30, E: 47}, {S: 0, E: 9}, {S: 10, E: 12}})
+	if len(got) != 2 || got[0].S != 0 || got[0].E != 12 || got[1].S != 30 || got[1].E != 47 {
+		t.Fatalf("mergeSeqSegments = %v, want [{0 12} {30 47}]", got)
 	}
 }

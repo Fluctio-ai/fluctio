@@ -233,6 +233,72 @@ func (m *Memory) LoadMemoryArchive() string {
 	return string(data)
 }
 
+// memorySnapshotNewLines returns the non-blank lines of current that the
+// snapshot does not contain — the C3 diff announcing entries persisted
+// after the session-start snapshot. Updated (rewritten) entries surface
+// too: a merge that rewords a line looks new to a line-set diff, which is
+// the right bias for "the current version wins" tail injection.
+func memorySnapshotNewLines(snapshot, current string) []string {
+	old := make(map[string]struct{})
+	for _, line := range strings.Split(snapshot, "\n") {
+		if t := strings.TrimSpace(line); t != "" {
+			old[t] = struct{}{}
+		}
+	}
+	var out []string
+	seenNew := make(map[string]struct{})
+	for _, line := range strings.Split(current, "\n") {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		if _, wasOld := old[t]; wasOld {
+			continue
+		}
+		if _, dup := seenNew[t]; dup {
+			continue
+		}
+		seenNew[t] = struct{}{}
+		out = append(out, strings.TrimRight(line, "\r"))
+	}
+	return out
+}
+
+// renderMemoryUpdateNotice builds the C3 tail [MEM-UPDATE] injection
+// (拍板 2026-12-31): the system prompt holds the session-start snapshot of
+// MEMORY.md / USER.md, so entries written after it (AutoPersist mid-
+// session, model write_file) ride this ephemeral runtime-injected message
+// at the request tail instead of rewriting the system prompt. Empty when
+// nothing was added since the snapshot.
+func renderMemoryUpdateNotice(snapshot map[string]string, loadFile func(string) string) string {
+	if loadFile == nil || snapshot == nil {
+		return ""
+	}
+	const noticeBudgetBytes = 2048
+	var b strings.Builder
+	appendFile := func(label, snapshotContent, current string) {
+		lines := memorySnapshotNewLines(snapshotContent, current)
+		if len(lines) == 0 {
+			return
+		}
+		if b.Len() == 0 {
+			b.WriteString("[MEM-UPDATE] 以下记忆条目是本会话过程中新落盘的（system 中的记忆快照不含它们），当前生效版本以下方内容为准：\n")
+		}
+		fmt.Fprintf(&b, "\n[%s]\n", label)
+		for _, line := range lines {
+			if b.Len()+len(line)+1 > noticeBudgetBytes {
+				b.WriteString("（更多新增条目已超出本注入预算，未列出。）\n")
+				return
+			}
+			b.WriteString(line)
+			b.WriteString("\n")
+		}
+	}
+	appendFile("MEMORY.md", snapshot["MEMORY.md"], loadFile("MEMORY.md"))
+	appendFile("USER.md", snapshot["USER.md"], loadFile("USER.md"))
+	return strings.TrimRight(b.String(), "\n")
+}
+
 // AutoPersistMemory uses an LLM to extract facts from recent messages and
 // append them to MEMORY.md and USER.md. Called every N turns.
 // persistExtraction is the auto-persist LLM's parsed output: candidate

@@ -3,9 +3,12 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fluctio-ai/fluctio/internal/config"
@@ -23,19 +26,54 @@ type seqSegment struct {
 	E int `json:"e"`
 }
 
+// SupersedeRef is one supersedes entry (06 选项 B, 拍板 2026-12-31): the
+// LLM must state WHY it claims a replacement ({old_id, reason}), so the
+// chain is auditable in logs instead of a bare id flip. The JSON may also
+// arrive in the legacy bare-id shape ([17]) — both unmarshal.
+type SupersedeRef struct {
+	OldID  int64  `json:"old_id"`
+	Reason string `json:"reason"`
+}
+
+func (r *SupersedeRef) UnmarshalJSON(b []byte) error {
+	var id int64
+	if err := json.Unmarshal(b, &id); err == nil {
+		r.OldID = id
+		return nil
+	}
+	type plain SupersedeRef
+	var p plain
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	*r = SupersedeRef(p)
+	return nil
+}
+
+// ExtractedFact is one scalar fact (06 选项 A, 拍板后重启): a changeable
+// user-stated value with a dot-separated key. Facts ride the SAME
+// extraction call as the topic — no extra model call.
+type ExtractedFact struct {
+	Key   string `json:"key"`   // dot-separated lowercase (refund.fee)
+	Value string `json:"value"` // the current scalar value
+	Scope string `json:"scope"` // optional environment tag ('' = unscoped)
+}
+
 // ExtractedTopic is one topic the LLM distilled from a conversation
 // window. A window may yield several topics (interleaved conversations),
 // each with its own summary and the disjoint seq ranges it actually
 // covers — so a future fetch_messages retrieves only the messages
 // belonging to that topic, not the whole interleaved window.
 type ExtractedTopic struct {
-	Topic      string       `json:"topic"`
-	Summary    string       `json:"summary"`
-	Keywords   []string     `json:"keywords"`
-	Importance int          `json:"importance"`
-	Kind       string       `json:"kind"`       // "durable" (stable fact/preference/decision) | "episodic" (one-off session event)
-	Supersedes []int64      `json:"supersedes"` // ids from RECENT MEMORIES this topic replaces (state flips: installed→removed)
-	Segments   []seqSegment `json:"segments"`
+	Topic      string          `json:"topic"`
+	Summary    string          `json:"summary"`
+	Keywords   []string        `json:"keywords"`
+	Importance int             `json:"importance"`
+	Kind       string          `json:"kind"`       // "durable" (stable fact/preference/decision) | "episodic" (one-off session event)
+	Basis      string          `json:"basis"`      // 07: "user_stated" | "approved_decision" | "assistant_inferred" | "evidence"
+	Supersedes []SupersedeRef  `json:"supersedes"` // {old_id, reason} pairs from candidate memories this topic replaces
+	Segments   []seqSegment    `json:"segments"`
+	Facts      []ExtractedFact `json:"facts"` // 06A: 0-4 changeable scalars (empty when none)
 }
 
 // ExtractedShelved is one open loop the extractor noticed in the window:
@@ -81,9 +119,10 @@ func extractConversationTopics(
 	recent []store.ConversationSummary,
 	open []store.ShelvedCandidate,
 	shelvedOn bool,
+	factKeys []string,
 	messages []store.SessionMessage,
 ) (extractOutcome, error) {
-	out, err := callExtractTopics(ctx, prov, model, messages, false, nil, recent, open, shelvedOn)
+	out, err := callExtractTopics(ctx, prov, model, messages, false, nil, recent, open, shelvedOn, factKeys)
 	if err != nil {
 		return extractOutcome{}, err
 	}
@@ -103,9 +142,10 @@ func mergeConversationTopics(
 	recent []store.ConversationSummary,
 	open []store.ShelvedCandidate,
 	shelvedOn bool,
+	factKeys []string,
 	messages []store.SessionMessage,
 ) (extractOutcome, error) {
-	out, err := callExtractTopics(ctx, prov, model, messages, true, existing, recent, open, shelvedOn)
+	out, err := callExtractTopics(ctx, prov, model, messages, true, existing, recent, open, shelvedOn, factKeys)
 	if err != nil {
 		return extractOutcome{}, err
 	}
@@ -123,6 +163,7 @@ func callExtractTopics(
 	recent []store.ConversationSummary,
 	open []store.ShelvedCandidate,
 	shelvedOn bool,
+	factKeys []string,
 ) (extractOutcome, error) {
 	if len(messages) == 0 {
 		return extractOutcome{}, nil
@@ -135,9 +176,9 @@ func callExtractTopics(
 
 	var prompt string
 	if incremental {
-		prompt = buildIncrementalPrompt(existing, recent, renderOpenShelved(open), transcript, shelvedOn)
+		prompt = buildIncrementalPrompt(existing, recent, renderOpenShelved(open), transcript, shelvedOn, factKeys)
 	} else {
-		prompt = buildFullPrompt(recent, renderOpenShelved(open), transcript, shelvedOn)
+		prompt = buildFullPrompt(recent, renderOpenShelved(open), transcript, shelvedOn, factKeys)
 	}
 
 	// 8192 fits the multi-topic JSON a large window distills, including
@@ -302,6 +343,32 @@ func validateTopics(parsed []ExtractedTopic, messages []store.SessionMessage, ex
 		if t.Keywords == nil {
 			t.Keywords = []string{}
 		}
+		// 07 (拍板 2026-12-31): 拿不准填 assistant_inferred — an omitted or
+		// unrecognized basis defaults to the assistant's own inference, so
+		// only explicit user assertion reaches the user_stated tier.
+		t.Basis = store.NormalizeSummaryBasis(t.Basis)
+		if t.Basis == "" {
+			t.Basis = store.SummaryBasisAssistantInferred
+		}
+		// 06A facts cleanup: normalize keys, drop invalid/empty values and
+		// per-topic duplicate keys, cap at 4 (the design's per-topic budget).
+		seenFact := map[string]bool{}
+		facts := make([]ExtractedFact, 0, len(t.Facts))
+		for _, f := range t.Facts {
+			f.Key = store.NormalizeFactKey(f.Key)
+			f.Value = strings.TrimSpace(f.Value)
+			f.Scope = strings.TrimSpace(f.Scope)
+			uk := f.Key + "|" + f.Scope
+			if f.Key == "" || f.Value == "" || seenFact[uk] {
+				continue
+			}
+			seenFact[uk] = true
+			facts = append(facts, f)
+			if len(facts) >= 4 {
+				break
+			}
+		}
+		t.Facts = facts
 		cleaned = append(cleaned, t)
 	}
 	return cleaned
@@ -331,7 +398,11 @@ func renderRecentMemories(recent []store.ConversationSummary) string {
 	return string(b)
 }
 
-func buildFullPrompt(recent []store.ConversationSummary, openJSON, transcript string, shelvedOn bool) string {
+// topicJSONSchema is the shared extraction contract for full and incremental
+// prompts; field changes must not drift between first extraction and rewrite.
+const topicJSONSchema = `{"topic":"...","summary":"...","keywords":[...],"importance":N,"kind":"durable|episodic","basis":"user_stated","supersedes":[{"old_id":N,"reason":"..."}],"segments":[{"s":N,"e":N}],"facts":[{"key":"refund.fee","value":"23","scope":""}]}`
+
+func buildFullPrompt(recent []store.ConversationSummary, openJSON, transcript string, shelvedOn bool, factKeys []string) string {
 	shelvedBlock, shelvedSchema, emptyHint := shelvedPromptParts(shelvedOn, openJSON)
 	return fmt.Sprintf(`Analyze this conversation excerpt. Each line is tagged with its seq number and role.
 
@@ -353,23 +424,33 @@ For each topic emit:
 - keywords: 3-7 keywords in the conversation's language
 - importance: 1-5 (usefulness to a FUTURE conversation; 1=trivial, 5=key fact/decision/preference)
 - kind: "durable" for stable facts, preferences, decisions, user/family profile, long-term projects and setups; "episodic" for session-specific events and state that may go stale
-- supersedes: array of ids from RECENT MEMORIES below that this topic directly REPLACES (a state flipped: something installed then removed, a plan cancelled or changed, a preference overridden). Use ONLY ids from that list. Empty array otherwise. When in doubt, empty.
+- basis: WHO asserted the decisive content (trust labeling, shown to future recall):
+    "user_stated" — the USER explicitly said / confirmed / chose it (their own words in the transcript)
+    "approved_decision" — a plan or decision the user explicitly approved
+    "assistant_inferred" — YOU inferred / suggested / summarized it and the user never explicitly confirmed
+    "evidence" — a tool/task execution result or verifiable fact
+  WHEN IN DOUBT use "assistant_inferred"; only the user's explicit statement, correction or choice upgrades to "user_stated". The assistant asking and answering itself does NOT count as user_stated.
+- supersedes: array of {"old_id":N,"reason":"why this replaces it"} — entries from CANDIDATE MEMORIES below that this topic directly REPLACES (a state flipped: something installed then removed, a plan cancelled or changed, a preference overridden). Use ONLY old_id values from that list, and always fill reason. Empty array otherwise. When in doubt, empty.
 - segments: list of {"s":N,"e":N} pairs. s and e are seq numbers SHOWN IN THE TRANSCRIPT that belong to this topic. A topic spanning disjoint ranges gets several pairs. Use the exact seq numbers from the transcript; do not invent numbers not present.
+- facts: 0-4 entries {"key":"refund.fee","value":"23","scope":""} — ONLY changeable scalars the USER explicitly stated (numbers/amounts, dates/cadence, toggles, names, owners, preferences). key = dot-separated lowercase english; when the value maps to a key in ACTIVE FACT KEYS below, reuse that EXACT key (防止 key 漂移). scope = optional environment tag (prod/dev/…), empty when unscoped. Do NOT extract questions, hypotheses, references to history (上次/之前/原来), or your own suggestions. Empty array when nothing qualifies.
 
 Skip greetings, small talk, chit-chat, unresolved errors — emit NO topic for them.
 
 %s
 
-RECENT MEMORIES from other sessions (JSON; for dedup + supersedes):
+CANDIDATE MEMORIES from other sessions (JSON; for dedup + supersedes — the most recent entries PLUS entries lexically/vector similar to this window):
+%s
+
+ACTIVE FACT KEYS (JSON array; reuse an exact key when it matches, never invent a near-duplicate):
 %s
 
 Output STRICT JSON only — no markdown fences, no commentary:
-{"topics":[{"topic":"...","summary":"...","keywords":[...],"importance":N,"kind":"durable|episodic","supersedes":[],"segments":[{"s":N,"e":N}]}]%s}
+{"topics":[%s]}%s}
 
 If nothing is worth remembering: %s
 
 Conversation:
-%s`, shelvedBlock, renderRecentMemories(recent), shelvedSchema, emptyHint, transcript)
+%s`, shelvedBlock, renderRecentMemories(recent), renderFactKeys(factKeys), topicJSONSchema, shelvedSchema, emptyHint, transcript)
 }
 
 // shelvedJSONContract is the settlement schema shared by the full,
@@ -409,7 +490,7 @@ OPEN SHELVED (JSON; ids are the only valid resolved values):
 %s`, openJSON)
 }
 
-func buildIncrementalPrompt(existing []store.ConversationSummary, recent []store.ConversationSummary, openJSON, transcript string, shelvedOn bool) string {
+func buildIncrementalPrompt(existing []store.ConversationSummary, recent []store.ConversationSummary, openJSON, transcript string, shelvedOn bool, factKeys []string) string {
 	shelvedBlock, shelvedSchema, _ := shelvedPromptParts(shelvedOn, openJSON)
 	tail := ""
 	if shelvedOn {
@@ -449,12 +530,17 @@ Your job: output the FULL updated topic list.
 - Topics NOT touched by the new messages: carry them over UNCHANGED (same summary, same segments, same importance).
 - Skip greetings/chit-chat/unresolved errors — emit no topic for them. Also skip one-off task completions (image generation on request, feature tests, identity questions): a topic must change how a FUTURE conversation behaves.
 - kind: "durable" for stable facts/preferences/decisions/profile; "episodic" for session-specific events and state that may go stale.
-- supersedes: if a new topic directly REPLACES one of the RECENT MEMORIES below (state flipped: installed then removed, plan changed), put that memory's id in its supersedes array. Only ids from that list; empty otherwise.
+- basis: who asserted the decisive content — "user_stated" (the user's own explicit words), "approved_decision" (user-approved plan), "assistant_inferred" (you inferred it, user never confirmed — WHEN IN DOUBT USE THIS), "evidence" (tool/task result or verifiable fact).
+- supersedes: if a new topic directly REPLACES one of the CANDIDATE MEMORIES below (state flipped: installed then removed, plan changed), emit {"old_id":N,"reason":"why"} — only old_id values from that list, always with a reason; empty otherwise.
+- facts: 0-4 entries {"key","value","scope"} for changeable scalars the USER explicitly stated in the NEW messages; reuse an EXACT key from ACTIVE FACT KEYS when it matches. No questions/hypotheses/history references; empty array otherwise.
 
 EXISTING TOPICS (JSON; segments are [seq_start, seq_end] pairs already covered):
 %s
 
-RECENT MEMORIES from other sessions (JSON; for supersedes):
+CANDIDATE MEMORIES from other sessions (JSON; for supersedes — the most recent entries PLUS entries lexically/vector similar to this window):
+%s
+
+ACTIVE FACT KEYS (JSON array; reuse an exact key when it matches, never invent a near-duplicate):
 %s
 
 %s
@@ -468,10 +554,10 @@ Rules:
 - Do not invent seq numbers not present in either source.
 
 Output STRICT JSON only — no markdown fences:
-{"topics":[{"topic":"...","summary":"...","keywords":[...],"importance":N,"kind":"durable|episodic","supersedes":[],"segments":[{"s":N,"e":N}]}]%s}
+{"topics":[%s]}%s}
 
 If the new messages add nothing worth remembering, return the existing topics unchanged%s.`,
-		string(existingJSON), renderRecentMemories(recent), shelvedBlock, transcript, shelvedSchema, tail)
+		string(existingJSON), renderRecentMemories(recent), renderFactKeys(factKeys), shelvedBlock, transcript, topicJSONSchema, shelvedSchema, tail)
 }
 
 // summarizeIdleSessions scans this agent's sessions that have been
@@ -570,28 +656,78 @@ func persistConversationSummary(
 		lastSeq = rec.LastSummarizedSeq
 	}
 
+	// fedMsgs is the window both the extractor and the candidate probe
+	// below see: everything after the last summarized seq, or the whole
+	// session on the first extraction. Nothing new → return before any
+	// candidate lookup (the lazy-refresh no-op path runs no probe).
+	fedMsgs := allMsgs
+	incremental := lastSeq > 0
+	if incremental {
+		if fedMsgs = messagesAfterSeq(allMsgs, lastSeq); len(fedMsgs) == 0 {
+			slog.Debug("conversation summary: no new messages since last summary",
+				"agent", agentID, "session", sessionKey, "last_seq", lastSeq)
+			return
+		}
+	}
+
 	var (
-		outcome     extractOutcome
-		extractErr  error
-		incremental bool
-		fedMsgs     []store.SessionMessage
+		outcome    extractOutcome
+		extractErr error
+		existing   []store.ConversationSummary
 	)
-	// Recent cross-session memories: shown to the LLM for dedup + the
-	// supersedes chain (state flips like install→remove). Best-effort —
-	// extraction proceeds without it when the lookup fails. Capped at 15:
-	// each entry costs ~160B of summary in BOTH the full and incremental
-	// prompt, and an out-of-date memory the LLM should supersede is nearly
-	// always among the newest ones — rows 16-40 almost never earn their
-	// per-extraction token tax.
-	recent, rerr := db.ListRecentSummariesForSupersede(ctx, agentID, sessionKey, 15)
-	if rerr != nil {
+	// Candidate cross-session memories: shown to the LLM for dedup + the
+	// supersedes chain. 06 选项 B (拍板 2026-12-31): the candidate pool is
+	// the 15 most recent rows PLUS rows lexically/vector similar to this
+	// window — the "changed a rule from an old conversation" case is not
+	// always among the newest, and a missing candidate leaves both the old
+	// and the new summary active. Best-effort — extraction proceeds with a
+	// smaller pool when a lookup fails. Capped at 25 overall (prompt tax).
+	var candidates []store.ConversationSummary
+	candidateIDs := make(map[int64]store.ConversationSummary, 25)
+	addCandidates := func(rows []store.ConversationSummary) {
+		for _, r := range rows {
+			if len(candidates) >= 25 {
+				return
+			}
+			if _, seen := candidateIDs[r.ID]; seen || r.SupersededBy != 0 || r.SessionKey == sessionKey {
+				continue
+			}
+			candidateIDs[r.ID] = r
+			candidates = append(candidates, r)
+		}
+	}
+	if recent, rerr := db.ListRecentSummariesForSupersede(ctx, agentID, sessionKey, 15); rerr != nil {
 		slog.Debug("conversation summary: recent memories lookup failed",
 			"agent", agentID, "error", rerr)
-		recent = nil
+	} else {
+		addCandidates(recent)
 	}
-	recentIDs := make(map[int64]bool, len(recent))
-	for _, r := range recent {
-		recentIDs[r.ID] = true
+	// The similarity probe: the window's own transcript (per-message
+	// clipped) — the same text a future memory_search query would carry.
+	simQuery := renderTranscript(fedMsgs)
+	if q := strings.TrimSpace(simQuery); q != "" {
+		similar, serr := db.SearchConversationSummariesFTS(ctx, agentID, q, 10)
+		if serr != nil {
+			slog.Debug("conversation summary: similar-candidate FTS lookup failed",
+				"agent", agentID, "error", serr)
+		} else {
+			addCandidates(similar)
+		}
+		if emb != nil && emb.Available() {
+			vecs, verr := emb.Embed(ctx, []string{transcriptTail(fedMsgs, candidateProbeBudgetBytes)})
+			if verr != nil {
+				// Previously swallowed: a too-long embedding input silently
+				// dropped the vector lane of the candidate pool.
+				slog.Debug("conversation summary: similar-candidate embedding failed",
+					"agent", agentID, "error", verr)
+			} else if len(vecs) == 1 {
+				if ids, ierr := db.SearchConversationSummariesVector(ctx, vecs[0], 10); ierr == nil {
+					if active, aerr := db.GetActiveSummariesWithHeads(ctx, agentID, ids); aerr == nil {
+						addCandidates(active)
+					}
+				}
+			}
+		}
 	}
 	// Open shelved candidates across every session: handed to the extractor
 	// so this window can settle one that was picked back up. Skipped
@@ -606,32 +742,52 @@ func persistConversationSummary(
 			open = nil
 		}
 	}
-	if lastSeq == 0 {
-		fedMsgs = allMsgs
-		outcome, extractErr = extractConversationTopics(ctx, prov, model, recent, open, shelvedOn, allMsgs)
+	// 06A: the active fact key list feeds the extractor (防 key 漂移) —
+	// capped at 30 keys so the prompt tax stays bounded.
+	var factKeys []string
+	if keys, ferr := db.ListActiveFactKeys(ctx, agentID, 30); ferr == nil {
+		factKeys = keys
+	}
+	if !incremental {
+		outcome, extractErr = extractConversationTopics(ctx, prov, model, candidates, open, shelvedOn, factKeys, allMsgs)
 	} else {
-		incremental = true
-		newMsgs := messagesAfterSeq(allMsgs, lastSeq)
-		if len(newMsgs) == 0 {
-			slog.Debug("conversation summary: no new messages since last summary",
-				"agent", agentID, "session", sessionKey, "last_seq", lastSeq)
-			return
-		}
-		fedMsgs = newMsgs
-		existing, lerr := db.ListConversationSummariesBySession(ctx, agentID, sessionKey)
+		var lerr error
+		existing, lerr = db.ListConversationSummariesBySession(ctx, agentID, sessionKey)
 		if lerr != nil {
 			slog.Warn("conversation summary: list existing failed, falling back to full",
 				"agent", agentID, "session", sessionKey, "error", lerr)
 			fedMsgs = allMsgs
-			outcome, extractErr = extractConversationTopics(ctx, prov, model, recent, open, shelvedOn, allMsgs)
+			outcome, extractErr = extractConversationTopics(ctx, prov, model, candidates, open, shelvedOn, factKeys, allMsgs)
 		} else {
-			outcome, extractErr = mergeConversationTopics(ctx, prov, model, existing, recent, open, shelvedOn, newMsgs)
+			outcome, extractErr = mergeConversationTopics(ctx, prov, model, existing, candidates, open, shelvedOn, factKeys, fedMsgs)
 		}
 	}
 	if extractErr != nil {
 		slog.Warn("conversation summary extract failed",
 			"agent", agentID, "session", sessionKey, "error", extractErr)
 		return
+	}
+
+	// 03b 审计 #1: 增量合并时扩展被改写主题的 segments。The KET case: a
+	// summary's real conclusion landed in the newest messages, but the
+	// topic's pointer still covered only the old range — fetch_messages
+	// returned noise and the model moved on. A rewritten (continuing)
+	// topic is rewritten BECAUSE of the new window, so its pointer must
+	// reach the fed range: union the LLM's segments with [fedStart..
+	// fedEnd]. Over-coverage is the accepted trade (fetch_messages now
+	// filters tool noise); a missing conclusion was the observed failure.
+	if incremental && len(existing) > 0 && len(fedMsgs) > 0 {
+		fedStart, fedEnd := seqRangeOf(fedMsgs)
+		for i := range outcome.Topics {
+			t := &outcome.Topics[i]
+			for _, e := range existing {
+				if e.Topic != t.Topic || e.Summary == t.Summary {
+					continue
+				}
+				t.Segments = mergeSeqSegments(append(t.Segments, seqSegment{S: fedStart, E: fedEnd}))
+				break
+			}
+		}
 	}
 
 	// Shelved settlement is independent of the topic gate: write it even
@@ -706,6 +862,7 @@ func persistConversationSummary(
 			EmbeddingModel: embModel,
 			Importance:     t.Importance,
 			Kind:           t.Kind,
+			Basis:          t.Basis,
 		})
 		if err != nil {
 			slog.Warn("conversation summary persist failed",
@@ -714,19 +871,69 @@ func persistConversationSummary(
 		}
 		saved++
 
-		// Supersedes chain: flag each replaced memory (validated against
-		// the ids actually shown to the LLM) so contradictory state stops
-		// surfacing in recall. Best-effort per id.
-		for _, oldID := range t.Supersedes {
-			if oldID <= 0 || !recentIDs[oldID] {
+		// 06A: persist the topic's facts. Each fact inherits the topic's
+		// basis (07) and points back to the summary row for provenance;
+		// upsert applies the 防误覆盖 rules (same key+scope same value →
+		// refresh; new value → supersede; scope-isolated).
+		for _, f := range t.Facts {
+			factID, ferr := db.UpsertFact(ctx, store.Fact{
+				AgentID: agentID, Key: f.Key, Scope: f.Scope,
+				Value: f.Value, Basis: t.Basis, SummaryID: id,
+			})
+			if ferr != nil {
+				if errors.Is(ferr, store.ErrFactAuthorityDenied) {
+					slog.Warn("conversation summary: fact supersede refused by authority gate",
+						"agent", agentID, "key", f.Key, "new_basis", t.Basis, "value", f.Value)
+				} else {
+					slog.Warn("conversation summary: fact upsert failed",
+						"agent", agentID, "key", f.Key, "error", ferr)
+				}
 				continue
 			}
-			if serr := db.MarkSummarySuperseded(ctx, agentID, oldID, id); serr != nil {
+			if factID > 0 {
+				slog.Info("conversation summary: fact saved",
+					"agent", agentID, "key", f.Key, "scope", f.Scope,
+					"value", f.Value, "basis", t.Basis)
+			}
+		}
+
+		// Supersedes chain (06 选项 B + 07-4, 拍板 2026-12-31): flag each
+		// replaced memory (validated against the ids actually shown to the
+		// LLM). The authority gate is SERVER-side, not LLM discretion: a
+		// new topic may only replace a candidate whose basis authority it
+		// meets or exceeds (user_stated is never overwritten by
+		// assistant_inferred). Best-effort per id; the reason travels to
+		// the log so the chain stays auditable.
+		for _, ref := range t.Supersedes {
+			oldID := ref.OldID
+			if oldID <= 0 {
+				continue
+			}
+			old, ok := candidateIDs[oldID]
+			if !ok {
+				continue
+			}
+			if store.SummaryBasisAuthority(t.Basis) < store.SummaryBasisAuthority(old.Basis) {
+				slog.Warn("conversation summary: supersede refused by authority gate",
+					"agent", agentID, "old", oldID, "old_basis", store.EffectiveSummaryBasis(old),
+					"new_basis", t.Basis, "topic", t.Topic, "reason", ref.Reason)
+				continue
+			}
+			// 05 (拍板 2026-12-31, 完整版): flip the pointer AND snapshot the
+			// event — reason 可查询、时间线在 14 天物理删除后仍然完整。
+			flipped, serr := db.MarkSummarySupersededWithEvent(ctx, store.SupersedeEvent{
+				AgentID: agentID, OldID: oldID, NewID: id, Reason: ref.Reason,
+			})
+			if serr != nil {
 				slog.Warn("conversation summary: supersede failed",
 					"agent", agentID, "old", oldID, "new", id, "error", serr)
+			} else if !flipped {
+				slog.Debug("conversation summary: supersede skipped, already replaced",
+					"agent", agentID, "old", oldID)
 			} else {
 				slog.Info("conversation summary: memory superseded",
-					"agent", agentID, "old", oldID, "new", id, "topic", t.Topic)
+					"agent", agentID, "old", oldID, "new", id, "topic", t.Topic,
+					"reason", ref.Reason, "old_basis", store.EffectiveSummaryBasis(old), "new_basis", t.Basis)
 			}
 		}
 
@@ -1023,10 +1230,118 @@ func messagesAfterSeq(messages []store.SessionMessage, lastSeq int) []store.Sess
 	return out
 }
 
+// renderFactKeys renders the active key list for the extraction prompt as
+// a compact JSON array. Empty list → an explicit "(none yet)" so the model
+// doesn't guess the shape.
+func renderFactKeys(keys []string) string {
+	if len(keys) == 0 {
+		return "(none yet — invent well-scoped dot-separated keys)"
+	}
+	b, _ := json.Marshal(keys)
+	return string(b)
+}
+
+// mergeSeqSegments sorts and merges overlapping/adjacent [start,end]
+// seq pairs so a topic's pointer stays clean after extensions.
+func mergeSeqSegments(segs []seqSegment) []seqSegment {
+	ranges := make([][2]int, len(segs))
+	for i, s := range segs {
+		ranges[i] = [2]int{s.S, s.E}
+	}
+	ranges = store.MergeSeqRanges(ranges)
+	out := make([]seqSegment, len(ranges))
+	for i, r := range ranges {
+		out[i] = seqSegment{S: r[0], E: r[1]}
+	}
+	return out
+}
+
+// candidateProbeBudgetBytes bounds the text the 06B candidate-similarity
+// probe embeds: embedders reject input past their token limit, and the
+// rejection used to be swallowed, silently dropping the vector lane of the
+// supersede candidate pool for long windows. ~2KB carries ample topical
+// vocabulary while fitting every embedding model in common use.
+const candidateProbeBudgetBytes = 2048
+
+// transcriptTail renders the text the vector probe embeds: the window's
+// most recent messages (they carry the current state a supersede candidate
+// must match), within budget bytes. A window that fits rides through whole.
+func transcriptTail(messages []store.SessionMessage, budget int) string {
+	var lines []string
+	size := 0
+	for i := len(messages) - 1; i >= 0; i-- {
+		line := renderTranscript(messages[i : i+1])
+		if line == "" {
+			continue
+		}
+		if size+len(line) > budget && len(lines) > 0 {
+			break
+		}
+		lines = append(lines, line)
+		size += len(line)
+	}
+	var b strings.Builder
+	for i := len(lines) - 1; i >= 0; i-- {
+		b.WriteString(lines[i])
+	}
+	return b.String()
+}
+
+// summaryExtractionInFlight guards per-session extraction concurrency
+// (10 防抖, 拍板 2026-12-31): 同一会话不并发抽取 — triggers pile up
+// (revision event + lazy refresh + compaction), but only one extraction
+// may run at a time; later triggers are dropped (the next one will see
+// the advanced last_summarized_seq anyway).
+var summaryExtractionInFlight sync.Map // key agentID+"/"+sessionKey → struct{}
+
+// summaryLazyRefreshIdle is the 拍板 10 window (2026-12-31): a session
+// quiet for this long with unsummarized messages gets a queued incremental
+// refresh so memory_search / [MEM] never recall against a stale index for
+// longer than one idle window.
+const summaryLazyRefreshIdle = 15 * time.Minute
+
+// revisionPattern matches explicit revision semantics in a user message
+// (10 事件触发, 拍板 2026-12-31): 改成/换成/取消/不再/现在用/作废/…
+// plus the common English shapes. A match after a completed turn queues a
+// background incremental summary — the old summary stays active until
+// then, but the window shrinks from "hours (idle sweep)" to "this turn".
+// Heuristic by design: a spurious match costs one debounced extraction.
+var revisionPattern = regexp.MustCompile(
+	`改成|改为|换成|换掉|变更[为成]|更新为|重置为|不再|不用了|取消|作废|废弃|现在用|现在改|以后用|以后都|以后改` +
+		`|(?:switch|change[d]?|update[d]?) to|no longer|instead of|from now on|cancel(?:l?ed)?`)
+
+// scheduleSummaryExtraction queues one background persistConversationSummary
+// (non-blocking, 拍板 10: 排队不阻塞) with the per-session in-flight guard.
+func (a *Agent) scheduleSummaryExtraction(db *store.DBStore, sessionKey, trigger string) {
+	owner := a.ownerUserID
+	agentID := a.agentID
+	prov := a.bgProvider()
+	model := a.summaryModelFor()
+	emb := a.embedder
+
+	flightKey := agentID + "/" + sessionKey
+	if _, busy := summaryExtractionInFlight.LoadOrStore(flightKey, struct{}{}); busy {
+		slog.Debug("summary extraction: already in flight, dropping trigger",
+			"agent", agentID, "session", sessionKey, "trigger", trigger)
+		return
+	}
+
+	go func() {
+		defer summaryExtractionInFlight.Delete(flightKey)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		slog.Debug("summary extraction: background goroutine started",
+			"agent", agentID, "session", sessionKey, "trigger", trigger)
+		persistConversationSummary(ctx, db, prov, model, emb,
+			owner, agentID, sessionKey)
+	}()
+}
+
 // maybeExtractSummary fires a background persistConversationSummary for
-// the session. Called by /compact (after compaction) and /new (before
-// minting a fresh session) so a topic snapshot of the just-closed range
-// enters cross-session recall. Best-effort: logs + returns on any error.
+// the session. Called by /compact (after compaction), /new (before
+// minting a fresh session), auto-compaction, the 10 event trigger
+// (revision semantics) and the 10 lazy refresh. Best-effort: logs +
+// returns on any error.
 //
 // `trigger` is a label for log context ("compaction", "new_session").
 func (a *Agent) maybeExtractSummary(sess *session.Session, trigger string) {
@@ -1039,24 +1354,39 @@ func (a *Agent) maybeExtractSummary(sess *session.Session, trigger string) {
 			"agent", a.agentID, "trigger", trigger)
 		return
 	}
+	a.scheduleSummaryExtraction(db, sess.SessionKey(), trigger)
+}
 
-	// Capture variables — the goroutine outlives the calling turn.
-	// Messages are loaded inside persistConversationSummary (straight
-	// from the store, each carrying its true DB seq) so we don't thread
-	// a possibly-stale in-memory snapshot through.
-	owner := a.ownerUserID
-	agentID := a.agentID
-	sessionKey := sess.SessionKey()
-	prov := a.bgProvider()
-	model := a.summaryModelFor()
-	emb := a.embedder
+// maybeLazyRefreshSummary is the 10 懒刷新 hook (拍板 2026-12-31): a
+// session quiet longer than the 15min window with summarized history
+// behind it gets a QUEUED (non-blocking) incremental refresh at turn
+// start — recall this turn may still see the pre-refresh index (不增加当前
+// 检索延迟), the next turn sees the refreshed one. persistConversationSummary
+// returns before any LLM call when nothing new accumulated, so a
+// wake-without-new-messages turn pays one cheap DB read. Both turn entry
+// points (HandleMessage / HandleMessageStream) call this.
+//
+// The check reads two scalars via SessionSummaryState — GetSession would
+// load and JSON-parse the entire message history on EVERY turn for the
+// same check.
+// summaryRefreshDue reports whether a previously summarized session has
+// crossed the lazy-refresh idle window. Kept separate from the DB lookup so
+// the boundary behavior is directly testable.
+func summaryRefreshDue(lastSeq int, updatedAt, now time.Time) bool {
+	return lastSeq > 0 && now.Sub(updatedAt) > summaryLazyRefreshIdle
+}
 
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-		defer cancel()
-		slog.Debug("summary extraction: background goroutine started",
-			"agent", agentID, "session", sessionKey, "trigger", trigger)
-		persistConversationSummary(ctx, db, prov, model, emb,
-			owner, agentID, sessionKey)
-	}()
+func (a *Agent) maybeLazyRefreshSummary(ctx context.Context, sess *session.Session) {
+	db, ok := a.dataStore.(*store.DBStore)
+	if !ok {
+		return
+	}
+	lastSeq, updatedAt, err := db.SessionSummaryState(ctx, a.agentID, sess.SessionKey())
+	if err != nil || !summaryRefreshDue(lastSeq, updatedAt, time.Now()) {
+		return
+	}
+	slog.Info("summary extraction: lazy refresh queued",
+		"agent", a.agentID, "session", sess.SessionKey(),
+		"idle_for", time.Since(updatedAt).Round(time.Minute))
+	a.scheduleSummaryExtraction(db, sess.SessionKey(), "lazy_refresh")
 }

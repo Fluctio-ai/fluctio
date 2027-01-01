@@ -1,14 +1,16 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Download, FileText, Loader2, Trash2 } from "lucide-react";
+import { Download, FileText, Gauge, Loader2, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
   apiFetch,
   deleteDiagReport,
   diagReportDownloadUrl,
+  fetchDiagCacheMetrics,
   generateDiagReport,
+  type DiagCacheMetrics,
   type DiagReportEntry,
 } from "@/lib/api";
 import { useT } from "@/lib/i18n";
@@ -28,6 +30,37 @@ export default function DiagReportPage() {
   const [reports, setReports] = useState<DiagReportEntry[]>([]);
   const [listError, setListError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
+
+  // C6 panel (拍板 2026-12-31): prompt-cache health over the same
+  // days/agentId filter the report generator uses. Reloads when either
+  // filter changes; failures surface inline without touching the report
+  // list state.
+  const [cacheMetrics, setCacheMetrics] = useState<DiagCacheMetrics | null>(null);
+  const [cacheError, setCacheError] = useState<string | null>(null);
+  const [cacheLoading, setCacheLoading] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      setCacheLoading(true);
+      setCacheError(null);
+      fetchDiagCacheMetrics({ days, agentId, signal: controller.signal })
+        .then((m) => {
+          if (alive) setCacheMetrics(m);
+        })
+        .catch((e) => {
+          if (alive) setCacheError(e instanceof Error ? e.message : String(e));
+        })
+        .finally(() => {
+          if (alive) setCacheLoading(false);
+        });
+    }, 250);
+    return () => {
+      alive = false;
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [days, agentId]);
 
   const refresh = () => {
     // Direct apiFetch (not listDiagReports) so a failure stays
@@ -83,6 +116,40 @@ export default function DiagReportPage() {
   return (
     <div className="space-y-6">
       <PageHeader title={t("diag.title")} desc={t("diag.desc")} />
+
+      <SettingsCard>
+        <CardHead icon={Gauge} title={t("diag.cache.title")} />
+        <p className="mt-2 text-sm text-muted-foreground">{t("diag.cache.desc")}</p>
+        {cacheError && (
+          <p className="mt-3 text-sm text-destructive" role="alert">
+            {cacheError}
+          </p>
+        )}
+        {cacheLoading ? (
+          <Loader2 className="mt-3 h-4 w-4 animate-spin" />
+        ) : cacheMetrics && cacheMetrics.calls > 0 ? (
+          <div className="mt-4 grid gap-4 sm:grid-cols-3">
+            <div>
+              <p className="text-2xl font-semibold">
+                {(cacheMetrics.cacheHitRatio * 100).toFixed(1)}%
+              </p>
+              <p className="text-xs text-muted-foreground">{t("diag.cache.ratio")}</p>
+            </div>
+            <div>
+              <p className="text-2xl font-semibold">
+                {Math.round(cacheMetrics.avgCacheCreation).toLocaleString()}
+              </p>
+              <p className="text-xs text-muted-foreground">{t("diag.cache.creation")}</p>
+            </div>
+            <div>
+              <p className="text-2xl font-semibold">{cacheMetrics.calls}</p>
+              <p className="text-xs text-muted-foreground">{t("diag.cache.calls")}</p>
+            </div>
+          </div>
+        ) : (
+          !cacheError && <p className="mt-3 text-sm text-muted-foreground">{t("diag.cache.empty")}</p>
+        )}
+      </SettingsCard>
 
       <SettingsCard className="space-y-4">
         <div className="grid gap-4 sm:grid-cols-[10rem_1fr_auto] sm:items-end">

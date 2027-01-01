@@ -235,6 +235,24 @@ type Usage struct {
 	CacheCreationTokens int // Anthropic prompt-cache write tokens
 }
 
+// ContextUsed is the real context footprint of the request that produced
+// this usage (C4 双轨, 拍板 2026-12-31): input + cache reads + cache
+// writes. Zero when the provider reported no usage — callers must fall
+// back to EstimateTokens in that case.
+func (u Usage) ContextUsed() int {
+	return u.InputTokens + u.CacheReadTokens + u.CacheCreationTokens
+}
+
+// CacheHitRatio is the share of ContextUsed served from the provider's
+// prompt cache (cache reads) — the C6 observability metric. 0 when the
+// provider reported no usage.
+func (u Usage) CacheHitRatio() float64 {
+	if used := u.ContextUsed(); used > 0 {
+		return float64(u.CacheReadTokens) / float64(used)
+	}
+	return 0
+}
+
 // Response is the result of a Chat call.
 type Response struct {
 	Content      string

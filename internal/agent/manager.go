@@ -392,6 +392,9 @@ func (m *Manager) buildAgentWithSkillsCfg(rc config.ResolvedAgent, prov provider
 					out = append(out, kb.MemoryRecallHit{
 						ID: h.ID, Topic: h.Topic, Summary: h.Summary,
 						SessionKey: h.SessionKey, Segments: segs,
+						Basis:     h.Basis,
+						Kind:      h.Kind,
+						UpdatedAt: h.UpdatedAt,
 					})
 				}
 				return out, nil
@@ -558,12 +561,30 @@ func (m *Manager) buildAgentWithSkillsCfg(rc config.ResolvedAgent, prov provider
 					SearchMode:          kbCfg.SearchMode,
 					EmptyAction:         kbCfg.EmptyAction,
 				}
-			}, memSearch, ag.makeQueryRewriter(rewriteModel))
+			}, memSearch, ag.makeQueryRewriter(rewriteModel), func(ctx context.Context, agentID, query string, limit int) ([]kb.FactHit, error) {
+				db, ok := m.opts.dataStore.(*store.DBStore)
+				if !ok || db == nil {
+					return nil, fmt.Errorf("facts lane requires sqlite store")
+				}
+				facts, ferr := db.ListFactsForQuery(ctx, agentID, query, limit)
+				if ferr != nil {
+					return nil, ferr
+				}
+				out := make([]kb.FactHit, 0, len(facts))
+				for _, f := range facts {
+					out = append(out, kb.FactHit{
+						Key: f.Key, Scope: f.Scope, Value: f.Value,
+						Basis: f.Basis, UpdatedAt: f.UpdatedAt,
+					})
+				}
+				return out, nil
+			})
 			ag.hooks.Register(BeforeModelCall, func(ctx context.Context, hc *HookContext) {
 				kbHC := &kb.HookContext{
-					Messages: hc.Messages,
-					Source:   hc.Source,
-					ChatOnly: hc.ChatOnly,
+					Messages:   hc.Messages,
+					Source:     hc.Source,
+					ChatOnly:   hc.ChatOnly,
+					SessionKey: hc.SessionKey,
 				}
 				hookFn(ctx, kbHC)
 				if kbHC.SkipLLM {
@@ -690,10 +711,10 @@ func (m *Manager) Names() []string {
 	return names
 }
 
-// SummarizeIdleSessions runs the idle-summary sweep across every agent in
-// this manager. Called periodically by the gateway's idleSummaryTicker.
-// Each agent is recovered independently so one panic doesn't kill the sweep.
-func (m *Manager) SummarizeIdleSessions(ctx context.Context, idleAfter time.Duration, minMessages int) {
+// forEachAgentSafely invokes fn for every loaded agent, skipping work once
+// ctx is done and isolating each panic so one agent can't take the sweep
+// down with it. panicLog is the slog message for a recovered panic.
+func (m *Manager) forEachAgentSafely(ctx context.Context, panicLog string, fn func(*Agent)) {
 	for _, ag := range m.All() {
 		if ctx.Err() != nil {
 			return
@@ -701,12 +722,21 @@ func (m *Manager) SummarizeIdleSessions(ctx context.Context, idleAfter time.Dura
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
-					slog.Warn("idle summary sweep panic", "agent", ag.agentID, "error", r)
+					slog.Warn(panicLog, "agent", ag.agentID, "error", r)
 				}
 			}()
-			ag.summarizeIdleSessions(ctx, idleAfter, minMessages)
+			fn(ag)
 		}()
 	}
+}
+
+// SummarizeIdleSessions runs the idle-summary sweep across every agent in
+// this manager. Called periodically by the gateway's idleSummaryTicker.
+// Each agent is recovered independently so one panic doesn't kill the sweep.
+func (m *Manager) SummarizeIdleSessions(ctx context.Context, idleAfter time.Duration, minMessages int) {
+	m.forEachAgentSafely(ctx, "idle summary sweep panic", func(ag *Agent) {
+		ag.summarizeIdleSessions(ctx, idleAfter, minMessages)
+	})
 }
 
 // DrainShelvedRetries runs queued shelved-only retries across every agent
@@ -714,19 +744,9 @@ func (m *Manager) SummarizeIdleSessions(ctx context.Context, idleAfter time.Dura
 // longer drains inline, so a session that never summarizes again cannot
 // hold its queue forever. Each agent is recovered independently.
 func (m *Manager) DrainShelvedRetries(ctx context.Context) {
-	for _, ag := range m.All() {
-		if ctx.Err() != nil {
-			return
-		}
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					slog.Warn("shelved retry sweep panic", "agent", ag.agentID, "error", r)
-				}
-			}()
-			ag.drainShelvedRetries(ctx)
-		}()
-	}
+	m.forEachAgentSafely(ctx, "shelved retry sweep panic", func(ag *Agent) {
+		ag.drainShelvedRetries(ctx)
+	})
 }
 
 // UpdateProvider replaces the LLM provider for all agents (hot-reload).

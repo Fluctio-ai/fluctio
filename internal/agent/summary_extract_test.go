@@ -157,11 +157,11 @@ func TestAssembleShelvedExtract(t *testing.T) {
 // actually receive the inherited open list (without it the model can
 // never resolve anything) and the output contract mentions shelved.
 func TestShelvedPromptCarriesOpenList(t *testing.T) {
-	full := buildFullPrompt(nil, `[{"id":3,"topic":"整理周报模板","since":"2026-11-01"}]`, "[seq=1 role=user] hi", true)
+	full := buildFullPrompt(nil, `[{"id":3,"topic":"整理周报模板","since":"2026-11-01"}]`, "[seq=1 role=user] hi", true, nil)
 	if !strings.Contains(full, `"id":3`) || !strings.Contains(full, `"shelved"`) {
 		t.Errorf("full prompt missing open list or shelved contract")
 	}
-	inc := buildIncrementalPrompt(nil, nil, `[{"id":7,"topic":"甲","since":"2026-11-02"}]`, "[seq=2 role=user] hi", true)
+	inc := buildIncrementalPrompt(nil, nil, `[{"id":7,"topic":"甲","since":"2026-11-02"}]`, "[seq=2 role=user] hi", true, nil)
 	if !strings.Contains(inc, `"id":7`) || !strings.Contains(inc, `"resolved"`) {
 		t.Errorf("incremental prompt missing open list or resolved contract")
 	}
@@ -170,14 +170,14 @@ func TestShelvedPromptCarriesOpenList(t *testing.T) {
 // TestShelvedPromptDisabled verifies opted-out agents get the pre-feature
 // prompt: no shelved instructions, no schema, no empty example.
 func TestShelvedPromptDisabled(t *testing.T) {
-	full := buildFullPrompt(nil, "[]", "[seq=1 role=user] hi", false)
+	full := buildFullPrompt(nil, "[]", "[seq=1 role=user] hi", false, nil)
 	if strings.Contains(full, "SHELVED LEDGER") || strings.Contains(full, `"shelved"`) {
 		t.Errorf("disabled full prompt still mentions shelved")
 	}
 	if !strings.Contains(full, `{"topics":[]}`) {
 		t.Errorf("disabled full prompt lost its empty example")
 	}
-	inc := buildIncrementalPrompt(nil, nil, "[]", "[seq=2 role=user] hi", false)
+	inc := buildIncrementalPrompt(nil, nil, "[]", "[seq=2 role=user] hi", false, nil)
 	if strings.Contains(inc, "SHELVED LEDGER") || strings.Contains(inc, `"shelved"`) {
 		t.Errorf("disabled incremental prompt still mentions shelved")
 	}

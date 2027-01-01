@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fluctio-ai/fluctio/internal/provider"
 )
@@ -45,17 +46,28 @@ func TestBuildToolResultSummaryCitesIDs(t *testing.T) {
 }
 
 func TestInjectKBContextMarksCitationsAndInstruction(t *testing.T) {
-	hc := &HookContext{Messages: []provider.Message{{Role: "system", Content: "sys"}}}
+	hc := &HookContext{Messages: []provider.Message{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "问一下"},
+	}}
 	results := []KBResult{
 		{SourceTitle: "产品手册", ChunkIndex: 0, Content: "全文内容"},
 	}
-	injectKBContext(hc, results, []string{"K1"})
+	insertContextMessage(hc, "[KB]", renderKBBlock(results, []string{"K1"}))
 
-	// Expect [system, kb-block]: the [KB] user message is inserted after system.
-	if len(hc.Messages) != 2 {
-		t.Fatalf("messages len = %d, want 2 (system + kb block)", len(hc.Messages))
+	// C1 (拍板 2026-12-31): the [KB] user message rides at the END of the
+	// request — after the current turn's user message — so the volatile
+	// injection content never invalidates the messages-layer prefix.
+	if len(hc.Messages) != 3 {
+		t.Fatalf("messages len = %d, want 3 (system + user + kb block)", len(hc.Messages))
 	}
-	kbBlock := hc.Messages[1].Content
+	if hc.Messages[2].Role != "user" || !strings.HasPrefix(hc.Messages[2].Content, "[KB]") {
+		t.Fatalf("kb block must be the last message, got role=%s content=%q", hc.Messages[2].Role, hc.Messages[2].Content)
+	}
+	if hc.Messages[1].Content != "问一下" {
+		t.Fatalf("user message must stay in place before the block, got %q", hc.Messages[1].Content)
+	}
+	kbBlock := hc.Messages[2].Content
 	if !strings.Contains(kbBlock, "[K1] Source: 产品手册") {
 		t.Fatalf("kb block missing [K1] source marker: %q", kbBlock)
 	}
@@ -105,7 +117,7 @@ func TestMemoryRecallCarriesFetchPointer(t *testing.T) {
 		{ID: 1, Topic: "学习计划", Summary: "摘要一", SessionKey: "s-1", Segments: [][2]int{{3, 5}, {9, 9}}},
 		{ID: 2, Topic: "无指针", Summary: "摘要二"},
 	}
-	block := renderMEMBlock(hits)
+	block := renderMEMBlock(hits, nil)
 	if !strings.Contains(block, "fetch_messages") {
 		t.Fatalf("[MEM] block missing fetch_messages instruction: %q", block)
 	}
@@ -298,6 +310,40 @@ func TestAutoQueryHookAckShortCircuitsAllLanes(t *testing.T) {
 	}
 }
 
+// TestAutoQueryHookFiltersAssistantInferred pins 07-2 (拍板 2026-12-31):
+// assistant_inferred entries NEVER ride the automatic [MEM] lane — only
+// the confirmed hit injects, and the synthetic pair shrinks accordingly.
+func TestAutoQueryHookFiltersAssistantInferred(t *testing.T) {
+	mixed := func(ctx context.Context, agentID, query string, limit int) ([]MemoryRecallHit, error) {
+		return []MemoryRecallHit{
+			{ID: 1, Topic: "确认的偏好", Summary: "用户明确说周六发货", Basis: "user_stated"},
+			{ID: 2, Topic: "助手猜测", Summary: "用户似乎喜欢简洁", Basis: "assistant_inferred"},
+		}, nil
+	}
+	hook := AutoQueryHook(nil, "a1", dedupCfg(), mixed, nil)
+	hc := rewriteHookCtx()
+	hook(context.Background(), hc)
+
+	block := ""
+	for _, m := range hc.Messages {
+		if strings.HasPrefix(m.Content, "[MEM]") {
+			block = m.Content
+		}
+	}
+	if block == "" {
+		t.Fatalf("confirmed hit must still inject the [MEM] block")
+	}
+	if strings.Contains(block, "助手猜测") {
+		t.Fatalf("assistant_inferred entry must be filtered out of the auto [MEM] lane: %q", block)
+	}
+	if !strings.Contains(block, "用户确认") {
+		t.Fatalf("[MEM] block must carry the trust label (08): %q", block)
+	}
+	if len(hc.SyntheticToolCalls) != 1 {
+		t.Fatalf("synthetic pair = %d, want 1", len(hc.SyntheticToolCalls))
+	}
+}
+
 func TestAutoQueryHookSmartNeedFalseSkipsLane(t *testing.T) {
 	// "smart" + judge says need=false → the lane never searches.
 	rw := &countingRewriter{result: "改写结果", noRecall: true}
@@ -452,9 +498,11 @@ func TestAutoQueryHookMemoryLaneReinjectsChangedHits(t *testing.T) {
 }
 
 func TestAutoQueryHookMemoryLaneReinjectsAfterBlockLost(t *testing.T) {
-	// The marker guard: compaction removed the [MEM] block from the working
-	// set, so an identical hit set must inject again — the dedup only skips
-	// while the model can still see the previous block.
+	// C2 (拍板 2026-12-31): compaction removed the [MEM] block from the
+	// working set, so the full block must inject again — but the synthetic
+	// pair is keyed by recall batch ids, and the same batch is never
+	// Append'ed twice (只记一次). The re-injected ephemeral block keeps the
+	// model covered.
 	mem := &memLaneRecorder{}
 	hook := AutoQueryHook(nil, "a1", dedupCfg(), mem.searcher(), nil)
 	hc := rewriteHookCtx()
@@ -466,8 +514,64 @@ func TestAutoQueryHookMemoryLaneReinjectsAfterBlockLost(t *testing.T) {
 	advanceTurn(hc, "再讲讲 agent 的话题")
 	hook(context.Background(), hc)
 
-	if got := len(hc.SyntheticToolCalls); got != 2 {
-		t.Fatalf("synthetic pairs = %d, want 2 (lost block forces a fresh injection)", got)
+	if got := countPrefixed(hc.Messages, "[MEM]"); got != 1 {
+		t.Fatalf("[MEM] blocks = %d, want 1 (lost block forces a fresh injection)", got)
+	}
+	if got := len(hc.SyntheticToolCalls); got != 1 {
+		t.Fatalf("synthetic pairs = %d, want 1 (same recall batch never duplicates its pair)", got)
+	}
+}
+
+func TestAutoQueryHookMemoryLaneReusesIdenticalPreviousTurn(t *testing.T) {
+	// C2 cross-turn reuse (拍板 2026-12-31): same recall batch as the
+	// immediately previous turn, whose synthetic pair is still visible in
+	// history → a one-line "沿用上一轮注入" notice replaces the full block.
+	// The next turn after that injects the full block again (reuse is
+	// once-per-identical-stretch), still without a duplicate pair.
+	// The [MEM]-prefixed message is deleted before each later turn: in the
+	// real loop injections are ephemeral (never persisted), so turn N+1's
+	// working set starts without turn N's block.
+	mem := &memLaneRecorder{}
+	hook := AutoQueryHook(nil, "a1", dedupCfg(), mem.searcher(), nil)
+	hc := rewriteHookCtx()
+	hook(context.Background(), hc) // turn 1: full block + pair
+	fullBlock := renderMEMBlock([]MemoryRecallHit{{ID: 1, Topic: "t", Summary: "s"}}, nil)
+	dropInjected := func() {
+		hc.Messages = slices.DeleteFunc(hc.Messages, func(m provider.Message) bool {
+			return strings.HasPrefix(m.Content, "[MEM]")
+		})
+	}
+
+	// Turn 2: history carries the persisted pair result (as sess.Append
+	// does in the real loop) plus the assistant reply and a new user turn.
+	pairResult := hc.SyntheticToolCalls[0].Result
+	hc.Messages = append(hc.Messages,
+		provider.Message{Role: "assistant", Content: ""},
+		provider.Message{Role: "tool", Content: pairResult},
+		provider.Message{Role: "user", Content: "再讲讲 agent 的话题"})
+	dropInjected()
+	hook(context.Background(), hc)
+
+	if got := countPrefixed(hc.Messages, "[MEM]"); got != 1 {
+		t.Fatalf("[MEM] blocks = %d, want 1 after reuse", got)
+	}
+	last := hc.Messages[len(hc.Messages)-1].Content
+	if !strings.HasPrefix(last, "[MEM] （本轮召回") || strings.Contains(last, "--- [M1]") {
+		t.Fatalf("reuse turn must send the one-line notice, got %q", last)
+	}
+	if got := len(hc.SyntheticToolCalls); got != 1 {
+		t.Fatalf("synthetic pairs = %d, want 1 (reuse adds no pair)", got)
+	}
+
+	// Turn 3: reuse already spent → full block again, still one pair total.
+	dropInjected()
+	hook(context.Background(), hc)
+	last = hc.Messages[len(hc.Messages)-1].Content
+	if last != fullBlock {
+		t.Fatalf("turn 3 must re-send the full block after the one-shot reuse, got %q", last)
+	}
+	if got := len(hc.SyntheticToolCalls); got != 1 {
+		t.Fatalf("synthetic pairs = %d, want 1 across three identical-recall turns", got)
 	}
 }
 
@@ -514,5 +618,114 @@ func TestAutoQueryHookKBStrictModeNotDeduped(t *testing.T) {
 	}
 	if hc2.PrebuiltContent == "" {
 		t.Fatalf("strict turn must carry the prebuilt KB answer")
+	}
+}
+
+// TestAutoQueryHookKBLaneReusesIdenticalPreviousTurn pins C2 cross-turn
+// reuse on the [KB] lane (拍板 2026-12-31): same results as the immediately
+// previous turn, whose synthetic pair is still visible in history → a
+// one-line notice replaces the full block; the next turn re-sends the full
+// block (one-shot reuse), and the same result batch never duplicates its
+// knowledgebase_search pair. The [KB]-prefixed ephemeral message is deleted
+// before each later turn, mirroring the real loop (injections are never
+// persisted).
+func TestAutoQueryHookKBLaneReusesIdenticalPreviousTurn(t *testing.T) {
+	hook := newDedupKBHook(t, "")
+
+	hc := &HookContext{Messages: []provider.Message{{Role: "user", Content: "milk secrets"}}}
+	hook(context.Background(), hc) // turn 1: full block + pair
+	if len(hc.SyntheticToolCalls) != 1 {
+		t.Fatalf("turn 1 pairs = %d, want 1", len(hc.SyntheticToolCalls))
+	}
+	dropInjected := func() {
+		hc.Messages = slices.DeleteFunc(hc.Messages, func(m provider.Message) bool {
+			return strings.HasPrefix(m.Content, "[KB]")
+		})
+	}
+
+	// Turn 2: persisted pair result + reply + new user turn, same page hits.
+	pairResult := hc.SyntheticToolCalls[0].Result
+	hc.Messages = append(hc.Messages,
+		provider.Message{Role: "assistant", Content: "milk reply"},
+		provider.Message{Role: "tool", Content: pairResult},
+		provider.Message{Role: "user", Content: "milk"})
+	dropInjected()
+	hook(context.Background(), hc)
+
+	last := hc.Messages[len(hc.Messages)-1].Content
+	if !strings.HasPrefix(last, "[KB] （本轮检索到") {
+		t.Fatalf("turn 2 must reuse via the one-line notice, got %q", last)
+	}
+	if got := len(hc.SyntheticToolCalls); got != 1 {
+		t.Fatalf("synthetic pairs = %d, want 1 (reuse adds no pair)", got)
+	}
+
+	// Turn 3: reuse spent → full block again, still one pair total.
+	dropInjected()
+	hook(context.Background(), hc)
+	last = hc.Messages[len(hc.Messages)-1].Content
+	if !strings.HasPrefix(last, "[KB]") || strings.Contains(last, "沿用上一轮") {
+		t.Fatalf("turn 3 must re-send the full [KB] block, got %q", last[:60])
+	}
+	if got := len(hc.SyntheticToolCalls); got != 1 {
+		t.Fatalf("synthetic pairs = %d, want 1 across three identical-result turns", got)
+	}
+}
+
+// TestRenderMEMBlockFactsLane pins 06A: the [FACT] current-value lines
+// render after the summary items, labeled with trust + date.
+func TestRenderMEMBlockFactsLane(t *testing.T) {
+	hits := []MemoryRecallHit{{ID: 1, Topic: "退款费率", Summary: "退款费按 23 算"}}
+	facts := []FactHit{{Key: "refund.fee", Value: "23", Basis: "user_stated",
+		UpdatedAt: time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)}}
+	block := renderMEMBlock(hits, facts)
+	if !strings.Contains(block, "[FACT] refund.fee = 23 (用户确认, 更新于 2026-12-31)") {
+		t.Fatalf("[FACT] line missing or malformed:\n%s", block)
+	}
+	if strings.Index(block, "[FACT]") < strings.Index(block, "--- [M1]") {
+		t.Fatalf("[FACT] lines must render after the summary items:\n%s", block)
+	}
+	// No facts → no [FACT] section (byte-identical to the pre-06A block).
+	block = renderMEMBlock(hits, nil)
+	if strings.Contains(block, "[FACT]") {
+		t.Fatalf("facts-free block must not render [FACT]:\n%s", block)
+	}
+}
+
+// TestAutoQueryHookFactsSearcherWiring pins the 06A [MEM] wiring: a
+// factsSearcher plugged into AutoQueryHook reaches the [MEM] block on the turns
+// where the memory lane fires.
+func TestAutoQueryHookFactsSearcherWiring(t *testing.T) {
+	facts := func(ctx context.Context, agentID, query string, limit int) ([]FactHit, error) {
+		return []FactHit{{Key: "refund.fee", Value: "23", Basis: "user_stated"}}, nil
+	}
+	hook := AutoQueryHook(nil, "a1", dedupCfg(), (&memLaneRecorder{}).searcher(), nil, facts)
+	hc := rewriteHookCtx()
+	hook(context.Background(), hc)
+	found := false
+	for _, m := range hc.Messages {
+		if strings.HasPrefix(m.Content, "[MEM]") && strings.Contains(m.Content, "[FACT] refund.fee = 23") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("facts lane must reach the [MEM] block")
+	}
+}
+
+// TestInjectStateRegistryCap pins the registry bound: states of ended
+// sessions must not accumulate for the process lifetime. Past the cap the
+// registry resets — a fresh state only costs one re-persisted pair.
+func TestInjectStateRegistryCap(t *testing.T) {
+	r := &injectStateRegistry{states: map[string]*sessionInjectState{}}
+	for i := 0; i < maxTrackedSessions; i++ {
+		r.stateFor(fmt.Sprintf("s%d", i))
+	}
+	if len(r.states) != maxTrackedSessions {
+		t.Fatalf("states = %d, want %d (no eviction below the cap)", len(r.states), maxTrackedSessions)
+	}
+	r.stateFor("overflow")
+	if len(r.states) != 1 {
+		t.Fatalf("states = %d past the cap, want 1 (registry reset)", len(r.states))
 	}
 }

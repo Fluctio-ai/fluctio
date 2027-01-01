@@ -42,6 +42,7 @@ func main() {
 	unanswerable := flag.Int("unanswerable", 5, "unanswerable trap cases to generate")
 	casesPath := flag.String("cases", "", "golden JSONL file (-seed writes it, -run reads it, -draft appends)")
 	runMode := flag.Bool("run", false, "replay the golden set and print metrics")
+	regressMode := flag.Bool("regress", false, "run the rule-change regression baseline (旧规则回归率: NewHitRate / OldResurfacedRate / StaleValueRate) on a scratch DB — no live DB opened, -agent/-cases not required")
 	ablMode := flag.Bool("abl", false, "offline fusion ablation over the mem_inject golden cases (one retrieval pass, grid replay; needs embedder flags)")
 	hardcases := flag.Bool("hardcases", false, "list pending hardcases (mined zero-hit queries) for review")
 	draftN := flag.Int("draft", 0, "append the top N pending hardcases to the golden file as draft cases (empty expect_ids — owner labels what SHOULD hit)")
@@ -52,6 +53,22 @@ func main() {
 	embedDim := flag.Int("embed-dim", 0, "embedding dim (0 = let the endpoint declare it)")
 	flag.Parse()
 
+	// -regress needs no golden file, no agent and no live DB: it seeds its own
+	// scratch store and replays the rule-change scenarios through the
+	// production recall lane (13 旧规则回归率). Handle it before the flag
+	// requirements and the DB open the other modes need.
+	if *regressMode {
+		ctx := context.Background()
+		rep, err := recallcheck.RunRuleRegression(ctx, buildEmbedder(*embedBase, *embedKey, *embedModel, *embedDim))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "regress:", err)
+			os.Exit(1)
+		}
+		printRuleRegression(rep)
+		writeJSONReport(*outPath, rep)
+		return
+	}
+
 	if *agent == "" {
 		fmt.Fprintln(os.Stderr, "-agent is required")
 		os.Exit(2)
@@ -61,8 +78,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, "-cases is required")
 		os.Exit(2)
 	}
-	if *seedN == 0 && !*runMode && !*ablMode && !*hardcases && *draftN == 0 {
-		fmt.Fprintln(os.Stderr, "nothing to do: pass -seed N, -run, -abl, -hardcases, or -draft N")
+	if *seedN == 0 && !*runMode && !*ablMode && !*hardcases && *draftN == 0 && !*regressMode {
+		fmt.Fprintln(os.Stderr, "nothing to do: pass -seed N, -run, -abl, -hardcases, -draft N, or -regress")
 		os.Exit(2)
 	}
 
@@ -142,14 +159,9 @@ func main() {
 	}
 
 	ks := kb.NewKBStore(db.DB(), db.Dialect())
-	var emb embedding.Embedder
-	if *embedModel != "" {
-		emb = embedding.NewOpenAICompatEmbedder(*embedBase, *embedKey, *embedModel, *embedDim, *embedDim > 0)
-		if emb.Available() {
-			ks.SetRetriever(emb, nil)
-		} else {
-			emb = nil
-		}
+	emb := buildEmbedder(*embedBase, *embedKey, *embedModel, *embedDim)
+	if emb != nil {
+		ks.SetRetriever(emb, nil)
 	}
 
 	if *ablMode {
@@ -167,13 +179,7 @@ func main() {
 			fmt.Printf("%srrf_k=%-4d top_k=%-3d floor=%.2f  hit@1=%-3d hit@3=%-3d hit@5=%-3d mrr=%.3f\n",
 				mark, r.RRFK, r.TopK, r.Alpha, r.Hit1, r.Hit3, r.Hit5, r.MRR)
 		}
-		if *outPath != "" {
-			b, _ := json.MarshalIndent(results, "", "  ")
-			if err := os.WriteFile(*outPath, b, 0o644); err != nil {
-				fmt.Fprintln(os.Stderr, "write report:", err)
-				os.Exit(1)
-			}
-		}
+		writeJSONReport(*outPath, results)
 		return
 	}
 
@@ -204,13 +210,7 @@ func main() {
 	rep := recallcheck.Run(ctx, deps, cases)
 
 	printSummary(rep)
-	if *outPath != "" {
-		b, _ := json.MarshalIndent(rep, "", "  ")
-		if err := os.WriteFile(*outPath, b, 0o644); err != nil {
-			fmt.Fprintln(os.Stderr, "write report:", err)
-			os.Exit(1)
-		}
-	}
+	writeJSONReport(*outPath, rep)
 }
 
 // firstLane picks the first lane of a comma-separated set for draft cases;
@@ -277,5 +277,55 @@ func printSummary(rep *recallcheck.Report) {
 	}
 	if len(failed) > 0 {
 		fmt.Printf("failed cases: %s\n", strings.Join(failed, ", "))
+	}
+}
+
+// printRuleRegression renders the 13 旧规则回归率 report. The control
+// scenario (rule-miss) is listed separately: its OldResurfaced/StaleValue
+// MUST be true — a clean control row means the metrics are broken.
+func printRuleRegression(rep *recallcheck.RuleReport) {
+	fmt.Printf("rule regression: scenarios=%d newHitRate=%.2f oldResurfacedRate=%.2f staleValueRate=%.2f",
+		len(rep.Scenarios), rep.NewHitRate, rep.OldResurfacedRate, rep.StaleValueRate)
+	if rep.Degraded {
+		fmt.Print("  [DEGRADED: no embedder — lexical only]")
+	}
+	fmt.Println()
+	for _, r := range rep.Scenarios {
+		mark := "  "
+		if r.Scenario.SupersedeMiss {
+			mark = "! "
+		}
+		fmt.Printf("%s%-14s newHit=%-5v oldResurfaced=%-5v staleValue=%-5v rank=%d %s\n",
+			mark, r.Scenario.ID, r.NewHit, r.OldResurfaced, r.StaleValue, r.NewRank, r.Err)
+	}
+}
+
+// buildEmbedder constructs the embedding client from the shared flags, or
+// nil when -embed-model is empty or the endpoint is unavailable (degraded
+// lexical-only runs, flagged in the reports).
+func buildEmbedder(embedBase, embedKey, embedModel string, embedDim int) embedding.Embedder {
+	if embedModel == "" {
+		return nil
+	}
+	emb := embedding.NewOpenAICompatEmbedder(embedBase, embedKey, embedModel, embedDim, embedDim > 0)
+	if !emb.Available() {
+		return nil
+	}
+	return emb
+}
+
+// writeJSONReport writes an indented JSON report to path; no-op when path
+// is empty. Exits on write failure (CLI).
+func writeJSONReport(path string, v any) {
+	if path == "" {
+		return
+	}
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err == nil {
+		err = os.WriteFile(path, b, 0o644)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "write report:", err)
+		os.Exit(1)
 	}
 }

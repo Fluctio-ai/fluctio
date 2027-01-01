@@ -36,10 +36,34 @@ type promptCtx struct {
 	cb         *ContextBuilder
 	chatterUID string
 	chatterMem *Memory
-	mode       string
-	now        time.Time
-	loc        *time.Location
-	dateLine   string // pre-rendered, shared across modules
+	// memFiles is the C3 session-start snapshot of the per-chatter memory
+	// files ("MEMORY.md" / "USER.md"), when the caller took one (see
+	// BuildSystemPromptAsSnapshotted). Non-nil maps short-circuit the live
+	// reads in memoryContent / userFileContent so mid-session AutoPersist
+	// writes never change the system prompt.
+	memFiles map[string]string
+	mode     string
+	now      time.Time
+	loc      *time.Location
+	dateLine string // pre-rendered, shared across modules
+}
+
+// memoryContent renders MEMORY.md for this prompt: the C3 snapshot when
+// the caller took one, the live read otherwise.
+func (p *promptCtx) memoryContent() string {
+	if v, ok := p.memFiles["MEMORY.md"]; ok {
+		return v
+	}
+	return p.chatterMem.LoadMemory()
+}
+
+// userFileContent renders USER.md for this prompt: the C3 snapshot when
+// the caller took one, the live read otherwise.
+func (p *promptCtx) userFileContent() string {
+	if v, ok := p.memFiles["USER.md"]; ok {
+		return v
+	}
+	return p.cb.loadFileForUser("USER.md", p.chatterUID)
 }
 
 // moduleEntry pairs a human-readable key with its builder function.
@@ -507,7 +531,7 @@ func modBootstrapFiles(p *promptCtx) string {
 // identity + operational prefix stay cacheable across compression rebuilds
 // and across chatters on a shared agent.
 func modChatterProfile(p *promptCtx) string {
-	content := p.cb.loadFileForUser("USER.md", p.chatterUID)
+	content := p.userFileContent()
 	if content != "" {
 		return fmt.Sprintf(
 			"<current_chatter_profile source=\"USER.md\">\n"+
@@ -525,7 +549,7 @@ func modChatterProfile(p *promptCtx) string {
 // Always emits a section (with placeholder when empty) so the model
 // knows MEMORY.md is a writable target.
 func modMemory(p *promptCtx) string {
-	mem := p.chatterMem.LoadMemory()
+	mem := p.memoryContent()
 	if p.mode == config.PromptModeAgent {
 		mem = capMemoryInjection(mem)
 	} else if len(mem) > memoryInjectMaxBytes {
@@ -1077,11 +1101,21 @@ Five failure modes that cost rounds:
 4. **Recalled memories are summaries, not quotes.** [MEM] injections and
    memory_search results are distilled summaries; the verbatim
    conversation lives behind each item's (session_key, segments)
-   pointer. When exact wording or surrounding detail matters — the user
-   asks "原话/具体怎么说的", or the summary is ambiguous — call
-   fetch_messages with that pointer. When memory_search returns a
-   compact id index, call memory_fetch first to get the pointer. Never
-   present summary phrasing as a verbatim quote.
+   pointer. Fetch that pointer PROACTIVELY when a recalled memory is
+   load-bearing for your answer — when you are about to act on a
+   recalled rule, cite a specific detail, or the summary is ambiguous —
+   you do not need to wait for the user to ask for 原话/具体怎么说的.
+   When memory_search returns a compact id index, call memory_fetch
+   first to get the pointer. Never present summary phrasing as a
+   verbatim quote.
+   Trust labels: 标注为"助手推断/未确认"的条目不得当作用户偏好、决定或授权引用；需要时向用户确认。
+   When several entries cover the same topic with different times, prefer
+   the one with the newer updated date and higher trust; do not quote an
+   old entry's wording as the current fact. Supersede history: when the
+   user asks 之前/原来/以前 or about how something changed over time,
+   re-call memory_search with include_history=true — the timeline shows
+   each superseded version with its own date and the recorded reason;
+   answer the 变化过程 from that timeline, not from guessing.
 
 When a tool result fails (4xx/5xx, empty, error), the runtime appends
 "[Analyze the error above and try a different approach.]" — that

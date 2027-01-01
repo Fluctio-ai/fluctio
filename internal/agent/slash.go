@@ -392,7 +392,7 @@ func (a *Agent) slashCompact(msg bus.InboundMessage) slashResult {
 	}
 
 	threshold := a.compactionThresholdNow("")
-	result, err := CompactMessages(sessionMsgs, a.homePath, a.provider, a.model, threshold)
+	result, err := CompactMessages(sessionMsgs, a.homePath, a.provider, a.model, threshold, sess.LastUsage().ContextUsed())
 	if err != nil {
 		return slashResult{handled: true, reply: slashTf(msg.Lang, "compact.error", err)}
 	}

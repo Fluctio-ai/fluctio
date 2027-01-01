@@ -35,11 +35,60 @@ type ConversationSummary struct {
 	EmbeddingModel string // empty if no embedding generated
 	Importance     int    // 1-5 LLM-assigned value; 0 = legacy/unset
 	Kind           string // "durable" (stable fact/preference) | "episodic" (one-off event); "" = legacy → treated as episodic
-	SupersededBy   int64  // id of the row that replaced this one; 0 = active. Superseded rows drop out of recall.
-	AccessCount    int    // times surfaced by memory_search (reinforcement)
-	AccessTimeSum  int64  // sum of recall unix ts; /AccessCount = mean recall time (scheme mean_time)
+	// Basis is who asserted the content (07, 拍板 2026-12-31):
+	// "user_stated" / "approved_decision" / "assistant_inferred" / "evidence".
+	// Empty = legacy row → readers treat it as user_stated (旧行为不变).
+	Basis          string
+	SupersededBy   int64 // id of the row that replaced this one; 0 = active. Superseded rows drop out of recall.
+	AccessCount    int   // times surfaced by memory_search (reinforcement)
+	AccessTimeSum  int64 // sum of recall unix ts; /AccessCount = mean recall time (scheme mean_time)
 	LastAccessedAt time.Time
 	CreatedAt      time.Time
+	// UpdatedAt is refreshed on every incremental rewrite (08): the
+	// summary text may be new while created_at stays the original date.
+	UpdatedAt time.Time
+	// ConflictNote / ConflictDemoted are read-side annotations (09, 拍板
+	// 2026-12-31) computed by the conflict-demotion pass — never stored.
+	// ConflictNote renders next to the item; ConflictDemoted marks old
+	// versions that must not earn reinforcement.
+	ConflictNote    string
+	ConflictDemoted bool
+	// MatchedViaSuperseded is a transient read-side flag (05 head-lift):
+	// the query matched this active row's SUPERSEDED old version and the
+	// chain resolved here. Never stored; the renderers surface a note.
+	MatchedViaSuperseded bool
+}
+
+// EffectiveTime is the summary's display/freshness instant: updated_at when
+// the row was rewritten, created_at otherwise (legacy rows).
+func (s ConversationSummary) EffectiveTime() time.Time {
+	if !s.UpdatedAt.IsZero() {
+		return s.UpdatedAt
+	}
+	return s.CreatedAt
+}
+
+// MergeSeqRanges sorts and merges overlapping/adjacent sequence ranges. Both
+// summary write-side pointers and fetch-side normalization use this helper so
+// their pointer semantics cannot drift.
+func MergeSeqRanges(segs [][2]int) [][2]int {
+	if len(segs) <= 1 {
+		return segs
+	}
+	sorted := append([][2]int(nil), segs...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i][0] < sorted[j][0] })
+	out := [][2]int{sorted[0]}
+	for _, cur := range sorted[1:] {
+		last := &out[len(out)-1]
+		if cur[0] <= last[1]+1 {
+			if cur[1] > last[1] {
+				last[1] = cur[1]
+			}
+			continue
+		}
+		out = append(out, cur)
+	}
+	return out
 }
 
 // InsertConversationSummary writes the main row, upserting on the unique
@@ -65,16 +114,20 @@ func (d *DBStore) InsertConversationSummary(
 	switch d.dialect {
 	case "postgres":
 		// On conflict over the unique composite key, replace the mutable
-		// content (summary/keywords/embedding_model/importance).
+		// content (summary/keywords/embedding_model/importance/basis).
 		// embedding_model resets to the caller's value so a re-summarize
 		// without an embedder clears the stamp and the next vectorize
 		// re-stamps it. access_count/last_accessed_at are NOT overwritten
-		// (reinforcement state survives re-summarize).
+		// (reinforcement state survives re-summarize) — EXCEPT the 拍板
+		// 08-2 decay: a rewrite means the content changed, so the old
+		// reinforcement is halved instead of surviving untouched.
+		// updated_at refreshes to now (08): content is new, created_at
+		// intentionally stays the original date.
 		err = d.db.QueryRowContext(ctx, `
 			INSERT INTO conversation_summaries
 				(agent_id, session_key,
-				 summary, keywords, seq_start, seq_end, embedding_model, importance, topic, segments, kind)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+				 summary, keywords, seq_start, seq_end, embedding_model, importance, topic, segments, kind, basis, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())
 			ON CONFLICT (agent_id, session_key, seq_start, seq_end)
 			DO UPDATE SET summary = EXCLUDED.summary,
 			              keywords = EXCLUDED.keywords,
@@ -82,11 +135,15 @@ func (d *DBStore) InsertConversationSummary(
 			              importance = EXCLUDED.importance,
 			              topic = EXCLUDED.topic,
 			              segments = EXCLUDED.segments,
-			              kind = EXCLUDED.kind
+			              kind = EXCLUDED.kind,
+			              basis = EXCLUDED.basis,
+			              updated_at = now(),
+			              access_count = access_count / 2
 			RETURNING id`,
 			s.AgentID, s.SessionKey,
 			s.Summary, string(keywordsJSON), s.SeqStart, s.SeqEnd,
 			nilIfEmpty(s.EmbeddingModel), s.Importance, s.Topic, string(segmentsJSON), normalizeSummaryKind(s.Kind),
+			NormalizeSummaryBasis(s.Basis),
 		).Scan(&id)
 	default:
 		// SQLite upsert. RETURNING id (modernc supports it) gives the
@@ -95,8 +152,8 @@ func (d *DBStore) InsertConversationSummary(
 		err = d.db.QueryRowContext(ctx, `
 			INSERT INTO conversation_summaries
 				(agent_id, session_key,
-				 summary, keywords, seq_start, seq_end, embedding_model, importance, topic, segments, kind)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				 summary, keywords, seq_start, seq_end, embedding_model, importance, topic, segments, kind, basis, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 			ON CONFLICT(agent_id, session_key, seq_start, seq_end)
 			DO UPDATE SET summary = excluded.summary,
 			              keywords = excluded.keywords,
@@ -104,11 +161,15 @@ func (d *DBStore) InsertConversationSummary(
 			              importance = excluded.importance,
 			              topic = excluded.topic,
 			              segments = excluded.segments,
-			              kind = excluded.kind
+			              kind = excluded.kind,
+			              basis = excluded.basis,
+			              updated_at = CURRENT_TIMESTAMP,
+			              access_count = access_count / 2
 			RETURNING id`,
 			s.AgentID, s.SessionKey,
 			s.Summary, string(keywordsJSON), s.SeqStart, s.SeqEnd,
 			nilIfEmpty(s.EmbeddingModel), s.Importance, s.Topic, string(segmentsJSON), normalizeSummaryKind(s.Kind),
+			NormalizeSummaryBasis(s.Basis),
 		).Scan(&id)
 	}
 	return id, err
@@ -121,6 +182,62 @@ func normalizeSummaryKind(kind string) string {
 		return "durable"
 	}
 	return "episodic"
+}
+
+// Summary basis values (07, 拍板 2026-12-31). Storage keeps an empty value
+// for legacy rows; readers normalize empty → user_stated via
+// EffectiveSummaryBasis.
+const (
+	SummaryBasisUserStated        = "user_stated"
+	SummaryBasisApprovedDecision  = "approved_decision"
+	SummaryBasisAssistantInferred = "assistant_inferred"
+	SummaryBasisEvidence          = "evidence"
+)
+
+// normalizeSummaryBasis maps free-form basis strings to the four canonical
+// values; unknown/empty stays "" so legacy rows keep their legacy marker.
+func NormalizeSummaryBasis(basis string) string {
+	switch strings.ToLower(strings.TrimSpace(basis)) {
+	case SummaryBasisUserStated:
+		return SummaryBasisUserStated
+	case SummaryBasisApprovedDecision:
+		return SummaryBasisApprovedDecision
+	case SummaryBasisAssistantInferred:
+		return SummaryBasisAssistantInferred
+	case SummaryBasisEvidence:
+		return SummaryBasisEvidence
+	default:
+		return ""
+	}
+}
+
+// EffectiveSummaryBasis is the reader-side basis: legacy rows (empty
+// basis) behave as user_stated (拍板 07-3, 旧行为不变).
+func EffectiveSummaryBasis(s ConversationSummary) string {
+	if b := NormalizeSummaryBasis(s.Basis); b != "" {
+		return b
+	}
+	return SummaryBasisUserStated
+}
+
+// SummaryBasisAuthority ranks basis trust for the supersedes gate (07-4)
+// and the read-time conflict ordering (09): user-asserted tiers outrank
+// evidence, which outranks the assistant's own inference. Legacy rows sit
+// at the user tier. The numeric order only supports ≥ comparisons:
+// user_stated / approved_decision may supersede anything; evidence may not
+// override a user rule (不用于覆盖用户规则); assistant_inferred may only
+// replace its own kind.
+func SummaryBasisAuthority(basis string) int {
+	switch NormalizeSummaryBasis(basis) {
+	case SummaryBasisUserStated, SummaryBasisApprovedDecision:
+		return 4
+	case SummaryBasisEvidence:
+		return 2
+	case SummaryBasisAssistantInferred:
+		return 1
+	default: // legacy ''
+		return 4
+	}
 }
 
 // marshalSegments serializes a slice of [start,end] seq pairs as JSON.
@@ -200,53 +317,13 @@ func (d *DBStore) SearchConversationSummariesFTS(
 		terms = []string{query}
 	}
 
-	clauses := make([]string, 0, len(terms))
-	args := make([]any, 0, len(terms)+4)
-	args = append(args, agentID)
-	placeholder := 2 // 1-based for pg
-	if d.dialect == "postgres" {
-		for _, t := range terms {
-			clauses = append(clauses,
-				fmt.Sprintf("(summary ILIKE '%%' || $%d || '%%' OR keywords::text ILIKE '%%' || $%d || '%%')", placeholder, placeholder))
-			args = append(args, t)
-			placeholder++
-		}
-		args = append(args, fetchLimit)
-		rows, err := d.db.QueryContext(ctx, `
-			SELECT `+summaryCols+`
-			FROM conversation_summaries
-			WHERE agent_id = $1
-			  AND superseded_by = 0
-			  AND (`+strings.Join(clauses, " OR ")+`)
-			ORDER BY created_at DESC
-			LIMIT $`+fmt.Sprint(placeholder), args...)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		candidates, err := scanConversationSummaries(rows)
-		if err != nil {
-			return nil, err
-		}
-		return reRankSummaries(candidates, query, limit), nil
-	}
-
-	// SQLite — ? placeholders
-	for _, t := range terms {
-		_ = placeholder
-		clauses = append(clauses,
-			"(summary LIKE ? OR keywords LIKE ?)")
-		args = append(args, "%"+t+"%", "%"+t+"%")
-	}
+	clause, args := d.summaryLikeClauses(agentID, terms)
 	args = append(args, fetchLimit)
-	rows, err := d.db.QueryContext(ctx, `
-		SELECT `+summaryCols+`
-		FROM conversation_summaries
-		WHERE agent_id = ?
-		  AND superseded_by = 0
-		  AND (`+strings.Join(clauses, " OR ")+`)
-		ORDER BY created_at DESC
-		LIMIT ?`, args...)
+	rows, err := d.db.QueryContext(ctx,
+		`SELECT `+summaryCols+`
+		 FROM conversation_summaries
+		 WHERE agent_id = `+d.ph(1)+` AND superseded_by = 0 AND `+clause+`
+		 ORDER BY created_at DESC LIMIT `+d.ph(len(args)), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -255,7 +332,96 @@ func (d *DBStore) SearchConversationSummariesFTS(
 	if err != nil {
 		return nil, err
 	}
+	// 05 读侧组装 (拍板 2026-12-31, 完整版): a query phrased in the OLD
+	// wording ("退费" / a rule's previous term) must still reach the
+	// active truth. Superseded rows are searched as a second, lifted
+	// candidate source: each match walks the superseded_by chain to its
+	// active head; the head — never the old row — joins the pool (marked
+	// MatchedViaSuperseded so the renderer can explain why it appeared).
+	// Active-only injection semantics stay intact.
+	if sup, serr := d.fetchSupersededCandidates(ctx, agentID, terms, fetchLimit); serr == nil && len(sup) > 0 {
+		candidates = AppendLiftedHeads(candidates, d.resolveSupersededHeads(ctx, agentID, sup))
+	}
 	return reRankSummaries(candidates, query, limit), nil
+}
+
+// summaryLikeClauses builds the OR'd term-match clause + args for the LIKE
+// pre-filter, agent id first (ph(1)). Shared by the active search and the
+// superseded-candidate search so the two queries can't drift apart.
+func (d *DBStore) summaryLikeClauses(agentID string, terms []string) (string, []any) {
+	args := []any{agentID}
+	parts := make([]string, 0, len(terms))
+	if d.dialect == "postgres" {
+		for _, t := range terms {
+			n := len(args) + 1
+			parts = append(parts, fmt.Sprintf("(summary ILIKE '%%' || $%d || '%%' OR keywords::text ILIKE '%%' || $%d || '%%')", n, n))
+			args = append(args, t)
+		}
+	} else {
+		for _, t := range terms {
+			parts = append(parts, "(summary LIKE ? OR keywords LIKE ?)")
+			args = append(args, "%"+t+"%", "%"+t+"%")
+		}
+	}
+	return "(" + strings.Join(parts, " OR ") + ")", args
+}
+
+// fetchSupersededCandidates returns SUPERSEDED summary rows matching the
+// same term clauses — the raw material for the 05 head-lift.
+func (d *DBStore) fetchSupersededCandidates(ctx context.Context, agentID string, terms []string, limit int) ([]ConversationSummary, error) {
+	clause, args := d.summaryLikeClauses(agentID, terms)
+	args = append(args, limit)
+	rows, err := d.db.QueryContext(ctx,
+		`SELECT `+summaryCols+`
+		 FROM conversation_summaries
+		 WHERE agent_id = `+d.ph(1)+` AND superseded_by != 0 AND `+clause+`
+		 ORDER BY created_at DESC LIMIT `+d.ph(len(args)), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanConversationSummaries(rows)
+}
+
+// resolveSupersededHeads walks superseded_by pointers to each matched old
+// row's ACTIVE head. Depth-capped (first-supersede-wins chains are linear);
+// a row whose chain is broken (head missing) is dropped rather than
+// resurfaced.
+func (d *DBStore) resolveSupersededHeads(ctx context.Context, agentID string, rows []ConversationSummary) []ConversationSummary {
+	cache := make(map[int64]ConversationSummary, len(rows))
+	pending := append([]ConversationSummary(nil), rows...)
+	var resolved []ConversationSummary
+	for depth := 0; depth < supersedeHistoryDepthCap && len(pending) > 0; depth++ {
+		var missing []int64
+		for _, cur := range pending {
+			if _, ok := cache[cur.SupersededBy]; !ok {
+				missing = append(missing, cur.SupersededBy)
+			}
+		}
+		if len(missing) > 0 {
+			got, err := d.GetConversationSummariesByIDs(ctx, missing)
+			if err != nil {
+				return nil
+			}
+			for _, r := range got {
+				cache[r.ID] = r
+			}
+		}
+		nextPending := pending[:0]
+		for _, cur := range pending {
+			next, ok := cache[cur.SupersededBy]
+			if !ok || next.AgentID != agentID {
+				continue // broken or cross-agent chain — never resurface the old row
+			}
+			if next.SupersededBy == 0 {
+				resolved = append(resolved, next)
+			} else {
+				nextPending = append(nextPending, next)
+			}
+		}
+		pending = nextPending
+	}
+	return resolved
 }
 
 // summaryCols is the single source of truth for the conversation_summaries
@@ -264,7 +430,7 @@ func (d *DBStore) SearchConversationSummariesFTS(
 // production (see TestSearchConversationSummariesFTSScanShape), so every
 // SELECT must build from this constant instead of hand-copying columns.
 const summaryCols = `id, agent_id, session_key,
-	summary, keywords, seq_start, seq_end, embedding_model, importance, access_count, access_time_sum, last_accessed_at, created_at, topic, segments, kind, superseded_by`
+	summary, keywords, seq_start, seq_end, embedding_model, importance, access_count, access_time_sum, last_accessed_at, created_at, topic, segments, kind, superseded_by, basis, updated_at`
 
 func scanConversationSummaries(rows *sql.Rows) ([]ConversationSummary, error) {
 	var out []ConversationSummary
@@ -276,11 +442,14 @@ func scanConversationSummaries(rows *sql.Rows) ([]ConversationSummary, error) {
 		var topic string
 		var segmentsJSON string
 		var kind string
+		var basis string
+		var updatedAt sql.NullTime
 		err := rows.Scan(
 			&s.ID, &s.AgentID, &s.SessionKey,
 			&s.Summary, &keywordsJSON, &s.SeqStart, &s.SeqEnd, &embModel,
 			&s.Importance, &s.AccessCount, &s.AccessTimeSum, &lastAccessed, &s.CreatedAt,
 			&topic, &segmentsJSON, &kind, &s.SupersededBy,
+			&basis, &updatedAt,
 		)
 		if err != nil {
 			return nil, err
@@ -289,12 +458,16 @@ func scanConversationSummaries(rows *sql.Rows) ([]ConversationSummary, error) {
 		if lastAccessed.Valid {
 			s.LastAccessedAt = lastAccessed.Time
 		}
+		if updatedAt.Valid {
+			s.UpdatedAt = updatedAt.Time
+		}
 		_ = json.Unmarshal([]byte(keywordsJSON), &s.Keywords)
 		if s.Keywords == nil {
 			s.Keywords = []string{}
 		}
 		s.Topic = topic
 		s.Kind = kind
+		s.Basis = basis
 		s.Segments = unmarshalSegments(segmentsJSON)
 		out = append(out, s)
 	}
@@ -309,11 +482,11 @@ func (d *DBStore) ListConversationSummariesByDateRange(ctx context.Context, agen
 	var rows *sql.Rows
 	var err error
 	if d.dialect == "postgres" {
-	rows, err = d.db.QueryContext(ctx,
-		`SELECT `+summaryCols+`
+		rows, err = d.db.QueryContext(ctx,
+			`SELECT `+summaryCols+`
 		 FROM conversation_summaries
 		 WHERE agent_id = $1 AND created_at >= $2 AND created_at < $3 ORDER BY created_at ASC`,
-		agentID, from, to)
+			agentID, from, to)
 	} else {
 		rows, err = d.db.QueryContext(ctx,
 			`SELECT `+summaryCols+`
@@ -357,17 +530,6 @@ func (d *DBStore) ListRecentSummariesForSupersede(ctx context.Context, agentID, 
 	}
 	defer rows.Close()
 	return scanConversationSummaries(rows)
-}
-
-// MarkSummarySuperseded flags oldID as replaced by newID (same agent).
-// Only the first supersede wins (superseded_by = 0 guard) — a memory
-// already replaced is not re-pointed at a later successor; the chain
-// resolves through the newest active row.
-func (d *DBStore) MarkSummarySuperseded(ctx context.Context, agentID string, oldID, newID int64) error {
-	_, err := d.db.ExecContext(ctx, fmt.Sprintf(`UPDATE conversation_summaries SET superseded_by = %s
-		WHERE id = %s AND agent_id = %s AND superseded_by = 0`,
-		d.ph(1), d.ph(2), d.ph(3)), newID, oldID, agentID)
-	return err
 }
 
 // MemoryConsolidationCfg tunes the deterministic memory-consolidation
@@ -818,19 +980,26 @@ func reRankSummaries(summaries []ConversationSummary, query string, topK int) []
 			imp = 3
 		}
 
-		// recency: in-batch min-max of mean recall time (newest=1, oldest=0).
-		recency := 1.0
-		if maxT.After(minT) {
-			recency = float64(refTimes[i].Sub(minT)) / float64(maxT.Sub(minT))
-		}
-
-		// baseScore + token overlap + importance, scaled by recency and a
-		// reinforcement multiplier from access_count. Saturation (log1p)
-		// caps the gain so a frequently-recalled summary can't dominate
-		// unboundedly — anti-enrichment (scheme A).
+		// Time semantics (09, 拍板 2026-12-31): episodic rows age-decay so
+		// one-off events fade; durable rows are NOT demoted by age (只在
+		// 冲突时比新鲜度) — their score is recency-blind here and only
+		// competes on freshness through the conflict pass below. The
+		// batch min-max recall-recency also only applies to episodic: a
+		// durable memory recalled long ago must not sink under a fresh
+		// episodic hit just because time passed.
 		base := 0.5 + overlap + float64(imp)*importanceWeight
 		reinforcement := 1.0 + math.Log1p(float64(s.AccessCount))*accessWeight
-		finalScore := base * recency * reinforcement
+		var finalScore float64
+		if normalizeSummaryKind(s.Kind) == "durable" {
+			finalScore = base * reinforcement
+		} else {
+			// recency: in-batch min-max of mean recall time (newest=1, oldest=0).
+			recency := 1.0
+			if maxT.After(minT) {
+				recency = float64(refTimes[i].Sub(minT)) / float64(maxT.Sub(minT))
+			}
+			finalScore = base * recency * reinforcement * recencyWeightSummary(s.CreatedAt)
+		}
 
 		ranked = append(ranked, scored{idx: i, score: finalScore})
 	}
@@ -843,7 +1012,122 @@ func reRankSummaries(summaries []ConversationSummary, query string, topK int) []
 	for i := 0; i < len(ranked) && i < topK; i++ {
 		out = append(out, summaries[ranked[i].idx])
 	}
-	return out
+	return ApplyConflictDemotion(out)
+}
+
+// ApplyConflictDemotion is the read-time conflict pass (09, 拍板
+// 2026-12-31): within a batch of active summaries, entries talking about
+// the same topic (shared topic token or ≥2 shared keywords) are ordered by
+// (basis authority, updated_at) and annotated:
+//   - the older ones get ConflictDemoted=true + a "（可能为旧版本…）" note —
+//     they stay in the batch (读时不改库、不擅自删条) but rank/no longer
+//     earn reinforcement;
+//   - two user-tier entries whose times cannot be ordered (same updated
+//     day / zero times) BOTH stay with a mutual conflict note — 不擅自藏
+//     一条, the user settles it in conversation.
+//
+// Pure function on the batch: no DB writes; superseded rows never reach
+// here (filtered in SQL). Idempotent — notes are recomputed from scratch.
+func ApplyConflictDemotion(summaries []ConversationSummary) []ConversationSummary {
+	// Verdicts are recomputed from scratch: rows can arrive already
+	// annotated from an earlier pass over a smaller batch (the FTS top-K
+	// inside reRankSummaries), and a stale ConflictDemoted would silently
+	// exclude the row from reinforcement once its conflict partner leaves
+	// the batch.
+	for i := range summaries {
+		summaries[i].ConflictNote = ""
+		summaries[i].ConflictDemoted = false
+	}
+	if len(summaries) < 2 {
+		return summaries
+	}
+	n := len(summaries)
+	parent := make([]int, n)
+	for i := range parent {
+		parent[i] = i
+	}
+	var find func(int) int
+	find = func(x int) int {
+		for parent[x] != x {
+			parent[x] = parent[parent[x]]
+			x = parent[x]
+		}
+		return x
+	}
+	union := func(a, b int) {
+		ra, rb := find(a), find(b)
+		if ra != rb {
+			parent[ra] = rb
+		}
+	}
+
+	tokCache := make([]struct {
+		topic map[string]bool
+		kw    map[string]bool
+	}, n)
+	for i, s := range summaries {
+		tokCache[i].topic = tokenizeSummarySet(s.Topic)
+		tokCache[i].kw = tokenizeSummarySet(strings.Join(s.Keywords, " "))
+	}
+	for i := 0; i < n; i++ {
+		for j := i + 1; j < n; j++ {
+			if find(i) == find(j) {
+				continue
+			}
+			if intersectCountSummary(tokCache[i].topic, tokCache[j].topic) >= 1 ||
+				intersectCountSummary(tokCache[i].kw, tokCache[j].kw) >= 2 {
+				union(i, j)
+			}
+		}
+	}
+
+	groups := map[int][]int{}
+	for i := range summaries {
+		r := find(i)
+		groups[r] = append(groups[r], i)
+	}
+
+	for _, members := range groups {
+		if len(members) < 2 {
+			continue
+		}
+		// Order by (authority, updated_at fallback created_at, id) — the
+		// 09 ordering key. Newest id breaks exact ties deterministically.
+		sort.Slice(members, func(a, b int) bool {
+			sa, sb := summaries[members[a]], summaries[members[b]]
+			aa, ab := SummaryBasisAuthority(sa.Basis), SummaryBasisAuthority(sb.Basis)
+			if aa != ab {
+				return aa > ab
+			}
+			ta, tb := sa.EffectiveTime(), sb.EffectiveTime()
+			if !ta.Equal(tb) {
+				return ta.After(tb)
+			}
+			return sa.ID > sb.ID
+		})
+		top := members[0]
+		topTime := summaries[top].EffectiveTime()
+		userTier := func(idx int) bool { return SummaryBasisAuthority(summaries[idx].Basis) >= 4 }
+		sameDay := func(a, b time.Time) bool {
+			y1, m1, d1 := a.Date()
+			y2, m2, d2 := b.Date()
+			return y1 == y2 && m1 == m2 && d1 == d2
+		}
+		for _, idx := range members[1:] {
+			s := &summaries[idx]
+			if userTier(top) && userTier(idx) && sameDay(topTime, summaries[idx].EffectiveTime()) {
+				// Both user-stated and time-unordered: keep both, flag the
+				// conflict instead of hiding one.
+				note := "（可能与「" + summaries[top].Topic + "」冲突，请向用户确认）"
+				summaries[top].ConflictNote = note
+				s.ConflictNote = note
+				continue
+			}
+			s.ConflictDemoted = true
+			s.ConflictNote = "（可能为旧版本，更新于 " + summaries[idx].EffectiveTime().Format("2006-01-02") + "）"
+		}
+	}
+	return summaries
 }
 
 // ── Vector CRUD (vec0 / pgvector) ───────────────────────────────────
@@ -1288,7 +1572,7 @@ func (d *DBStore) ListConversationSummariesNeedingVector(ctx context.Context, mo
 	default:
 		rows, err = d.db.QueryContext(ctx,
 			`SELECT s.id, s.agent_id, s.session_key,
-			        s.summary, s.keywords, s.seq_start, s.seq_end, s.embedding_model, s.importance, s.access_count, s.access_time_sum, s.last_accessed_at, s.created_at, s.topic, s.segments, s.kind, s.superseded_by
+			        s.summary, s.keywords, s.seq_start, s.seq_end, s.embedding_model, s.importance, s.access_count, s.access_time_sum, s.last_accessed_at, s.created_at, s.topic, s.segments, s.kind, s.superseded_by, s.basis, s.updated_at
 			 FROM conversation_summaries s
 			 LEFT JOIN conversation_summaries_vec v ON v.summary_id = s.id
 			 WHERE v.summary_id IS NULL OR (? != '' AND (s.embedding_model IS NULL OR s.embedding_model != ?))

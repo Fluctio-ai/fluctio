@@ -214,3 +214,55 @@ func TestGoldenRoundTrip(t *testing.T) {
 		t.Error("stale schema accepted")
 	}
 }
+
+// TestRunRuleRegression pins the 13 旧规则回归率 baseline (lexical mode —
+// deterministic, no embedder): every non-control scenario must surface the
+// NEW summary, never the superseded old row, and never a stale old value;
+// the SupersedeMiss negative control MUST trip OldResurfaced+StaleValue —
+// a clean control proves the metrics are decoration.
+func TestRunRuleRegression(t *testing.T) {
+	rep, err := RunRuleRegression(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("regress: %v", err)
+	}
+	wantScenarios := len(BaseRuleScenarios()) + len(StressRuleScenarios())
+	if len(rep.Scenarios) != wantScenarios {
+		t.Fatalf("scenarios = %d, want %d", len(rep.Scenarios), wantScenarios)
+	}
+	if len(rep.Limits) == 0 {
+		t.Fatalf("report must disclose its test limits")
+	}
+	if rep.FactHitRate != 1.0 {
+		t.Fatalf("FactHitRate = %.2f, want 1.0 (the 06A fact lane must return the current scalar for every fresh-chat query)", rep.FactHitRate)
+	}
+	if rep.NewHitRate != 1.0 {
+		t.Fatalf("NewHitRate = %.2f, want 1.0 (every scenario's fresh-chat query must surface the new rule)", rep.NewHitRate)
+	}
+	if rep.OldResurfacedRate != 0 || rep.StaleValueRate != 0 {
+		t.Fatalf("regression rates must be 0 on the healthy fixture: resurfaced=%.2f stale=%.2f",
+			rep.OldResurfacedRate, rep.StaleValueRate)
+	}
+	for _, r := range rep.Scenarios {
+		if r.Err != "" {
+			t.Fatalf("%s errored: %s", r.Scenario.ID, r.Err)
+		}
+		if !r.Scenario.SupersedeMiss && !r.NewHit {
+			t.Fatalf("%s: new summary not surfaced: %v", r.Scenario.ID, r.SurfacedIDs)
+		}
+		if !r.Scenario.SupersedeMiss && r.OldResurfaced {
+			t.Fatalf("%s: superseded old row resurfaced: %v", r.Scenario.ID, r.SurfacedIDs)
+		}
+	}
+	var control *RuleResult
+	for i := range rep.Scenarios {
+		if rep.Scenarios[i].Scenario.SupersedeMiss {
+			control = &rep.Scenarios[i]
+		}
+	}
+	if control == nil {
+		t.Fatalf("negative control missing from the report")
+	}
+	if !control.OldResurfaced || !control.StaleValue {
+		t.Fatalf("negative control must trip OldResurfaced+StaleValue, got %+v — the metrics are broken", control)
+	}
+}

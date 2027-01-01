@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/fluctio-ai/fluctio/internal/auth"
@@ -89,6 +90,47 @@ func (s *Server) handleDiagReportGenerate(w http.ResponseWriter, r *http.Request
 	jsonResponse(w, http.StatusOK, map[string]any{
 		"path": path,
 		"name": filepath.Base(path),
+	})
+}
+
+// handleDiagCacheMetrics serves the C6 panel numbers (拍板 2026-12-31):
+// cache_hit_ratio (cache_read / used) and avg cache_creation (the per-call
+// prefix-write volume — what each prefix break costs) aggregated over the
+// window, optionally scoped to one agent. GET /api/diag/cache-metrics.
+func (s *Server) handleDiagCacheMetrics(w http.ResponseWriter, r *http.Request) {
+	ident, ok := auth.FromContext(r.Context())
+	if !ok {
+		jsonResponse(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+		return
+	}
+	days := 3
+	if d := r.URL.Query().Get("days"); d != "" {
+		if n, err := strconv.Atoi(d); err == nil && n > 0 && n <= 30 {
+			days = n
+		}
+	}
+	agentID := r.URL.Query().Get("agentId")
+	if agentID != "" && !ident.CanAccessAgent(agentID) {
+		jsonResponse(w, http.StatusForbidden, map[string]any{"error": "forbidden: agent not in caller's agent ACL"})
+		return
+	}
+	db, ok := s.dataStore.(*store.DBStore)
+	if !ok || db == nil {
+		jsonResponse(w, http.StatusServiceUnavailable,
+			map[string]any{"error": "requires sqlite store"})
+		return
+	}
+	m, err := db.AggregateLLMCallDiagCache(r.Context(), agentID,
+		time.Now().Add(-time.Duration(days)*24*time.Hour))
+	if err != nil {
+		jsonResponse(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	jsonResponse(w, http.StatusOK, map[string]any{
+		"days":             days,
+		"calls":            m.Calls,
+		"cacheHitRatio":    m.CacheHitRatio(),
+		"avgCacheCreation": m.AvgCacheCreation(),
 	})
 }
 

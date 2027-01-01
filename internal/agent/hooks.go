@@ -94,6 +94,11 @@ type HookContext struct {
 	// explicit keyword still recalls.
 	ChatOnly bool
 
+	// SessionKey is the persistent session key of the in-flight turn.
+	// The KB auto-recall hook keys its per-session cross-turn injection
+	// reuse state (C2) on it; empty collapses sessions (tests).
+	SessionKey string
+
 	// KB auto-query hook outputs (consumed by the agent loop).
 	// SkipLLM: the hook precomputed a response — skip the LLM call and
 	// emit PrebuiltContent directly.

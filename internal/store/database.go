@@ -158,6 +158,15 @@ func (d *DBStore) Migrate(ctx context.Context) error {
 	if err := d.migrateSessionMessagesAddOrigin(ctx); err != nil {
 		return fmt.Errorf("migrate session_messages.origin: %w", err)
 	}
+	if err := d.migrateLLMCallDiagAddCache(ctx); err != nil {
+		return fmt.Errorf("migrate llm_call_diag cache tokens: %w", err)
+	}
+	if err := d.migrateSupersedeEvents(ctx); err != nil {
+		return fmt.Errorf("migrate conversation_supersede_events: %w", err)
+	}
+	if err := d.migrateAgentFacts(ctx); err != nil {
+		return fmt.Errorf("migrate agent_facts: %w", err)
+	}
 	if err := d.migrateSessionMessagesLLMVisible(ctx); err != nil {
 		return fmt.Errorf("migrate session_messages.llm_visible: %w", err)
 	}
@@ -220,6 +229,12 @@ func (d *DBStore) Migrate(ctx context.Context) error {
 	}
 	if err := d.migrateConversationSummariesLifecycle(ctx); err != nil {
 		return fmt.Errorf("migrate conversation_summaries lifecycle columns: %w", err)
+	}
+	if err := d.migrateConversationSummariesSupersededIndex(ctx); err != nil {
+		return fmt.Errorf("migrate conversation_summaries superseded index: %w", err)
+	}
+	if err := d.migrateConversationSummariesTrustBasis(ctx); err != nil {
+		return fmt.Errorf("migrate conversation_summaries basis/updated_at: %w", err)
 	}
 	if err := d.migrateKBWiki(ctx); err != nil {
 		return fmt.Errorf("migrate kb/wiki tables: %w", err)
@@ -949,6 +964,28 @@ func (d *DBStore) migrateSessionMessagesAddOrigin(ctx context.Context) error {
 	if _, err := d.db.ExecContext(ctx,
 		`ALTER TABLE session_messages ADD COLUMN origin TEXT NOT NULL DEFAULT ''`); err != nil {
 		return fmt.Errorf("add column: %w", err)
+	}
+	return nil
+}
+
+// migrateLLMCallDiagAddCache retrofits the prompt-cache token columns onto
+// legacy llm_call_diag tables (C6 observability, 拍板 2026-12-31): the
+// cache-hit ratio cache_read/used and the per-call cache write volume are
+// the metrics the cache-rescue work is judged by. Defaults 0 backfill
+// pre-feature rows. Idempotent.
+func (d *DBStore) migrateLLMCallDiagAddCache(ctx context.Context) error {
+	for _, col := range []string{"cache_read_tokens", "cache_creation_tokens"} {
+		has, err := d.tableHasColumn(ctx, "llm_call_diag", col)
+		if err != nil {
+			return err
+		}
+		if has {
+			continue
+		}
+		if _, err := d.db.ExecContext(ctx,
+			fmt.Sprintf(`ALTER TABLE llm_call_diag ADD COLUMN %s BIGINT NOT NULL DEFAULT 0`, col)); err != nil {
+			return fmt.Errorf("add column %s: %w", col, err)
+		}
 	}
 	return nil
 }
@@ -3327,6 +3364,8 @@ func (d *DBStore) migrationSQL() []string {
 			has_image INTEGER NOT NULL DEFAULT 0,
 			input_tokens BIGINT NOT NULL DEFAULT 0,
 			output_tokens BIGINT NOT NULL DEFAULT 0,
+			cache_read_tokens BIGINT NOT NULL DEFAULT 0,
+			cache_creation_tokens BIGINT NOT NULL DEFAULT 0,
 			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_llm_call_diag_created ON llm_call_diag (created_at)`,
@@ -4809,6 +4848,11 @@ type LLMCallDiag struct {
 	HasImage        bool
 	InputTokens     int
 	OutputTokens    int
+	// Prompt-cache accounting (C6): cache_hit_ratio = CacheReadTokens /
+	// (Input+CacheRead+CacheCreation) is the metric the cache-rescue work
+	// is judged by; CacheCreationTokens is what a prefix break costs.
+	CacheReadTokens     int
+	CacheCreationTokens int
 }
 
 // RecordLLMCallDiag appends one diagnostic row. Callers treat the error as
@@ -4822,15 +4866,67 @@ func (d *DBStore) RecordLLMCallDiag(ctx context.Context, rec LLMCallDiag) error 
 		fmt.Sprintf(`INSERT INTO llm_call_diag
 			(agent_id, session_key, provider, model, status, http_status,
 			 error_msg, duration_ms, tool_call_count, response_chars,
-			 request_msg_count, has_image, input_tokens, output_tokens)
-			VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)`,
+			 request_msg_count, has_image, input_tokens, output_tokens,
+			 cache_read_tokens, cache_creation_tokens)
+			VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)`,
 			d.ph(1), d.ph(2), d.ph(3), d.ph(4), d.ph(5), d.ph(6),
 			d.ph(7), d.ph(8), d.ph(9), d.ph(10), d.ph(11), d.ph(12),
-			d.ph(13), d.ph(14)),
+			d.ph(13), d.ph(14), d.ph(15), d.ph(16)),
 		rec.AgentID, rec.SessionKey, rec.Provider, rec.Model, rec.Status, rec.HTTPStatus,
 		rec.ErrorMsg, rec.DurationMs, rec.ToolCallCount, rec.ResponseChars,
-		rec.RequestMsgCount, hasImage, rec.InputTokens, rec.OutputTokens)
+		rec.RequestMsgCount, hasImage, rec.InputTokens, rec.OutputTokens,
+		rec.CacheReadTokens, rec.CacheCreationTokens)
 	return err
+}
+
+// CacheMetrics aggregates the prompt-cache columns of llm_call_diag over a
+// window (C6 panel, 拍板 2026-12-31). Only rows that report usage count —
+// usage-less providers contribute nothing to the ratio by definition.
+type CacheMetrics struct {
+	Calls          int   `json:"calls"`          // rows with reported usage
+	UsedTotal      int64 `json:"usedTotal"`      // SUM(input + cache_read + cache_creation)
+	CacheReadTotal int64 `json:"cacheReadTotal"` // SUM(cache_read) — the cache-hit numerator
+	CreationTotal  int64 `json:"cacheCreationTotal"`
+}
+
+// CacheHitRatio is read / used; 0 when no usage was recorded.
+func (m CacheMetrics) CacheHitRatio() float64 {
+	if m.UsedTotal <= 0 {
+		return 0
+	}
+	return float64(m.CacheReadTotal) / float64(m.UsedTotal)
+}
+
+// AvgCacheCreation is the per-call prefix-write volume — what every prefix
+// break costs, averaged over the window. 0 when no usage was recorded.
+func (m CacheMetrics) AvgCacheCreation() float64 {
+	if m.Calls <= 0 {
+		return 0
+	}
+	return float64(m.CreationTotal) / float64(m.Calls)
+}
+
+// AggregateLLMCallDiagCache sums the cache columns over the window
+// (created_at >= since), optionally scoped to one agent ("" = all agents).
+func (d *DBStore) AggregateLLMCallDiagCache(ctx context.Context, agentID string, since time.Time) (CacheMetrics, error) {
+	sinceStr := since.UTC().Format("2006-01-02 15:04:05")
+	where := `WHERE created_at >= ` + d.ph(1) +
+		` AND (input_tokens > 0 OR cache_read_tokens > 0 OR cache_creation_tokens > 0)`
+	args := []any{sinceStr}
+	if agentID != "" {
+		where += ` AND agent_id = ` + d.ph(2)
+		args = append(args, agentID)
+	}
+	var m CacheMetrics
+	err := d.db.QueryRowContext(ctx,
+		`SELECT COUNT(*), COALESCE(SUM(input_tokens + cache_read_tokens + cache_creation_tokens), 0),
+		        COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_creation_tokens), 0)
+		 FROM llm_call_diag `+where, args...).
+		Scan(&m.Calls, &m.UsedTotal, &m.CacheReadTotal, &m.CreationTotal)
+	if err == sql.ErrNoRows {
+		return m, nil
+	}
+	return m, err
 }
 
 // PruneLLMCallDiag deletes llm_call_diag rows older than before, in bounded
@@ -4874,22 +4970,24 @@ func (d *DBStore) PruneLLMCallDiag(ctx context.Context, before time.Time, batchS
 // CreatedAt vs the write-only LLMCallDiag). Returned by ListLLMCallDiagBySession
 // for the failure-attribution diagnostic.
 type LLMCallDiagRow struct {
-	ID              int64
-	AgentID         string
-	SessionKey      string
-	Provider        string
-	Model           string
-	Status          string
-	HTTPStatus      int
-	ErrorMsg        string
-	DurationMs      int64
-	ToolCallCount   int
-	ResponseChars   int
-	RequestMsgCount int
-	HasImage        bool
-	InputTokens     int
-	OutputTokens    int
-	CreatedAt       time.Time
+	ID                  int64
+	AgentID             string
+	SessionKey          string
+	Provider            string
+	Model               string
+	Status              string
+	HTTPStatus          int
+	ErrorMsg            string
+	DurationMs          int64
+	ToolCallCount       int
+	ResponseChars       int
+	RequestMsgCount     int
+	HasImage            bool
+	InputTokens         int
+	OutputTokens        int
+	CacheReadTokens     int
+	CacheCreationTokens int
+	CreatedAt           time.Time
 }
 
 // llmCallDiagCols is the shared SELECT list for the llm_call_diag readers
@@ -4897,7 +4995,8 @@ type LLMCallDiagRow struct {
 // discipline as cronSelectCols).
 const llmCallDiagCols = `id, agent_id, session_key, provider, model, status,
 	http_status, error_msg, duration_ms, tool_call_count, response_chars,
-	request_msg_count, has_image, input_tokens, output_tokens, created_at`
+	request_msg_count, has_image, input_tokens, output_tokens,
+	cache_read_tokens, cache_creation_tokens, created_at`
 
 // queryLLMCallDiag runs one llm_call_diag SELECT (llmCallDiagCols) and scans
 // the rows; the caller owns the WHERE/ORDER/LIMIT tail.
@@ -4914,7 +5013,7 @@ func (d *DBStore) queryLLMCallDiag(ctx context.Context, q string, args ...any) (
 		if err := rows.Scan(&r.ID, &r.AgentID, &r.SessionKey, &r.Provider, &r.Model,
 			&r.Status, &r.HTTPStatus, &r.ErrorMsg, &r.DurationMs, &r.ToolCallCount,
 			&r.ResponseChars, &r.RequestMsgCount, &hasImg, &r.InputTokens, &r.OutputTokens,
-			&r.CreatedAt); err != nil {
+			&r.CacheReadTokens, &r.CacheCreationTokens, &r.CreatedAt); err != nil {
 			return nil, err
 		}
 		r.HasImage = hasImg != 0
@@ -7222,6 +7321,62 @@ func (d *DBStore) migrateConversationSummariesLifecycle(ctx context.Context) err
 	return nil
 }
 
+// migrateConversationSummariesTrustBasis adds the trust/authority and
+// time-semantics columns (07/08, 拍板 2026-12-31):
+//   - basis: who asserted the content — "user_stated" / "approved_decision"
+//     / "assistant_inferred" / "evidence". Empty default = legacy row, which
+//     every reader treats as user_stated (旧行为不变).
+//   - updated_at: refreshed on every incremental rewrite (upsert); legacy
+//     rows backfill from created_at so display never shows a zero time.
+//
+// Idempotent via tableHasColumn, same pattern as Lifecycle.
+func (d *DBStore) migrateConversationSummariesTrustBasis(ctx context.Context) error {
+	hasTable, err := d.tableExists(ctx, "conversation_summaries")
+	if err != nil {
+		return err
+	}
+	if !hasTable {
+		return nil
+	}
+	if has, err := d.tableHasColumn(ctx, "conversation_summaries", "basis"); err != nil {
+		return err
+	} else if !has {
+		if _, err := d.db.ExecContext(ctx,
+			`ALTER TABLE conversation_summaries ADD COLUMN basis TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add column basis: %w", err)
+		}
+	}
+	if has, err := d.tableHasColumn(ctx, "conversation_summaries", "updated_at"); err != nil {
+		return err
+	} else if !has {
+		if _, err := d.db.ExecContext(ctx,
+			`ALTER TABLE conversation_summaries ADD COLUMN updated_at TIMESTAMP`); err != nil {
+			return fmt.Errorf("add column updated_at: %w", err)
+		}
+		if _, err := d.db.ExecContext(ctx,
+			`UPDATE conversation_summaries SET updated_at = created_at WHERE updated_at IS NULL`); err != nil {
+			return fmt.Errorf("backfill updated_at: %w", err)
+		}
+	}
+	return nil
+}
+
+// migrateConversationSummariesSupersededIndex adds the partial index the 05
+// head-lift's superseded-candidate search needs: every recall runs that
+// second LIKE search, and without the index it walked the agent's whole
+// summary set (LIKE '%x%' can't use an index). (agent_id, created_at)
+// restricted to superseded rows also serves the query's ORDER BY, so the
+// planner prefers it over the session-key index. Idempotent; runs after
+// Lifecycle so superseded_by exists on pre-05 databases too.
+func (d *DBStore) migrateConversationSummariesSupersededIndex(ctx context.Context) error {
+	if _, err := d.db.ExecContext(ctx,
+		`CREATE INDEX IF NOT EXISTS idx_conv_summ_superseded
+		 ON conversation_summaries(agent_id, created_at) WHERE superseded_by != 0`); err != nil {
+		return fmt.Errorf("create idx_conv_summ_superseded: %w", err)
+	}
+	return nil
+}
+
 func (d *DBStore) migrateSessionsAddLastSummarizedSeq(ctx context.Context) error {
 	has, err := d.tableHasColumn(ctx, "sessions", "last_summarized_seq")
 	if err != nil {
@@ -7317,6 +7472,21 @@ func (d *DBStore) SetSessionLastSummarizedSeq(ctx context.Context, agentID, sess
 		`UPDATE sessions SET last_summarized_seq=? WHERE agent_id=? AND session_key=?`,
 		seq, agentID, sessionKey)
 	return err
+}
+
+// SessionSummaryState reads just the two scalars the lazy-refresh check
+// needs: how far the summary progressed and when the session was last
+// touched. GetSession loads and JSON-parses the entire messages column for
+// the same check — on every turn. Zero values when the row is missing.
+func (d *DBStore) SessionSummaryState(ctx context.Context, agentID, sessionKey string) (lastSummarizedSeq int, updatedAt time.Time, err error) {
+	err = d.db.QueryRowContext(ctx,
+		fmt.Sprintf(`SELECT last_summarized_seq, updated_at FROM sessions WHERE agent_id = %s AND session_key = %s`,
+			d.ph(1), d.ph(2)),
+		agentID, sessionKey).Scan(&lastSummarizedSeq, &updatedAt)
+	if err == sql.ErrNoRows {
+		return 0, time.Time{}, nil
+	}
+	return lastSummarizedSeq, updatedAt, err
 }
 
 // ListIdleSessions returns summary-sweep candidates: quiet (updated_at

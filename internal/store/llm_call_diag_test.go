@@ -116,6 +116,7 @@ func TestListLLMCallDiagBySession(t *testing.T) {
 		Status: "error", HTTPStatus: 503, ErrorMsg: "busy",
 		DurationMs: 500, ToolCallCount: 1, ResponseChars: 0,
 		RequestMsgCount: 3, InputTokens: 10, OutputTokens: 5,
+		CacheReadTokens: 40, CacheCreationTokens: 30,
 	}); err != nil {
 		t.Fatalf("Record: %v", err)
 	}
@@ -139,6 +140,14 @@ func TestListLLMCallDiagBySession(t *testing.T) {
 		r.DurationMs != 500 || r.ToolCallCount != 1 || r.RequestMsgCount != 3 ||
 		r.InputTokens != 10 || r.OutputTokens != 5 {
 		t.Errorf("fields mismatch: %+v", r)
+	}
+	// C6 (拍板 2026-12-31): the cache columns back the cache_hit_ratio panel
+	// metric — used = 10+40+30 = 80, cached = 40, ratio 0.5.
+	if r.CacheReadTokens != 40 || r.CacheCreationTokens != 30 {
+		t.Errorf("cache tokens round-trip: read=%d creation=%d, want 40/30", r.CacheReadTokens, r.CacheCreationTokens)
+	}
+	if used := r.InputTokens + r.CacheReadTokens + r.CacheCreationTokens; used != 80 || r.CacheReadTokens*2 != used {
+		t.Errorf("cache_hit_ratio inputs wrong: used=%d cached=%d, want used=80 cached=used/2", used, r.CacheReadTokens)
 	}
 	if r.CreatedAt.IsZero() {
 		t.Errorf("CreatedAt not populated")
@@ -212,5 +221,60 @@ func TestListRecoverableCallFailures(t *testing.T) {
 	}
 	if len(walked) != 2 || walked[0] != "s1" || walked[1] != "s3" {
 		t.Errorf("keyset walk = %v, want [s1 s3] oldest-first", walked)
+	}
+}
+
+// TestAggregateLLMCallDiagCache pins the C6 panel aggregation (拍板
+// 2026-12-31): only usage-reporting rows count; the ratio inputs are
+// SUM(input+cache_read+cache_creation) and SUM(cache_read); the agent
+// filter scopes the window; usage-less rows contribute nothing.
+func TestAggregateLLMCallDiagCache(t *testing.T) {
+	db := openTestDB(t)
+	defer db.Close()
+	ctx := context.Background()
+
+	seed := []LLMCallDiag{
+		{AgentID: "a1", SessionKey: "s1", Status: "ok", InputTokens: 100, CacheReadTokens: 100, CacheCreationTokens: 50},
+		{AgentID: "a1", SessionKey: "s2", Status: "ok", InputTokens: 0, CacheReadTokens: 40, CacheCreationTokens: 10},
+		{AgentID: "a1", SessionKey: "s3", Status: "error"}, // usage-less: excluded
+		{AgentID: "a2", SessionKey: "s4", Status: "ok", InputTokens: 10}, // other agent
+	}
+	for i := range seed {
+		if err := db.RecordLLMCallDiag(ctx, seed[i]); err != nil {
+			t.Fatalf("record %d: %v", i, err)
+		}
+	}
+
+	m, err := db.AggregateLLMCallDiagCache(ctx, "a1", time.Now().Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("aggregate: %v", err)
+	}
+	if m.Calls != 2 {
+		t.Fatalf("calls = %d, want 2 (usage-less rows excluded)", m.Calls)
+	}
+	// a1 rows: used = (100+100+50) + (0+40+10) = 300; read = 140; creation = 60.
+	if m.UsedTotal != 300 || m.CacheReadTotal != 140 || m.CreationTotal != 60 {
+		t.Fatalf("sums = %+v, want used=300 read=140 creation=60", m)
+	}
+	if r := m.CacheHitRatio(); r < 0.4666 || r > 0.4667 {
+		t.Fatalf("cache_hit_ratio = %v, want 140/300", r)
+	}
+	if c := m.AvgCacheCreation(); c != 30 {
+		t.Fatalf("avgCacheCreation = %v, want 60/2=30", c)
+	}
+
+	// Agent scoping.
+	m2, err := db.AggregateLLMCallDiagCache(ctx, "a2", time.Now().Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("aggregate a2: %v", err)
+	}
+	if m2.Calls != 1 || m2.UsedTotal != 10 {
+		t.Fatalf("a2 scope = %+v, want 1 call used=10", m2)
+	}
+
+	// Empty window → zero metrics, not an error.
+	m3, err := db.AggregateLLMCallDiagCache(ctx, "", time.Now().Add(time.Hour))
+	if err != nil || m3.Calls != 0 || m3.CacheHitRatio() != 0 {
+		t.Fatalf("empty window = %+v err=%v, want zero metrics", m3, err)
 	}
 }

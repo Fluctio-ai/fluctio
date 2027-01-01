@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/fluctio-ai/fluctio/internal/embedding"
+	"github.com/fluctio-ai/fluctio/internal/memtrust"
 	"github.com/fluctio-ai/fluctio/internal/store"
 )
 
@@ -80,6 +81,9 @@ type FTSSearcher interface {
 
 // VectorSearcher is the subset of *store.DBStore needed for vector recall.
 type VectorSearcher interface {
+	// GetActiveSummariesWithHeads returns active rows and resolves any
+	// superseded vector hits to their active heads in one shared read path.
+	GetActiveSummariesWithHeads(ctx context.Context, agentID string, ids []int64) ([]store.ConversationSummary, error)
 	SearchConversationSummariesVector(ctx context.Context, embedding []float32, limit int) ([]int64, error)
 	SearchConversationSummariesVectorScored(ctx context.Context, embedding []float32, limit int) ([]store.VecSummaryHit, error)
 	GetConversationSummariesByIDs(ctx context.Context, ids []int64) ([]store.ConversationSummary, error)
@@ -96,6 +100,11 @@ type Reranker interface {
 type memorySearchArgs struct {
 	Query string `json:"query"`
 	Limit int    `json:"limit,omitempty"` // default 10, clamped to memorySearchMaxLimit
+	// IncludeHistory (05, 拍板 2026-12-31 完整版): append the supersede
+	// timeline of each hit — the superseded versions with their own
+	// updated dates and the recorded reasons. For "之前是多少 / 原来 /
+	// 变化过程" questions; active-only recall never shows them.
+	IncludeHistory bool `json:"include_history,omitempty"`
 }
 
 // memorySearchMaxLimit is the hard cap on how many summaries one
@@ -103,9 +112,11 @@ type memorySearchArgs struct {
 // need; 15 floods the context with borderline-relevant session digests.
 const memorySearchMaxLimit = 10
 
-// memoryBudgetNote is appended to all three memory-tool descriptions so
-// the per-turn call budget stays single-sourced.
-const memoryBudgetNote = "Memory tools (memory_search / memory_fetch / fetch_messages) share a combined 3-call-per-turn budget."
+// memoryBudgetNote is appended to all three memory-tool descriptions.
+// 03b 审计 #6: the old wording claimed an enforced "combined 3-call-per-turn
+// budget" that no code implements — a documented-but-false contract. It
+// now states the actual expectation (be frugal) instead of a fake limit.
+const memoryBudgetNote = "Use the memory tools (memory_search / memory_fetch / fetch_messages) sparingly per turn — usually one search plus at most a couple of follow-up fetches; avoid re-searching for content already in the conversation."
 
 type searchResult struct {
 	File      string  `json:"file"`
@@ -139,6 +150,17 @@ type SummarySearcher interface {
 	// MarkRecallEventsConsumed flags recall ids as consumed (adoption
 	// signal) when a later fetch follows the surfaced pointer.
 	MarkRecallEventsConsumed(ctx context.Context, recallIDs []string) error
+	// CountSupersedeHistory batch-counts old versions for the default
+	// hint lines; ListSupersedeHistory loads full snapshots only when
+	// include_history explicitly requests a timeline.
+	CountSupersedeHistory(ctx context.Context, agentID string, activeIDs []int64, limit int) (map[int64]int, error)
+	// ListSupersedeHistory walks the supersede chain of an active summary
+	// and returns the supersede events (old-version snapshots + reasons),
+	// oldest first (05 读侧组装).
+	ListSupersedeHistory(ctx context.Context, agentID string, activeID int64, limit int) ([]store.SupersedeEvent, error)
+	// ListFactsForQuery is the 06A deterministic fact lane: current-value
+	// scalars whose key or parent-summary keywords overlap the query.
+	ListFactsForQuery(ctx context.Context, agentID, query string, limit int) ([]store.Fact, error)
 }
 
 // RegisterMemorySearch registers the memory_search tool.
@@ -174,6 +196,10 @@ func RegisterMemorySearch(r *Registry, workspace string, fts ...FTSSearcher) {
 				"limit": map[string]interface{}{
 					"type":        "integer",
 					"description": "Maximum number of results to return (default 10, hard cap 10). 3-5 focused results are usually enough — a larger limit does not improve recall.",
+				},
+				"include_history": map[string]interface{}{
+					"type":        "boolean",
+					"description": "Append each hit's supersede timeline — superseded versions with their own dates and the recorded reasons. Use it when the user asks 之前/原来/以前/变化过程 questions; default false (active memories only).",
 				},
 			},
 			"required": []string{"query"},
@@ -223,7 +249,7 @@ func makeMemorySearch(r *Registry, workspace string, fts FTSSearcher) ToolFunc {
 				// empty-result and fts-error ones, which are exactly the
 				// silences the counters exist to explain).
 				dbgGates := map[string]int{}
-				dbgParams := map[string]any{"limit": limit, "pool_size": poolSize}
+				dbgParams := map[string]any{"limit": limit, "pool_size": poolSize, "include_history": args.IncludeHistory}
 				ftsRank := map[int64]int{}
 				vecRank := map[int64]int{}
 				vecDist := map[int64]float64{}
@@ -288,27 +314,21 @@ func makeMemorySearch(r *Registry, workspace string, fts FTSSearcher) ToolFunc {
 					if len(vecScored) == 0 {
 						dbgGates["vec_empty"] = 1
 					}
-					for i, sh := range vecScored {
-						vecRank[sh.ID] = i + 1
-						vecDist[sh.ID] = math.Round(sh.Distance*10000) / 10000
-					}
 					if len(vecScored) > 0 {
 						scopedIDs := make([]int64, 0, len(vecScored))
-						for _, sh := range vecScored {
+						for i, sh := range vecScored {
+							vecRank[sh.ID] = i + 1
+							vecDist[sh.ID] = math.Round(sh.Distance*10000) / 10000
 							scopedIDs = append(scopedIDs, sh.ID)
 						}
-						if len(scopedIDs) > 0 {
-							// Active-only fetch (agent + superseded filters live
-							// in the store now): a state flip (installed→removed)
-							// must not surface both sides as equally valid
-							// memories.
-							vecHits, fetchErr := r.vecDB.GetActiveSummariesByIDs(ctx, r.agentID, scopedIDs)
-							if fetchErr == nil {
-								if d := len(scopedIDs) - len(vecHits); d > 0 {
-									dbgGates["scope_filtered"] = d
-								}
-								hits = mergeSummaryResults(hits, vecHits, poolSize)
+						// Active rows plus head-lifted versions share one store read:
+						// old rows never join the pool themselves.
+						vecHits, fetchErr := r.vecDB.GetActiveSummariesWithHeads(ctx, r.agentID, scopedIDs)
+						if fetchErr == nil {
+							if d := len(scopedIDs) - len(vecHits); d > 0 {
+								dbgGates["scope_filtered"] = d
 							}
+							hits = FuseSummariesRRF(hits, vecHits, poolSize)
 						}
 					}
 				}
@@ -426,7 +446,7 @@ func makeMemorySearch(r *Registry, workspace string, fts FTSSearcher) ToolFunc {
 				// them ("both" is the strongest recall signal), at what rank,
 				// and the raw per-lane scores for offline threshold tuning.
 				for _, h := range hits {
-					dh := store.RecallDebugHit{ID: strconv.FormatInt(h.ID, 10)}
+					dh := store.RecallDebugHit{ID: strconv.FormatInt(h.ID, 10), Note: h.ConflictNote}
 					fr, inFTS := ftsRank[h.ID]
 					vr, inVec := vecRank[h.ID]
 					switch {
@@ -457,11 +477,49 @@ func makeMemorySearch(r *Registry, workspace string, fts FTSSearcher) ToolFunc {
 					dbgHits = append(dbgHits, dh)
 				}
 
+				// 05 (拍板 2026-12-31, 完整版): batch-count chains for the
+				// default hint lines; full snapshots are loaded only for an
+				// explicitly requested include_history timeline.
+				var history summaryHistory
+				if args.IncludeHistory {
+					history.events = make(map[int64][]store.SupersedeEvent, len(hits))
+					for _, h := range hits {
+						evs, herr := r.summaryDB.ListSupersedeHistory(ctx, r.agentID, h.ID, 10)
+						if herr != nil {
+							dbgGates["history_count_failed"] = 1
+							continue
+						}
+						history.events[h.ID] = evs
+					}
+				} else if counts, herr := r.summaryDB.CountSupersedeHistory(ctx, r.agentID, summaryIDs(hits), 10); herr == nil {
+					history.counts = counts
+				} else {
+					dbgGates["history_count_failed"] = 1
+				}
+
+				// 09 读时冲突降权 (拍板 2026-12-31): the merged fts+vec batch
+				// is conflict-analyzed as a whole — same-topic old versions
+				// are annotated (可能为旧版本) and excluded from
+				// reinforcement; user-stated ties stay with a conflict
+				// note. Pure annotation: 读时不改库、不擅自删条.
+				hits = store.ApplyConflictDemotion(hits)
+
 				// Reinforcement: bump access_count for the surfaced
 				// summaries so frequently-recalled ones score higher
-				// (and refresh recency) on future queries. Best-effort.
+				// (and refresh recency) on future queries. Conflict-demoted
+				// entries are excluded (09: 冲突旧条目强化不计分) — an old
+				//说法 being searched must not out-rank its successor.
+				// Best-effort.
 				if len(hits) > 0 {
-					_ = r.summaryDB.IncrementConversationSummaryAccess(ctx, summaryIDs(hits))
+					reinforce := make([]int64, 0, len(hits))
+					for _, h := range hits {
+						if !h.ConflictDemoted {
+							reinforce = append(reinforce, h.ID)
+						}
+					}
+					if len(reinforce) > 0 {
+						_ = r.summaryDB.IncrementConversationSummaryAccess(ctx, reinforce)
+					}
 				}
 
 				if cited := citedSummariesFromCtx(ctx); cited != nil {
@@ -473,10 +531,19 @@ func makeMemorySearch(r *Registry, workspace string, fts FTSSearcher) ToolFunc {
 				// id+topic index — the LLM pulls full detail (and the
 				// session pointer for fetch_messages) via memory_fetch
 				// only for the hits it actually uses.
-				if len(hits) > memoryCompactThreshold {
-					return formatSummaryCompact(hits, args.Query), nil
+				// 06A fact lane: current-value scalars matched by key or
+				// parent-summary keywords — the deterministic path for
+				// "退款费是多少"-style questions (no summary-wording luck).
+				facts, factErr := r.summaryDB.ListFactsForQuery(ctx, r.agentID, args.Query, 4)
+				if factErr != nil {
+					facts = nil
+					dbgGates["facts_failed"] = 1
 				}
-				return formatSummaryResults(hits, args.Query), nil
+
+				if len(hits) > memoryCompactThreshold {
+					return formatSummaryCompact(hits, args.Query, facts, history), nil
+				}
+				return formatSummaryResults(hits, args.Query, facts, history), nil
 			}
 		}
 	fallback:
@@ -501,12 +568,6 @@ func makeMemorySearch(r *Registry, workspace string, fts FTSSearcher) ToolFunc {
 		}
 		return formatLegacyResults(results, args.Query), nil
 	}
-}
-
-// mergeSummaryResults unions the FTS and vector ranked lists for the
-// memory_search pool.
-func mergeSummaryResults(fts, vec []store.ConversationSummary, limit int) []store.ConversationSummary {
-	return FuseSummariesRRF(fts, vec, limit)
 }
 
 // rrfK is the standard Reciprocal Rank Fusion damping constant. Large
@@ -638,10 +699,10 @@ var ErrEmbeddingFailed = errors.New("embedding call failed")
 // tighten-only clamp here — the single enforcement point, so callers
 // can't feed an unclamped value. Without an embedder, plain FTS order
 // stands: vector off means lexical IS the designed path, not a
-// degradation. Recall events are
-// recorded on the semantic path (record=true) so the tuning page audits
-// what the user actually sees injected; previews (the recall test box) pass
-// record=false so a test query doesn't pollute the audit list.
+// degradation. Recall events are recorded on both paths (record=true) so
+// the tuning page audits what the user actually sees injected; previews
+// (the recall test box) pass record=false so a test query doesn't
+// pollute the audit list.
 func SemanticMemRecall(ctx context.Context, db *store.DBStore, emb embedding.Embedder, rr embedding.Reranker, agentID, userID, query string, limit int, absFloor *float64, record bool) ([]store.ConversationSummary, error) {
 	poolLimit := limit * 3
 	if poolLimit < 10 {
@@ -705,6 +766,17 @@ func SemanticMemRecall(ctx context.Context, db *store.DBStore, emb embedding.Emb
 				dh.Ranks["fts"] = r
 			}
 			dbgHits = append(dbgHits, dh)
+		}
+		// 03b 审计 #3: the no-embedder path previously returned before any
+		// recall event was written — consumed stats were structurally
+		// empty for installs without embeddings. Same event + consumption
+		// registration as the semantic path. Best-effort.
+		if record {
+			injected := make(map[int64]float64, len(hits))
+			for i, h := range hits {
+				injected[h.ID] = float64(len(hits) - i)
+			}
+			recordRecallEvent(ctx, db, agentID, userID, query, injected, hits)
 		}
 		return hits, nil
 	}
@@ -829,6 +901,7 @@ func SemanticMemRecall(ctx context.Context, db *store.DBStore, emb embedding.Emb
 		} else {
 			dh.HitType = "vector"
 		}
+		dh.Note = h.ConflictNote
 		dbgHits = append(dbgHits, dh)
 	}
 	// Audit only what was actually injected — built forward from kept
@@ -840,16 +913,27 @@ func SemanticMemRecall(ctx context.Context, db *store.DBStore, emb embedding.Emb
 		for _, h := range kept {
 			injected[h.ID] = scores[h.ID]
 		}
-		_ = db.InsertRecallEvent(ctx, store.RecallEvent{
-			RecallID:   newRecallID(),
-			AgentID:    agentID,
-			UserID:     userID,
-			Query:      query,
-			Scores:     injected,
-			SummaryIDs: summaryIDs(kept),
-		})
+		recordRecallEvent(ctx, db, agentID, userID, query, injected, kept)
 	}
 	return kept, nil
+}
+
+// recordRecallEvent writes the recall audit row and registers it for
+// same-turn consumption attribution (03b 审计 #3: without the registration
+// a fetch_messages call in the same turn can't mark the recall consumed).
+// Best-effort.
+func recordRecallEvent(ctx context.Context, db *store.DBStore, agentID, userID, query string, scores map[int64]float64, hits []store.ConversationSummary) {
+	recallID := newRecallID()
+	_ = db.InsertRecallEvent(ctx, store.RecallEvent{
+		RecallID:   recallID,
+		AgentID:    agentID,
+		UserID:     userID,
+		SessionKey: DiagSessionKeyFromCtx(ctx),
+		Query:      query,
+		Scores:     scores,
+		SummaryIDs: summaryIDs(hits),
+	})
+	markRecallConsumed(ctx, recallID)
 }
 
 // reorderByRerank reorders hits according to the reranker's scored indices.
@@ -882,13 +966,54 @@ func summaryIDs(hits []store.ConversationSummary) []int64 {
 // hit is used, so the LLM fetches details on demand (memory_fetch).
 const memoryCompactThreshold = 5
 
+// orderConfirmedFirst is the 07-2 order both memory_search formatters
+// share: assistant-inferred entries stay visible but rank AFTER confirmed
+// entries, each labeled by its row renderer.
+func orderConfirmedFirst(hits []store.ConversationSummary) []store.ConversationSummary {
+	confirmed := make([]store.ConversationSummary, 0, len(hits))
+	inferred := make([]store.ConversationSummary, 0, len(hits))
+	for _, h := range hits {
+		if memtrust.IsAssistantInferred(h.Basis) {
+			inferred = append(inferred, h)
+		} else {
+			confirmed = append(confirmed, h)
+		}
+	}
+	return append(confirmed, inferred...)
+}
+
+// summaryHistory carries either cheap chain counts (default search) or full
+// event snapshots (include_history), never both. Counts derive from events
+// when a timeline was requested, so the two views cannot disagree.
+type summaryHistory struct {
+	counts map[int64]int
+	events map[int64][]store.SupersedeEvent
+}
+
+func (h summaryHistory) count(id int64) int {
+	if h.events != nil {
+		return len(h.events[id])
+	}
+	return h.counts[id]
+}
+
 // formatSummaryCompact renders a large hit set as a one-line-per-hit
 // index: id + topic + a clipped summary. Full bodies (and the
 // session_key/segments pointers for fetch_messages) come from
 // memory_fetch(ids=[...]) on demand.
-func formatSummaryCompact(hits []store.ConversationSummary, query string) string {
+func formatSummaryCompact(hits []store.ConversationSummary, query string, facts []store.Fact, history summaryHistory) string {
+	// 07-2 (拍板 2026-12-31): assistant-inferred entries rank AFTER
+	// confirmed ones, same order as the full formatter.
+	hits = orderConfirmedFirst(hits)
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "Found %d conversation summaries for %q (compact index — fetch details with memory_fetch):\n\n", len(hits), query)
+	fmt.Fprintf(&sb, "Found %d conversation summaries for %q (compact index — fetch details with memory_fetch, or call fetch_messages directly with a row's pointer):\n", len(hits), query)
+	// 06A deterministic fact lane (current values beat the index for
+	// scalar questions).
+	writeFactLines(&sb, facts)
+	if len(facts) > 0 {
+		sb.WriteString("\n")
+	}
+	sb.WriteString(memtrust.UnconfirmedMemoryDirective + "\n\n")
 	for i, h := range hits {
 		line := h.Summary
 		if len(line) > 100 {
@@ -898,9 +1023,28 @@ func formatSummaryCompact(hits []store.ConversationSummary, query string) string
 		if topic == "" {
 			topic = "(no topic)"
 		}
-		fmt.Fprintf(&sb, "[M%d] id=%d %s — %s\n", i+1, h.ID, topic, line)
+		fmt.Fprintf(&sb, "[M%d] id=%d %s — %s %s", i+1, h.ID, topic, line, memtrust.BasisTimeLabel(h.Kind, h.Basis, h.EffectiveTime()))
+		if h.ConflictNote != "" {
+			sb.WriteString(" " + h.ConflictNote)
+		}
+		if n := history.count(h.ID); n > 0 {
+			fmt.Fprintf(&sb, " (%d history version(s))", n)
+		}
+		if h.MatchedViaSuperseded {
+			sb.WriteString(" (matched via old version)")
+		}
+		// 03b 审计 #4: carry the fetch_messages pointer on every row so a
+		// hit row is one hop from the verbatim archive — the pointer used
+		// to live only in memory_fetch's full output, and the recorded
+		// behavior (memory_fetch 0 calls, fetch_messages only after full
+		// results) shows the second hop never happened.
+		fmt.Fprintf(&sb, " [session_key=%s segments=%s]\n",
+			h.SessionKey, formatSegmentsPointer(h.Segments, h.SeqStart, h.SeqEnd))
+		// 05: include_history timelines render on the compact path too
+		// (silently dropping them here was a gap for >5-hit searches).
+		writeHistoryTimeline(&sb, history.events[h.ID], "    ")
 	}
-	sb.WriteString("\nCall memory_fetch(ids=[...]) with the ids you need the full content of (only the ones you will actually use).\n")
+	sb.WriteString("\nCall memory_fetch(ids=[...]) for full content, or fetch_messages(session_key=..., segments=...) to read the verbatim messages behind a row.\n")
 	return sb.String()
 }
 
@@ -908,26 +1052,135 @@ func formatSummaryCompact(hits []store.ConversationSummary, query string) string
 // Each hit shows summary + keywords + a (session_key, seq_start, seq_end)
 // pointer the LLM can pass to fetch_messages to retrieve verbatim
 // original messages.
-func formatSummaryResults(hits []store.ConversationSummary, query string) string {
+//
+// 05 (拍板 2026-12-31, 完整版): supersede-chain visibility. history.count
+// drives the per-hit hint line; history.events (only populated on
+// include_history=true) renders the full "变化过程" timeline under the hit —
+// superseded versions with their own dates and the recorded reason.
+func formatSummaryResults(hits []store.ConversationSummary, query string, facts []store.Fact, history summaryHistory) string {
+	// 07-2 (拍板 2026-12-31): assistant-inferred entries stay visible in
+	// explicit memory_search but rank AFTER confirmed entries, labeled.
+	hits = orderConfirmedFirst(hits)
+
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("Found %d conversation summaries for %q:\n\n", len(hits), query))
+	sb.WriteString(fmt.Sprintf("Found %d conversation summaries for %q:\n", len(hits), query))
+	// 06A deterministic fact lane, rendered BEFORE the summaries: current
+	// values win over narrative for scalar questions.
+	writeFactLines(&sb, facts)
+	if len(facts) > 0 {
+		sb.WriteString("(facts are the CURRENT effective values; the summaries below carry the narrative context)\n")
+	}
+	sb.WriteString("\n" + memtrust.UnconfirmedMemoryDirective + "\n\n")
 	for i, h := range hits {
-		fmt.Fprintf(&sb, "--- Summary %d (session=%s, time=%s) ---\n",
-			i+1, h.SessionKey, h.CreatedAt.Format("2006-01-02 15:04"))
+		// 08 (拍板 2026-12-31): created + updated side by side — the
+		// content may have been rewritten since the original date.
+		updated := h.EffectiveTime()
+		fmt.Fprintf(&sb, "--- Summary %d (session=%s, created=%s, updated=%s, %s) ---\n",
+			i+1, h.SessionKey, h.CreatedAt.Format("2006-01-02"), updated.Format("2006-01-02"),
+			memtrust.BasisLabel(h.Basis))
 		if h.Topic != "" {
 			fmt.Fprintf(&sb, "Topic: %s\n", h.Topic)
+		}
+		// 09: the conflict pass annotates old versions / ties.
+		if h.ConflictNote != "" {
+			fmt.Fprintf(&sb, "%s\n", h.ConflictNote)
 		}
 		sb.WriteString(h.Summary)
 		if len(h.Keywords) > 0 {
 			sb.WriteString("\n\nKeywords: ")
 			sb.WriteString(strings.Join(h.Keywords, ", "))
 		}
-		fmt.Fprintf(&sb, "\n\n[session_key=%s segments=%s]\n\n",
+		fmt.Fprintf(&sb, "\n\n[session_key=%s segments=%s]\n",
 			h.SessionKey, formatSegmentsPointer(h.Segments, h.SeqStart, h.SeqEnd))
+		if n := history.count(h.ID); n > 0 {
+			fmt.Fprintf(&sb, "(%d superseded history version(s) — re-call memory_search with include_history=true to see the 变化过程 timeline)\n", n)
+		}
+		if evs := history.events[h.ID]; len(evs) > 0 {
+			sb.WriteString("History (supersede timeline, oldest first):\n")
+			writeHistoryTimeline(&sb, evs, "  ")
+		}
+		sb.WriteString("\n")
 	}
 	sb.WriteString("\nTo retrieve the verbatim original messages of any summary above, call:\n")
 	sb.WriteString("  fetch_messages(session_key=<value>, segments=<value>)\n")
 	return sb.String()
+}
+
+// clipHistoryTopic renders a history entry's subject line: the topic when
+// present, else a clipped summary head (legacy rows).
+func clipHistoryTopic(e store.SupersedeEvent) string {
+	if e.OldTopic != "" {
+		return e.OldTopic
+	}
+	r := []rune(e.OldSummary)
+	if len(r) > 30 {
+		r = r[:30]
+	}
+	return string(r)
+}
+
+// clipHistorySummary clips the old version's summary to one line.
+func clipHistorySummary(e store.SupersedeEvent) string {
+	s := strings.ReplaceAll(e.OldSummary, "\n", " ")
+	r := []rune(s)
+	if len(r) > 80 {
+		r = r[:80]
+	}
+	return string(r)
+}
+
+// historyReason renders the recorded supersede reason; blank reasons
+// (legacy) degrade to the date-only phrasing instead of an empty clause.
+func historyReason(reason, when string) string {
+	if strings.TrimSpace(reason) != "" {
+		return reason + "（" + when + "）"
+	}
+	return when
+}
+
+// writeFactLines renders the 06A [FACT] current-value lines — shared by
+// the full and compact formatters so the two renderings can't drift.
+func writeFactLines(sb *strings.Builder, facts []store.Fact) {
+	for _, f := range facts {
+		sb.WriteString(memtrust.FactLine(f.Key, f.Value, f.Basis, f.Scope, f.UpdatedAt) + "\n")
+	}
+}
+
+// writeHistoryTimeline renders one hit's supersede timeline (05) at the
+// given indent — each old version with its trust+as-of label, the recorded
+// reason, and its snapshotted session anchor pointer. Shared by both
+// formatters.
+func writeHistoryTimeline(sb *strings.Builder, evs []store.SupersedeEvent, indent string) {
+	for _, e := range evs {
+		when := e.CreatedAt.Format("2006-01-02")
+		fmt.Fprintf(sb, "%s[旧版本] %s — %s %s → 已被取代：%s\n",
+			indent, clipHistoryTopic(e), clipHistorySummary(e), historyTimeLabel(e),
+			historyReason(e.Reason, when))
+		if ptr := historyPointer(e); ptr != "" {
+			fmt.Fprintf(sb, "%s  %s\n", indent, ptr)
+		}
+	}
+}
+
+// historyTimeLabel is the old version's as-of trust label: kind｜basis｜date
+// (updated_at, falling back to created_at for never-rewritten rows), via
+// the same memtrust helper the [MEM] items and summaries use.
+func historyTimeLabel(e store.SupersedeEvent) string {
+	t := e.OldUpdatedAt
+	if t.IsZero() {
+		t = e.OldCreatedAt
+	}
+	return memtrust.BasisTimeLabel(e.OldKind, e.OldBasis, t)
+}
+
+// historyPointer renders the old version's session anchor (snapshotted in
+// the supersede event) as a fetch_messages pointer — empty when the anchor
+// is absent (legacy events / synthetic rows).
+func historyPointer(e store.SupersedeEvent) string {
+	if e.OldSessionKey == "" {
+		return ""
+	}
+	return fmt.Sprintf("[session_key=%s segments=%s]", e.OldSessionKey, formatSegmentsPointer(nil, e.OldSeqStart, e.OldSeqEnd))
 }
 
 // formatSegmentsPointer renders the segments pointer for memory_search
@@ -1094,9 +1347,6 @@ func fileRecencyWeight(filePath string, now time.Time) float64 {
 	return weight
 }
 
-// cosineSim returns the cosine similarity between two equal-length
-// float32 vectors, as a float64 in [-1, 1]. Returns 0 for empty or
-// mismatched-length input.
 // round4 rounds to 4 decimals for stored scores (one place, one precision).
 func round4(v float64) float64 { return math.Round(v*10000) / 10000 }
 
@@ -1104,6 +1354,9 @@ func round4(v float64) float64 { return math.Round(v*10000) / 10000 }
 // harnesses like recallcheck that replay the fusion math outside the tool.
 func Cosine(a, b []float32) float64 { return cosineSim(a, b) }
 
+// cosineSim returns the cosine similarity between two equal-length
+// float32 vectors, as a float64 in [-1, 1]. Returns 0 for empty or
+// mismatched-length input.
 func cosineSim(a, b []float32) float64 {
 	n := len(a)
 	if n == 0 || n != len(b) {

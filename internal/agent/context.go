@@ -173,6 +173,19 @@ func (cb *ContextBuilder) BuildSystemPrompt() string {
 // every mode so the model internalizes "who it is" before operational
 // instructions.
 func (cb *ContextBuilder) BuildSystemPromptAs(chatterUID string, chatterMem *Memory, now time.Time) string {
+	return cb.BuildSystemPromptAsSnapshotted(chatterUID, chatterMem, now, nil)
+}
+
+// BuildSystemPromptAsSnapshotted is BuildSystemPromptAs with the C3
+// session-start snapshot of the per-chatter memory files (拍板 2026-12-31):
+// when memFiles is non-nil, MEMORY.md / USER.md render from the snapshot
+// instead of the live store, so an AutoPersist rewrite mid-session no
+// longer changes the system prompt (which would kill the system+tools
+// cache breakpoint every turn). Freshness is preserved by the loop's tail
+// [MEM-UPDATE] injection announcing entries written after the snapshot.
+// memFiles keys are the file names ("MEMORY.md", "USER.md"); files absent
+// from the map still read live.
+func (cb *ContextBuilder) BuildSystemPromptAsSnapshotted(chatterUID string, chatterMem *Memory, now time.Time, memFiles map[string]string) string {
 	if chatterUID == "" {
 		chatterUID = cb.userID
 	}
@@ -191,6 +204,7 @@ func (cb *ContextBuilder) BuildSystemPromptAs(chatterUID string, chatterMem *Mem
 		cb:         cb,
 		chatterUID: chatterUID,
 		chatterMem: chatterMem,
+		memFiles:   memFiles,
 		mode:       mode,
 		now:        localNow,
 		loc:        loc,

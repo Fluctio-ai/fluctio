@@ -643,6 +643,7 @@ func (s *Server) Run(ctx context.Context) error {
 	// all four routes are gated like the other admin surfaces.
 	mux.HandleFunc("POST /api/diag/reports", admin(s.handleDiagReportGenerate))
 	mux.HandleFunc("GET /api/diag/reports", admin(s.handleDiagReportList))
+	mux.HandleFunc("GET /api/diag/cache-metrics", admin(s.handleDiagCacheMetrics))
 	mux.HandleFunc("GET /api/diag/reports/{name}", admin(s.handleDiagReportDownload))
 	mux.HandleFunc("DELETE /api/diag/reports/{name}", admin(s.handleDiagReportDelete))
 	mux.HandleFunc("GET /api/scoped-channels", auth(s.handleListScopedChannels))

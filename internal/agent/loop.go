@@ -1055,18 +1055,21 @@ func (a *Agent) checkQuota(ctx context.Context) string {
 		status.ResetsAt)
 }
 
-// meterTokens records one Chat call's token counts. Safe to call with
-// zero usage (still bumps request_count). Errors are logged but never
-// propagated — metering must not break the chat path. The agent's
-// configured model string carries the provider prefix when a per-agent
-// override is set; we split it so the meter stores provider and model
-// in their own columns rather than mashing them together.
-// durationMs is the wall-clock time of the LLM call; pass 0 when not
-// measured (the daily bucket doesn't use it, only the log table).
-func (a *Agent) meterTokens(ctx context.Context, sessionKey string, u provider.Usage, durationMs int64) {
+// meterTokens records one Chat call's token counts and the session's latest
+// measured usage together, so every response path feeds both accounting and
+// the C4 compaction window. Safe to call with zero usage (still bumps
+// request_count). Errors are logged but never propagated — metering must not
+// break the chat path. The agent's configured model string carries the
+// provider prefix when a per-agent override is set; we split it so the meter
+// stores provider and model in their own columns rather than mashing them
+// together. durationMs is the wall-clock time of the LLM call; pass 0 when
+// not measured (the daily bucket doesn't use it, only the log table).
+func (a *Agent) meterTokens(ctx context.Context, sess *session.Session, u provider.Usage, durationMs int64) {
+	sess.SetLastUsage(u)
 	if a.meter == nil {
 		return
 	}
+	sessionKey := sess.Key()
 	prov, mdl := provider.SplitProviderModel(a.model)
 	t := usage.Tokens{
 		Input:         u.InputTokens,
@@ -1430,17 +1433,6 @@ func (a *Agent) streamChatToResponseWithOptions(ctx context.Context, messages []
 	return resp, nil
 }
 
-// diagSessionKeyCtx tags the turn's session_key onto the turn ctx so
-// recordLLMCallDiag can attribute LLM calls made without a webchat
-// stream on the same ctx (IM / cron / sweep replays).
-type diagSessionKeyCtx struct{}
-
-// withDiagSessionKey tags ctx with the session_key llm_call_diag rows
-// should carry when no stream context supplies one.
-func withDiagSessionKey(ctx context.Context, key string) context.Context {
-	return context.WithValue(ctx, diagSessionKeyCtx{}, key)
-}
-
 // llmDiagInfo carries the outcome-specific fields the diagnostic recorder
 // needs; common fields (agent/session/provider/model/duration) it derives
 // itself from the agent + ctx.
@@ -1457,7 +1449,7 @@ type llmDiagInfo struct {
 // because diagnostics must never break the agent turn — a DB hiccup or a
 // non-DBStore store is swallowed and the turn proceeds. sessionKey comes
 // from the webchat stream on ctx when present (historical path), else from
-// the turn-entry tag (withDiagSessionKey) — without the fallback, turns
+// the turn-entry tag (tools.WithDiagSessionKey) — without the fallback, turns
 // with no stream (IM, cron, sweep replays) recorded an empty session_key
 // and the failure sweep's seed query never saw them.
 func (a *Agent) recordLLMCallDiag(ctx context.Context, dur time.Duration, info llmDiagInfo) {
@@ -1471,7 +1463,7 @@ func (a *Agent) recordLLMCallDiag(ctx context.Context, dur time.Duration, info l
 		sessionKey = s.sessionKey
 	}
 	if sessionKey == "" {
-		sessionKey, _ = ctx.Value(diagSessionKeyCtx{}).(string)
+		sessionKey = tools.DiagSessionKeyFromCtx(ctx)
 	}
 	rec := store.LLMCallDiag{
 		AgentID:         a.agentID,
@@ -1490,6 +1482,19 @@ func (a *Agent) recordLLMCallDiag(ctx context.Context, dur time.Duration, info l
 		rec.ResponseChars = len(info.resp.Content)
 		rec.InputTokens = info.resp.Usage.InputTokens
 		rec.OutputTokens = info.resp.Usage.OutputTokens
+		// C6 observability (拍板 2026-12-31): cache_read / used is the
+		// cache-hit ratio the cache-rescue work is judged by;
+		// cache_creation is what each prefix break costs.
+		rec.CacheReadTokens = info.resp.Usage.CacheReadTokens
+		rec.CacheCreationTokens = info.resp.Usage.CacheCreationTokens
+		if used := info.resp.Usage.ContextUsed(); used > 0 {
+			slog.Debug("llm cache metrics",
+				"agent", a.name,
+				"cache_read", info.resp.Usage.CacheReadTokens,
+				"cache_creation", info.resp.Usage.CacheCreationTokens,
+				"used", used,
+				"cache_hit_ratio", info.resp.Usage.CacheHitRatio())
+		}
 	}
 	if err := db.RecordLLMCallDiag(ctx, rec); err != nil {
 		slog.Warn("llm_call_diag record failed", "agent", a.name, "error", err)
@@ -1798,6 +1803,34 @@ func sessionStartTime(sess *session.Session) time.Time {
 		return time.UnixMilli(hist[0].Timestamp)
 	}
 	return time.Now()
+}
+
+// sessionMemSnapshot takes the C3 session-start snapshot of the chatter's
+// MEMORY.md / USER.md (拍板 2026-12-31) so the system prompt renders from
+// it instead of the live store. Shared by HandleMessage and
+// HandleMessageStream — one implementation, same contract. USER.md goes
+// through the prompt's own reader (loadFileForUser), so the snapshot bytes
+// equal what a live render would have shown.
+// memoryFileReader is the single live view behind both the session-start
+// snapshot and the C3 freshness diff, so they cannot choose different file
+// readers or whitespace semantics.
+func (a *Agent) memoryFileReader(chatterUID string, chatterMem *Memory) func(string) string {
+	return func(name string) string {
+		if name == "USER.md" {
+			return a.ctxBuilder.loadFileForUser(name, chatterUID)
+		}
+		return chatterMem.LoadMemory()
+	}
+}
+
+func (a *Agent) sessionMemSnapshot(sess *session.Session, chatterUID string, chatterMem *Memory) map[string]string {
+	return sess.MemorySnapshot(chatterUID, func() map[string]string {
+		read := a.memoryFileReader(chatterUID, chatterMem)
+		return map[string]string{
+			"MEMORY.md": read("MEMORY.md"),
+			"USER.md":   read("USER.md"),
+		}
+	})
 }
 
 func buildUserMessage(msg bus.InboundMessage, modelID string) provider.Message {
@@ -3056,8 +3089,10 @@ func (a *Agent) handlePlanMode(ctx context.Context, msg bus.InboundMessage) stri
 		emitEvent(ctx, ChatEvent{Type: "done"})
 		return slashT(msg.Lang, "error.plan_failed")
 	}
-	a.meterTokens(ctx, sess.Key(), resp.Usage, 0)
-
+	a.meterTokens(ctx, sess, resp.Usage, 0)
+	// C4 双轨 contract (session/manager.go SetLastUsage): every successful
+	// LLM response on this session records usage — the plan turn's
+	// footprint is what the next regular turn's compaction trigger reads.
 	planMeta := map[string]any{"planMode": true}
 	sess.Append(provider.Message{
 		Role:         "assistant",
@@ -3692,9 +3727,11 @@ func (a *Agent) callLLMWithPTLRecovery(ctx context.Context, messages []provider.
 	history := messages[split:]
 	// Force an aggressive threshold (half the normal compaction trigger)
 	// so compression actually removes enough tokens to clear the PTL.
+	// No measured usage here: the request just overflowed the context
+	// window, so any recorded usage is stale by definition — estimate.
 	threshold := a.compactionThresholdNow("")
 	forceThreshold := max(threshold/2, 1000)
-	compactResult, cerr := CompactMessages(history, a.homePath, a.bgProvider(), a.model, forceThreshold)
+	compactResult, cerr := CompactMessages(history, a.homePath, a.bgProvider(), a.model, forceThreshold, 0)
 	if cerr != nil || compactResult == nil || !compactResult.Pruned || len(compactResult.Messages) >= len(history) {
 		slog.Warn("PTL recovery: compaction did not reduce history",
 			"agent", a.name, "error", cerr)
@@ -3973,7 +4010,8 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	// no webchat stream rides the ctx (IM / cron / sweep replays) — those
 	// rows used to land with session_key='', invisible to the failure
 	// sweep's seed query. See recordLLMCallDiag.
-	ctx = withDiagSessionKey(ctx, sess.SessionKey())
+	ctx = tools.WithDiagSessionKey(ctx, sess.SessionKey())
+	a.maybeLazyRefreshSummary(ctx, sess)
 	// Bind chatter onto sess. Session.ctx() builds its own
 	// context.Background-rooted ctx for store calls, so the
 	// WithChatterUserID we stamped onto the caller ctx above does NOT
@@ -4053,7 +4091,13 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	a.hooks.Run(ctx, &HookContext{AgentName: a.name, Point: BeforeSystemPrompt, UserID: a.ownerUserID})
 
 	chatterMem := a.memory
-	systemPrompt := a.ctxBuilder.BuildSystemPromptAs(chatterUID, chatterMem, sessionStartTime(sess))
+	// C3 (拍板 2026-12-31): the system prompt renders MEMORY.md / USER.md
+	// from the session-start snapshot, so AutoPersist rewrites mid-session
+	// never shift the system prompt (which would invalidate the
+	// system+tools cache breakpoint every turn). Entries written after the
+	// snapshot reach the model via the tail [MEM-UPDATE] injection below.
+	memSnapshot := a.sessionMemSnapshot(sess, chatterUID, chatterMem)
+	systemPrompt := a.ctxBuilder.BuildSystemPromptAsSnapshotted(chatterUID, chatterMem, sessionStartTime(sess), memSnapshot)
 	a.logSystemPromptFingerprint(msg.Channel, msg.ChatID, chatterUID, systemPrompt)
 
 	// Hook: AfterSystemPrompt
@@ -4086,11 +4130,13 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 			threshold -= pt
 		}
 	}
-	compactResult, err := CompactMessages(sessionMsgs, a.homePath, a.bgProvider(), a.model, threshold)
+	compactResult, err := CompactMessages(sessionMsgs, a.homePath, a.bgProvider(), a.model, threshold, measuredTriggerTokens(sess, threshold))
 	if err != nil {
 		slog.Warn("compaction error", "agent", a.name, "error", err)
 	}
 	if compactResult != nil && compactResult.Pruned {
+		// C6: quantify the one-off prompt-cache loss this rewrite costs.
+		logCompactionCacheImpact(sess.LastUsage(), compactResult)
 		// Replace session messages with compacted version
 		sess.ReplaceMessages(compactResult.Messages)
 		sessionMsgs = compactResult.Messages
@@ -4162,6 +4208,15 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 		sessionMsgs = append(prefix, sessionMsgs...)
 	}
 	messages = append(messages, withConversationGapContext(sessionMsgs)...)
+
+	// C3 tail freshness: entries auto-persisted to MEMORY.md / USER.md
+	// after the session snapshot was taken are announced here (ephemeral,
+	// runtime-injected — never persisted into the session) instead of
+	// rewriting the system prompt. The snapshot keeps the prefix cacheable;
+	// this keeps new memory visible in the same turn.
+	if notice := renderMemoryUpdateNotice(memSnapshot, a.memoryFileReader(chatterUID, chatterMem)); notice != "" {
+		messages = append(messages, provider.Message{Role: "user", Content: notice, Origin: provider.OriginInjected})
+	}
 
 	// Pure-conversation mode: read-only recall tools at most, plus the
 	// tail anti-hallucination reminder. See chatOnlyTools /
@@ -4264,7 +4319,7 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 		)
 
 		// Hook: BeforeModelCall
-		hcBefore := &HookContext{AgentName: a.name, Point: BeforeModelCall, Messages: messages, Source: msg.Source, Channel: msg.Channel, AccountID: msg.AccountID, ChatID: msg.ChatID, UserID: a.ownerUserID, ChatOnly: chatOnly}
+		hcBefore := &HookContext{AgentName: a.name, Point: BeforeModelCall, Messages: messages, Source: msg.Source, Channel: msg.Channel, AccountID: msg.AccountID, ChatID: msg.ChatID, UserID: a.ownerUserID, ChatOnly: chatOnly, SessionKey: sess.Key()}
 		a.hooks.Run(ctx, hcBefore)
 
 		// KB auto-query hook outputs: collect the indicator line once,
@@ -4382,7 +4437,8 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 			// once instead of every subsequent turn).
 			turnBase = 0
 		}
-		a.meterTokens(ctx, sess.Key(), resp.Usage, 0)
+		a.meterTokens(ctx, sess, resp.Usage, 0)
+		sess.SetLastUsage(resp.Usage)
 		a.maybeRecoverToolCalls(resp)
 
 		if !resp.HasToolCalls() {
@@ -4495,7 +4551,7 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 				replyParts = append(replyParts, resp.Content)
 			}
 			a.emitDone(ctx, sess)
-			a.runPostTurn(ctx, msg, messages, messages[turnBase:], totalToolCalls, chatterMem)
+			a.runPostTurn(ctx, msg, messages, messages[turnBase:], totalToolCalls, chatterMem, sess)
 			return joinReplyParts(replyParts)
 		}
 
@@ -4772,7 +4828,7 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 		// in context.
 		if authPrompted {
 			a.emitDone(ctx, sess)
-			a.runPostTurn(ctx, msg, messages, messages[turnBase:], totalToolCalls, chatterMem)
+			a.runPostTurn(ctx, msg, messages, messages[turnBase:], totalToolCalls, chatterMem, sess)
 			return joinReplyParts(replyParts)
 		}
 
@@ -4797,7 +4853,7 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	finalResp, finalErr := a.streamChatToResponseQuiet(ctx, finalMessages, nil)
 	if finalErr == nil {
 		finalContent = scrubLeakedToolCallContent(finalResp.Content)
-		a.meterTokens(ctx, sess.Key(), finalResp.Usage, 0)
+		a.meterTokens(ctx, sess, finalResp.Usage, 0)
 	}
 	if finalContent == "" {
 		// Synthesis call itself failed or returned empty — fall back to
@@ -4820,7 +4876,7 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 		replyParts = append(replyParts, finalContent)
 	}
 	a.emitDone(ctx, sess)
-	a.runPostTurn(ctx, msg, messages, messages[turnBase:], totalToolCalls, chatterMem)
+	a.runPostTurn(ctx, msg, messages, messages[turnBase:], totalToolCalls, chatterMem, sess)
 	return joinReplyParts(replyParts)
 }
 
@@ -5018,7 +5074,7 @@ func hideTrippedTools(toolDefs []provider.Tool, streak map[string]int, limit int
 // notices, auto-persist, summary extraction). newMsgs is the slice of
 // messages this turn added to the working set — FTS indexes only those,
 // never the full history.
-func (a *Agent) runPostTurn(ctx context.Context, msg bus.InboundMessage, messages, newMsgs []provider.Message, toolCallCount int, chatterMem *Memory) {
+func (a *Agent) runPostTurn(ctx context.Context, msg bus.InboundMessage, messages, newMsgs []provider.Message, toolCallCount int, chatterMem *Memory, sess *session.Session) {
 	if chatterMem == nil {
 		chatterMem = a.memory
 	}
@@ -5058,6 +5114,16 @@ func (a *Agent) runPostTurn(ctx context.Context, msg bus.InboundMessage, message
 		GoalSessionKey: a.registry.GoalSessionKey(),
 		IsPlanMode:     isPlanMode(msg.Params),
 	})
+
+	// 10 事件触发 (拍板 2026-12-31): an explicit revision statement in the
+	// user's message ("改成 X" / "no longer Y") means the turn that just
+	// finished likely flipped a rule — queue a background incremental
+	// summary instead of waiting for the idle sweep, so the stale summary
+	// window shrinks from hours to one turn. User turns only; the
+	// in-flight guard debounces concurrent triggers.
+	if msg.Source == "" && revisionPattern.MatchString(msg.Text) {
+		a.maybeExtractSummary(sess, "revision_event")
+	}
 
 	// Pending-skill notice: if skill_manage / skills_learner staged
 	// anything during this turn (or earlier turns still awaiting
@@ -5200,7 +5266,8 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 	a.refreshSkillsFromStore(chatterUID)
 	sess := a.sessionForTurn(msg)
 	// Same diag attribution as HandleMessage — see there.
-	ctx = withDiagSessionKey(ctx, sess.SessionKey())
+	ctx = tools.WithDiagSessionKey(ctx, sess.SessionKey())
+	a.maybeLazyRefreshSummary(ctx, sess)
 	// Bind chatter onto sess so its ctx() embeds WithChatterUserID
 	// for DBStore session writes — Session.ctx() rebuilds ctx from its
 	// own fields, so the chatter has to live on sess itself.
@@ -5255,7 +5322,11 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 
 	a.hooks.Run(ctx, &HookContext{AgentName: a.name, Point: BeforeSystemPrompt, UserID: a.ownerUserID})
 	chatterMem := a.memory
-	systemPrompt := a.ctxBuilder.BuildSystemPromptAs(chatterUID, chatterMem, sessionStartTime(sess))
+	// C3 (拍板 2026-12-31): system prompt renders MEMORY.md / USER.md from
+	// the session-start snapshot — same contract as HandleMessage; new
+	// entries ride the tail [MEM-UPDATE] injection below instead.
+	memSnapshot := a.sessionMemSnapshot(sess, chatterUID, chatterMem)
+	systemPrompt := a.ctxBuilder.BuildSystemPromptAsSnapshotted(chatterUID, chatterMem, sessionStartTime(sess), memSnapshot)
 	a.logSystemPromptFingerprint(msg.Channel, msg.ChatID, chatterUID, systemPrompt)
 	a.hooks.Run(ctx, &HookContext{AgentName: a.name, Point: AfterSystemPrompt, UserID: a.ownerUserID})
 
@@ -5281,11 +5352,12 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 			threshold -= pt
 		}
 	}
-	compactResult, err := CompactMessages(sessionMsgs, a.homePath, a.bgProvider(), a.model, threshold)
+	compactResult, err := CompactMessages(sessionMsgs, a.homePath, a.bgProvider(), a.model, threshold, measuredTriggerTokens(sess, threshold))
 	if err != nil {
 		slog.Warn("compaction error", "agent", a.name, "error", err)
 	}
 	if compactResult != nil && compactResult.Pruned {
+		logCompactionCacheImpact(sess.LastUsage(), compactResult)
 		sess.ReplaceMessages(compactResult.Messages)
 		sessionMsgs = compactResult.Messages
 		// Persist a topic summary so cross-session recall captures long
@@ -5349,6 +5421,15 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 	}
 	messages = append(messages, withConversationGapContext(sessionMsgs)...)
 
+	// C3 tail freshness: entries auto-persisted to MEMORY.md / USER.md
+	// after the session snapshot was taken are announced here (ephemeral,
+	// runtime-injected — never persisted into the session) instead of
+	// rewriting the system prompt. The snapshot keeps the prefix cacheable;
+	// this keeps new memory visible in the same turn.
+	if notice := renderMemoryUpdateNotice(memSnapshot, a.memoryFileReader(chatterUID, chatterMem)); notice != "" {
+		messages = append(messages, provider.Message{Role: "user", Content: notice, Origin: provider.OriginInjected})
+	}
+
 	// Pure-conversation mode: read-only recall tools at most, plus the
 	// tail anti-hallucination reminder. See chatOnlyTools /
 	// chatOnlyReminderFor for the policy.
@@ -5378,7 +5459,7 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 
 	// ReAct loop - use Chat for tool iterations
 	for i := 0; i < a.maxToolIterations; i++ {
-		hcBefore := &HookContext{AgentName: a.name, Point: BeforeModelCall, Messages: messages, Source: msg.Source, Channel: msg.Channel, AccountID: msg.AccountID, ChatID: msg.ChatID, UserID: a.ownerUserID, ChatOnly: chatOnly}
+		hcBefore := &HookContext{AgentName: a.name, Point: BeforeModelCall, Messages: messages, Source: msg.Source, Channel: msg.Channel, AccountID: msg.AccountID, ChatID: msg.ChatID, UserID: a.ownerUserID, ChatOnly: chatOnly, SessionKey: sess.Key()}
 		a.hooks.Run(ctx, hcBefore)
 		if len(kbSources) == 0 && len(hcBefore.KnowledgeSources) > 0 {
 			kbSources = hcBefore.KnowledgeSources
@@ -5433,7 +5514,8 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 			// matching turnBase reset in HandleMessage.
 			turnBase = 0
 		}
-		a.meterTokens(ctx, sess.Key(), resp.Usage, 0)
+		a.meterTokens(ctx, sess, resp.Usage, 0)
+		sess.SetLastUsage(resp.Usage)
 		a.maybeRecoverToolCalls(resp)
 
 		if !resp.HasToolCalls() {
@@ -5468,7 +5550,7 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 			// reconciliation round on this endpoint — its single stream
 			// can only carry one answer).
 			a.archiveTodoIfTerminal(ctx, chatterUID)
-			a.runPostTurn(ctx, msg, append(messages, asstMsg), []provider.Message{asstMsg}, totalToolCalls, chatterMem)
+			a.runPostTurn(ctx, msg, append(messages, asstMsg), []provider.Message{asstMsg}, totalToolCalls, chatterMem, sess)
 			return outReader
 		}
 
@@ -5589,7 +5671,7 @@ func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage)
 		// a redundant agent bubble. Mirrors the HandleMessage fix.
 		if authPrompted {
 			a.emitDone(ctx, sess)
-			a.runPostTurn(ctx, msg, messages, messages[turnBase:], totalToolCalls, chatterMem)
+			a.runPostTurn(ctx, msg, messages, messages[turnBase:], totalToolCalls, chatterMem, sess)
 			return a.stringStream("")
 		}
 
@@ -5636,7 +5718,7 @@ func (a *Agent) streamFinalDeliveryAfterCap(ctx context.Context, inboundMsg bus.
 		sess.Append(fallbackMsg)
 		emitEvent(ctx, ChatEvent{Type: "content", Data: map[string]any{"content": fallback, "metadata": capMeta}})
 		sess.CloseSteer()
-		a.runPostTurn(ctx, inboundMsg, append(messages, fallbackMsg), append(newMsgs, fallbackMsg), toolCallCount, chatterMem)
+		a.runPostTurn(ctx, inboundMsg, append(messages, fallbackMsg), append(newMsgs, fallbackMsg), toolCallCount, chatterMem, sess)
 		onDone()
 		return a.stringStream(fallback)
 	}
@@ -5682,7 +5764,7 @@ func (a *Agent) streamFinalDeliveryAfterCap(ctx context.Context, inboundMsg bus.
 				return
 			}
 		}
-		a.meterTokens(ctx, sess.Key(), streamUsage, 0)
+		a.meterTokens(ctx, sess, streamUsage, 0)
 		content := full.String()
 		// 逐 chunk 恢复(RestoreStreamReader)对跨 chunk 切裂的占位符
 		// 无能为力(整 token 正则要求完整 token 落在同一 chunk);落库前
@@ -5724,7 +5806,7 @@ func (a *Agent) streamFinalDeliveryAfterCap(ctx context.Context, inboundMsg bus.
 		// Fire PostTurn so AutoPersist (and any future PostTurn hook)
 		// runs on the streaming path too — see the no-tool-calls
 		// branch in HandleMessageStream for the rationale.
-		a.runPostTurn(ctx, inboundMsg, append(messages, finalMsg), append(newMsgs, finalMsg), toolCallCount, chatterMem)
+		a.runPostTurn(ctx, inboundMsg, append(messages, finalMsg), append(newMsgs, finalMsg), toolCallCount, chatterMem, sess)
 	}()
 	return outReader
 }
@@ -6092,15 +6174,6 @@ func (a *Agent) RegisteredTools() []tools.ToolInfo {
 // only enable poking at things the chatter shouldn't see. apply_patch
 // is also out (multi-file batch is agent-mode territory).
 //
-// Also notably absent: `memory_search`. It scans
-// <workspace>/memory/logs/*.jsonl, which chatbot mode never writes —
-// so the tool ALWAYS returns "No matching entries found" and the
-// model reads that as "I have no memory of you", overriding the
-// in-prompt MEMORY.md section it should have trusted. Removing it
-// forces the model to rely on the USER.md / MEMORY.md sections
-// rendered into the system prompt, which is the only persistence
-// path chatbot mode actually exposes.
-//
 // Notably absent — the `message` tool. The main reply is emitted via
 // the LLM's normal `content` channel (the gateway's task callback turns
 // that into an OutboundMessage automatically) and multi-bubble output
@@ -6111,6 +6184,16 @@ func (a *Agent) RegisteredTools() []tools.ToolInfo {
 // (cron-triggered greetings, multi-recipient broadcasts) should fall
 // back to `agent` mode or write a plugin.
 //
+// 03b 审计 #5 (2026-12-31): the three memory tools ARE included now. The
+// old note excluded memory_search because it scanned
+// <workspace>/memory/logs/*.jsonl — but since the DB-backed recall rewire
+// it queries conversation_summaries, which chatbot sessions write too
+// (idle sweep + /new persist summaries for every session). Excluding it
+// made chatbot agents structurally unable to recall cross-session
+// context, so the model defaulted to "I have no memory of you" despite a
+// populated memory store. Read-only recall tools are safe here; they
+// scope by agent, not by persona.
+//
 // Still absent: scheduling (create_cron_job), delegation (delegate_task),
 // start_app_preview — agent-loop machinery that doesn't belong in a
 // chat persona. Add new built-ins here only when they're universally
@@ -6120,6 +6203,12 @@ var chatbotBuiltinAllowlist = []string{
 	"tts",
 	"write_file",
 	"edit_file",
+	// Read-only cross-session recall: memory_search (summaries),
+	// memory_fetch (full summary bodies), fetch_messages (verbatim
+	// archive rows behind a pointer). See the audit note above.
+	"memory_search",
+	"memory_fetch",
+	"fetch_messages",
 	// set_timezone keeps "their local time" right for chat (greetings,
 	// "晚安" timing) — chatbots need it as much as full agents do.
 	"set_timezone",

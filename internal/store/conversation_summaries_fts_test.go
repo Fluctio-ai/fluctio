@@ -43,17 +43,35 @@ func TestSearchConversationSummariesFTSScanShape(t *testing.T) {
 		t.Fatalf("hits = %d (first topic %q), want 1 hit SQLite WAL 模式原理", len(hits), firstTopicOr(hits))
 	}
 
-	// Superseded rows drop out of FTS.
-	if err := db.MarkSummarySuperseded(ctx, "a1", ids[0], ids[1]); err != nil {
-		t.Fatalf("supersede: %v", err)
+	// 05 head-lift (拍板 2026-12-31 完整版): a query matching ONLY the
+	// superseded old row resolves to its ACTIVE head — the old row itself
+	// never surfaces, the head does (marked MatchedViaSuperseded). This is
+	// what makes old-wording queries ("退费") reach the current truth.
+	flipped, err := db.MarkSummarySupersededWithEvent(ctx, SupersedeEvent{AgentID: "a1", OldID: ids[0], NewID: ids[1]})
+	if err != nil || !flipped {
+		t.Fatalf("supersede: flipped=%v err=%v", flipped, err)
 	}
 	hits, err = db.SearchConversationSummariesFTS(ctx, "a1", "SQLite WAL", 10)
 	if err != nil {
 		t.Fatalf("fts after supersede: %v", err)
 	}
-	if len(hits) != 0 {
-		t.Fatalf("superseded row still surfaced: %d hits", len(hits))
+	if len(hits) != 1 || hits[0].ID != ids[1] || !hits[0].MatchedViaSuperseded {
+		t.Fatalf("old-wording query must lift to the active head %d (marked), got %d hits: %+v",
+			ids[1], len(hits), firstHitIDOrNone(hits))
 	}
+	for _, h := range hits {
+		if h.ID == ids[0] {
+			t.Fatalf("superseded row surfaced as itself")
+		}
+	}
+}
+
+func firstHitIDOrNone(hits []ConversationSummary) []int64 {
+	out := make([]int64, len(hits))
+	for i, h := range hits {
+		out[i] = h.ID
+	}
+	return out
 }
 
 func firstTopicOr(hits []ConversationSummary) string {

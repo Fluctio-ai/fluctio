@@ -11,13 +11,16 @@ import (
 // RecallDebugHit is one surfaced candidate in a recall debug event. Ranks and
 // Scores are keyed by retrieval lane ("fts", "vector", "rerank") so offline
 // analysis can replay per-lane rankings without re-running retrieval; HitType
-// names the dominant signal ("fts", "vector", "both", "rerank").
+// names the dominant signal ("fts", "vector", "both", "rerank"). Note carries
+// the 09 read-time conflict verdict ("demoted old version" / "possible conflict
+// with the user") — what was demoted and why, answerable without a re-run.
 type RecallDebugHit struct {
 	ID      string             `json:"id"`
 	Score   float64            `json:"score"` // final score on the gate's scale
 	HitType string             `json:"hit_type"`
 	Ranks   map[string]int     `json:"ranks,omitempty"`
 	Scores  map[string]float64 `json:"scores,omitempty"`
+	Note    string             `json:"note,omitempty"` // 09 conflict verdict ("" = clean hit)
 }
 
 // RecallDebugEvent records one recall call's funnel: how many candidates each

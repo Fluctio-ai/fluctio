@@ -60,6 +60,30 @@ type Session struct {
 	provider string
 	model    string
 
+	// memSnapshots holds the C3 session-start snapshot of the per-chatter
+	// memory files (chatterUID → file name → content), taken lazily on the
+	// first turn that asks (MemorySnapshot). The system prompt renders
+	// MEMORY.md / USER.md from this snapshot so AutoPersist rewrites
+	// mid-session never invalidate the system+tools cache breakpoint; new
+	// entries reach the model via the loop's tail [MEM-UPDATE] injection
+	// instead. Process-local: a restart re-snapshots on the next turn.
+	memSnapshots map[string]map[string]string
+
+	// lastUsage is the provider-reported usage of the most recent LLM call
+	// on this session (C4 双轨, 拍板 2026-12-31). The compaction trigger
+	// reads ContextUsed() off it: real usage beats the chars/4 estimate
+	// (which undercounts CJK 30-50%). Zero value = provider reports no
+	// usage → the trigger falls back to the estimate.
+	lastUsage provider.Usage
+
+	// usedWindow keeps the per-turn context footprints (ContextUsed at
+	// turn start = the previous turn's final usage), newest last, capped
+	// at usedWindowCap samples. The C4 anti-thrash gate (拍板 2026-12-31:
+	// 连续两轮 used 增长确认) reads the net growth across this window; a
+	// flat window means the context is not actually growing and a
+	// threshold crossing was usage noise, not growth.
+	usedWindow []int
+
 	// parentSessionKey / parentForkSeq mark this session as a fork: it
 	// inherits the parent's session_messages archive[0..parentForkSeq]
 	// as a read-only prefix merged into LLM context + history at read
@@ -991,6 +1015,79 @@ func (s *Session) GetMessages() []provider.Message {
 	msgs := make([]provider.Message, len(s.Messages))
 	copy(msgs, s.Messages)
 	return msgs
+}
+
+// MemorySnapshot returns the session-start snapshot of the per-chatter
+// memory files (C3, 拍板 2026-12-31). The snapshot is taken once per
+// (session, chatter) — on the first turn that asks — and stays fixed for
+// the lifetime of the in-process session, so the system prompt renders
+// byte-stable MEMORY.md / USER.md across turns no matter how often
+// AutoPersist rewrites them. `load` runs only on that first call; pass the
+// live reads there. chatterUID keys the snapshot because a shared session
+// can serve several chatters with per-chatter files.
+func (s *Session) MemorySnapshot(chatterUID string, load func() map[string]string) map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.memSnapshots == nil {
+		s.memSnapshots = map[string]map[string]string{}
+	}
+	if snap, ok := s.memSnapshots[chatterUID]; ok {
+		return snap
+	}
+	snap := load()
+	if snap == nil {
+		snap = map[string]string{}
+	}
+	s.memSnapshots[chatterUID] = snap
+	return snap
+}
+
+// SetLastUsage records the provider-reported usage of the most recent LLM
+// call (C4). Call after every successful LLM response on this session.
+func (s *Session) SetLastUsage(u provider.Usage) {
+	s.mu.Lock()
+	s.lastUsage = u
+	s.mu.Unlock()
+}
+
+// LastUsage returns the most recent provider-reported usage; the zero
+// value means the provider reports no usage (or nothing has been recorded
+// yet) and the caller must fall back to estimation.
+func (s *Session) LastUsage() provider.Usage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastUsage
+}
+
+// usedWindowCap bounds the C4 growth window: 4 samples cover the 3-point
+// net-growth check with one spare, so a single anomalous sample can't
+// erase the trend.
+const usedWindowCap = 4
+
+// RecordTurnUsage pushes one per-turn context footprint (call at turn
+// start with the PREVIOUS turn's final ContextUsed) into the C4 growth
+// window. Zero samples (usage-less providers) are ignored — the gate
+// only ever confirms on real data.
+func (s *Session) RecordTurnUsage(used int) {
+	if used <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.usedWindow = append(s.usedWindow, used)
+	if len(s.usedWindow) > usedWindowCap {
+		s.usedWindow = s.usedWindow[len(s.usedWindow)-usedWindowCap:]
+	}
+}
+
+// UsageWindow returns a copy of the per-turn footprint window, oldest
+// first.
+func (s *Session) UsageWindow() []int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]int, len(s.usedWindow))
+	copy(out, s.usedWindow)
+	return out
 }
 
 // activeTurns counts every in-flight HandleMessage turn across all

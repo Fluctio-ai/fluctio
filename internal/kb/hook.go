@@ -2,18 +2,27 @@ package kb
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/fluctio-ai/fluctio/internal/memtrust"
 	"github.com/fluctio-ai/fluctio/internal/provider"
 )
 
 // HookContext is a subset of the agent's HookContext that KB needs.
 type HookContext struct {
-	Messages           []provider.Message
-	Source             string
+	Messages []provider.Message
+	Source   string
+	// SessionKey identifies the conversation this request belongs to. The
+	// cross-turn injection-reuse bookkeeping (C2) keys its per-session
+	// state on it; empty collapses all sessions onto one state (tests).
+	SessionKey string
 	// ChatOnly mirrors the session's pure-conversation flag: when true,
 	// "always" recall lanes degrade to keyword-triggered (disabled lanes
 	// stay disabled) so brainstorming turns stay quiet unless the user
@@ -76,12 +85,37 @@ type MemoryRecallHit struct {
 	// (legacy producers / tests that only care about the summary).
 	SessionKey string
 	Segments   [][2]int
+	// Trust + time labels (07/08, 拍板 2026-12-31): Basis is the raw
+	// stored value ('' = legacy → user_stated); Kind is "durable" /
+	// "episodic"; UpdatedAt is the incremental-rewrite time (zero → the
+	// renderer skips the date). assistant_inferred entries are filtered
+	// out of the [MEM] lane entirely by the hook (07-2).
+	Basis     string
+	Kind      string
+	UpdatedAt time.Time
+}
+
+// FactHit is one current-value scalar for the [MEM] block's deterministic
+// fact lane (06A 召回: [MEM] 多一路"当前生效事实"). Facts render as
+// [FACT] key = value lines AFTER the summary items — current values beat
+// narrative for scalar questions.
+type FactHit struct {
+	Key       string
+	Scope     string
+	Value     string
+	Basis     string
+	UpdatedAt time.Time
 }
 
 // MemoryAutoSearcher recalls conversation summaries for the memory lane.
 // The agent manager wires this over the store's FTS path (precise lexical
 // match; superseded rows filtered inside the store).
 type MemoryAutoSearcher func(ctx context.Context, agentID, query string, limit int) ([]MemoryRecallHit, error)
+
+// FactsSearcher recalls the 06A current-value scalars for the [MEM] block's
+// deterministic fact lane. Optional (variadic in AutoQueryHook); nil/unset
+// keeps the pre-facts behavior.
+type FactsSearcher func(ctx context.Context, agentID, query string, limit int) ([]FactHit, error)
 
 // QueryRewriter judges and rewrites the raw last-user-message before any
 // auto-recall lane searches: one cheap LLM call returns whether the
@@ -131,7 +165,15 @@ type QueryRewriter func(ctx context.Context, messages []provider.Message, query 
 // itself (no bookkeeping to drift), so a changed recall or a block
 // removed by compaction simply fails to match and injects as before.
 // Strict mode never injects a block and stays exempt.
-func AutoQueryHook(store *KBStore, agentID string, cfgFn func() AutoQueryCfg, memSearch MemoryAutoSearcher, rewriter QueryRewriter) func(context.Context, *HookContext) {
+//
+// C2 cross-turn reuse (拍板 2026-12-31), layered on that dedup: when the
+// block matches the IMMEDIATELY previous turn's injection and that turn's
+// synthetic pair is still visible in history, a one-line "沿用上一轮注入"
+// notice replaces the full block — once per identical stretch, never
+// twice in a row. Independently, a synthetic pair is persisted only for a
+// changed recall batch (memory lane: summary ids; KB lane: result
+// digest), so re-recalling the same hits never grows the history.
+func AutoQueryHook(store *KBStore, agentID string, cfgFn func() AutoQueryCfg, memSearch MemoryAutoSearcher, rewriter QueryRewriter, factsSearcher ...FactsSearcher) func(context.Context, *HookContext) {
 	var lastQuery string
 	// lastQueryEmpty/lastMemQueryEmpty track "this query was already run and
 	// returned zero hits" — a zero-hit lane injects no [KB]/[MEM] message, so
@@ -146,6 +188,10 @@ func AutoQueryHook(store *KBStore, agentID string, cfgFn func() AutoQueryCfg, me
 	// judge call.
 	var lastRewriteQuery, lastRewriteResult string
 	var lastRewriteNeed bool
+	// C2 per-session injection states (digests, reuse flags, persisted
+	// pair identities). Scoped to this hook closure — one agent, all its
+	// sessions.
+	states := &injectStateRegistry{states: map[string]*sessionInjectState{}}
 	return func(ctx context.Context, hc *HookContext) {
 		cfg := cfgFn()
 		slog.Debug("kb auto-query hook", "agent", agentID, "enabled", cfg.Enabled, "mode", cfg.AutoMode, "store_nil", store == nil, "source", hc.Source)
@@ -271,7 +317,7 @@ func AutoQueryHook(store *KBStore, agentID string, cfgFn func() AutoQueryCfg, me
 				memLimit = 3
 			}
 			// Hard cap: each hit injects up to ~300 bytes (per-item clip
-			// in injectMEMContext), so an unclamped config (e.g. 50)
+			// in renderMEMBlock), so an unclamped config (e.g. 50)
 			// would push 15KB of [MEM] context into every qualifying
 			// turn. 10 matches the memory_search tool's own hard cap.
 			if memLimit > 10 {
@@ -283,33 +329,70 @@ func AutoQueryHook(store *KBStore, agentID string, cfgFn func() AutoQueryCfg, me
 			// A failed search is not memoized as empty — later iterations
 			// should retry it.
 			lastMemQuery = query
-			lastMemQueryEmpty = memErr == nil && len(memHits) == 0
+			if memErr == nil {
+				// 07-2 (拍板 2026-12-31): assistant_inferred entries NEVER
+				// ride the automatic [MEM] lane — an unconfirmed inference
+				// injected proactively is how memory hallucinations start.
+				// They stay visible via explicit memory_search, labeled.
+				confirmed := memHits[:0:0]
+				for _, h := range memHits {
+					if !memtrust.IsAssistantInferred(h.Basis) {
+						confirmed = append(confirmed, h)
+					}
+				}
+				memHits = confirmed
+				lastMemQueryEmpty = len(memHits) == 0
+			} else {
+				lastMemQueryEmpty = false
+			}
 			if memErr != nil {
 				slog.Debug("kb auto-query memory lane failed", "agent", agentID, "error", memErr)
 			} else if len(memHits) > 0 {
-				// Consecutive-turn dedup: if the block this turn would inject
-				// is byte-identical to one already in the request, the model
-				// already sees this content — skip the injection and the
-				// synthetic pair so the request prefix stays byte-stable. The
-				// exact-content match needs no bookkeeping: a changed recall
-				// or a block removed by compaction simply fails to match.
-				if messagesContainExact(hc.Messages, renderMEMBlock(memHits)) {
-					slog.Debug("kb auto-query memory lane dedup", "agent", agentID, "query", searchQuery, "hits", len(memHits))
-				} else {
-					injectMEMContext(hc, memHits)
-					// json.Marshal, not %q: control characters and invalid
-					// UTF-8 would produce \xNN escapes JSON rejects.
-					memArgs, _ := json.Marshal(struct {
-						Query string `json:"query"`
-						Limit int    `json:"limit"`
-					}{searchQuery, memLimit})
-					hc.SyntheticToolCalls = append(hc.SyntheticToolCalls, SyntheticToolCall{
-						Name:   "memory_search",
-						Args:   string(memArgs),
-						Result: buildMemoryResultSummary(memHits),
-					})
-					slog.Info("kb auto-query memory lane", "agent", agentID, "query", searchQuery, "hits", len(memHits))
+				// 06A fact lane: fetched only when a [MEM] block will render;
+				// empty or failed summary searches have no facts consumer.
+				var facts []FactHit
+				if len(factsSearcher) > 0 && factsSearcher[0] != nil {
+					if got, ferr := factsSearcher[0](ctx, agentID, searchQuery, 3); ferr == nil {
+						facts = got
+					}
 				}
+				// C1/C2 injection decision (拍板 2026-12-31). Three cases:
+				//
+				// 1. Within-turn dedup: the block this turn already injected
+				//    is still in the request (ReAct iteration 2+) — skip.
+				//    Exact-content match needs no bookkeeping: a changed
+				//    recall or a block removed by compaction fails to match.
+				// 2. Cross-turn reuse (once, immediately previous turn
+				//    only): the block renders byte-identical to the last
+				//    injection AND the persisted synthetic memory_search
+				//    pair is still visible in history — send a one-line
+				//    "沿用上一轮注入" notice instead of the full block.
+				// 3. Full injection. The synthetic pair is Append'ed only
+				//    when the recall batch (summary ids) changed — the same
+				//    batch never duplicates its pair in history (C2: 只记
+				//    一次); the ephemeral full block keeps the model covered.
+				block := renderMEMBlock(memHits, facts)
+				digest := blockDigest(block)
+				st := states.stateFor(hc.SessionKey)
+				switch st.mem.decide(hc.Messages, block, digest, true) {
+				case injectDuplicate:
+					slog.Debug("kb auto-query memory lane dedup", "agent", agentID, "query", searchQuery, "hits", len(memHits))
+				case injectReuse:
+					insertContextMessage(hc, "[MEM]", fmt.Sprintf(
+						"[MEM] （本轮召回的 %d 条记忆与上一轮注入完全相同，沿用上一轮内容与 fetch_messages 指针，不再重复列出。）", len(memHits)))
+					st.mem.reused = true
+					slog.Info("kb auto-query memory lane reuse", "agent", agentID, "query", searchQuery, "hits", len(memHits), "reuse_count", states.countReuse("mem"))
+				default:
+					insertContextMessage(hc, "[MEM]", block)
+					if ids := memHitIDsKey(memHits); st.mem.batchKey != ids {
+						st.mem.batchKey = ids
+						st.mem.pairText = buildMemoryResultSummary(memHits)
+						hc.SyntheticToolCalls = append(hc.SyntheticToolCalls,
+							syntheticSearchCall("memory_search", searchQuery, memLimit, st.mem.pairText))
+					}
+					st.mem.markInjected(digest)
+				}
+				slog.Info("kb auto-query memory lane", "agent", agentID, "query", searchQuery, "hits", len(memHits))
 			}
 		}
 
@@ -387,42 +470,44 @@ func AutoQueryHook(store *KBStore, agentID string, cfgFn func() AutoQueryCfg, me
 			citations, sources := numberKBResults(results)
 			hc.KnowledgeSources = sources
 
-			// Consecutive-turn dedup, same contract as the memory lane: if
-			// the [KB] block this turn would inject is byte-identical to one
-			// already in the request, skip the injection and the synthetic
-			// pair (the old block's [K#] numbering stays valid — the ordering
-			// matched, so these sources equal the old block's). Strict mode
-			// never injects a [KB] block, so it has nothing to dedupe
-			// against — and must still produce its prebuilt answer, so it
-			// stays exempt (short-circuited here, no wasted render).
-			if cfg.SearchMode != "strict" && messagesContainExact(hc.Messages, renderKBBlock(results, citations)) {
+			// C1/C2 injection decision, mirroring the memory lane (拍板
+			// 2026-12-31): within-turn exact dedup (strict exempt), then
+			// the one-shot cross-turn reuse ("沿用上一轮注入"), then full
+			// injection with the synthetic pair persisted only for a changed
+			// result batch — identical results never duplicate their
+			// knowledgebase_search pair in history.
+			block := renderKBBlock(results, citations)
+			digest := blockDigest(block)
+			st := states.stateFor(hc.SessionKey)
+			strict := cfg.SearchMode == "strict"
+			switch st.kb.decide(hc.Messages, block, digest, !strict) {
+			case injectDuplicate:
 				slog.Debug("kb auto-query dedup", "agent", agentID, "query", searchQuery, "results", len(results))
-				return
+			case injectReuse:
+				insertContextMessage(hc, "[KB]", fmt.Sprintf(
+					"[KB] （本轮检索到的 %d 条结果与上一轮注入完全相同，沿用上一轮内容与 [K#] 引用编号，不再重复列出。）", len(results)))
+				st.kb.reused = true
+				slog.Info("kb auto-query reuse", "agent", agentID, "query", searchQuery, "results", len(results), "reuse_count", states.countReuse("kb"))
+			default:
+				// Strict mode never injects a [KB] block (the prebuilt
+				// answer below is the whole response) — only the pair.
+				if !strict {
+					insertContextMessage(hc, "[KB]", block)
+				}
+				if st.kb.digest != digest {
+					pairText := buildToolResultSummary(results, citations)
+					st.kb.pairText = pairText
+					hc.SyntheticToolCalls = append(hc.SyntheticToolCalls,
+						syntheticSearchCall("knowledgebase_search", searchQuery, wikiLimit+ftLimit, pairText))
+				}
+				st.kb.markInjected(digest)
 			}
-
-			// json.Marshal (not a hand-built format string): the rewritten or
-			// raw user query is untrusted text — a literal quote or backslash
-			// in it produced invalid JSON that strict providers choke on when
-			// replaying history.
-			kbArgs, _ := json.Marshal(struct {
-				Query string `json:"query"`
-				Limit int    `json:"limit"`
-			}{searchQuery, wikiLimit + ftLimit})
-			hc.SyntheticToolCalls = append(hc.SyntheticToolCalls, SyntheticToolCall{
-				Name:   "knowledgebase_search",
-				Args:   string(kbArgs),
-				Result: buildToolResultSummary(results, citations),
-			})
-			switch cfg.SearchMode {
-			case "strict":
+			if strict {
 				content := buildKBAnswer(results, searchQuery)
 				hc.PrebuiltContent = content
 				hc.SkipLLM = true
-				return
-			default: // augment
-				injectKBContext(hc, results, citations)
-				return
 			}
+			return
 		}
 
 		// No results — apply emptyAction.
@@ -469,16 +554,22 @@ func numberKBResults(results []KBResult) (citations []string, sources []Knowledg
 
 func extractLastUserMessage(msgs []provider.Message) string {
 	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role == "user" {
-			return msgs[i].Content
+		m := msgs[i]
+		// Only genuine user turns drive the lanes. Runtime-injected
+		// user-role messages ([MEM]/[KB] blocks, reuse notices) ride at the
+		// request tail since C1 and would otherwise be picked up as the
+		// "last user message" on the next ReAct iteration — the block text
+		// is not a query.
+		if m.Role == "user" && m.Origin == provider.OriginUser {
+			return m.Content
 		}
 	}
 	return ""
 }
 
 // messagesContainPrefixed reports whether any message in msgs starts with
-// the given lane marker ("[KB]" / "[MEM]"). injectKBContext and
-// injectMEMContext prefix every injection with their marker, so a prefix
+// the given lane marker ("[KB]" / "[MEM]"). Every injection carries its
+// lane's marker as its prefix, so a prefix
 // scan is enough to confirm the previously injected context is still in
 // scope for the current conversation.
 func messagesContainPrefixed(msgs []provider.Message, prefix string) bool {
@@ -504,25 +595,34 @@ func messagesContainExact(msgs []provider.Message, content string) bool {
 	return false
 }
 
-// insertContextMessage places msg right after a leading system message
-// (or first when there is none), replacing any previous injection carrying
-// the same marker — context blocks never stack across ReAct iterations.
-func insertContextMessage(hc *HookContext, marker string, msg provider.Message) {
-	insertAt := 0
-	if len(hc.Messages) > 0 && hc.Messages[0].Role == "system" {
-		insertAt = 1
-	}
+// insertContextMessage appends a runtime-injected message carrying content
+// at the END of the request — after the current turn's user message —
+// replacing any previous injection carrying the same marker (context
+// blocks never stack across ReAct iterations).
+//
+// C1 (cache rescue, 拍板 2026-12-31): the block rides at the tail instead
+// of after the system prompt. The volatile part of every request is the
+// injection's content (recall results change turn to turn); parked at
+// index 1 it invalidated the messages-layer prefix on every turn. At the
+// tail, everything before the block (system + persisted history) stays
+// byte-stable across turns, so the provider's prefix cache covers the
+// whole conversation and only the tail message re-pays full price.
+func insertContextMessage(hc *HookContext, marker, content string) {
 	var filtered []provider.Message
-	filtered = append(filtered, hc.Messages[:insertAt]...)
-	for _, m := range hc.Messages[insertAt:] {
+	for _, m := range hc.Messages {
 		if !strings.HasPrefix(m.Content, marker) {
 			filtered = append(filtered, m)
 		}
 	}
-	tail := make([]provider.Message, len(filtered)-insertAt)
-	copy(tail, filtered[insertAt:])
-	hc.Messages = append(filtered[:insertAt:insertAt], msg)
-	hc.Messages = append(hc.Messages, tail...)
+	// Runtime injection, not a user turn: keeps the block out of web
+	// history, the FTS index, the diary, and the auto-persist /
+	// auto-title turn counts. The synthetic search pair emitted alongside
+	// it is the visible form.
+	hc.Messages = append(filtered, provider.Message{
+		Role:    "user",
+		Content: content,
+		Origin:  provider.OriginInjected,
+	})
 }
 
 // memoryRecallDirective is the framing both memory surfaces share — the
@@ -532,13 +632,17 @@ func insertContextMessage(hc *HookContext, marker string, msg provider.Message) 
 // renderings of the same hits in the same request cannot drift apart.
 const memoryRecallDirective = "Entries that record how this user wants things done are durable preferences: apply them to your current work by default, unless the user's latest message overrides them."
 
+// UnconfirmedMemoryDirective and the trust/time labels live in the shared
+// leaf package memtrust so the [MEM] block, the memory_search tool and the
+// system prompt all render the identical wording.
+
 // renderMEMBlock renders the [MEM]-prefixed context message body for the
 // recalled memories. Deterministic in hits — the property the dedup's
 // exact-content match relies on.
-func renderMEMBlock(hits []MemoryRecallHit) string {
+func renderMEMBlock(hits []MemoryRecallHit, facts []FactHit) string {
 	var sb strings.Builder
 	sb.WriteString("[MEM] Memories recalled from past conversations with this user (summaries, not verbatim quotes). " +
-		memoryRecallDirective +
+		memoryRecallDirective + " " + memtrust.UnconfirmedMemoryDirective +
 		" To read the exact messages behind an item, call fetch_messages with its session_key/segments pointer. If you need more memories, call memory_search.\n\n")
 	// Total budget on top of the per-item clip: even clipped, a large hit
 	// set can inject several KB into every qualifying turn. Stop at the
@@ -552,6 +656,7 @@ func renderMEMBlock(hits []MemoryRecallHit) string {
 			content = softClipUTF8(content, 300) + "..."
 		}
 		item := fmt.Sprintf("--- [M%d] %s ---\n%s\n", i+1, h.Topic, content)
+		item += memtrust.BasisTimeLabel(h.Kind, h.Basis, h.UpdatedAt) + "\n"
 		if p := memoryPointer(h); p != "" {
 			item += p + "\n"
 		}
@@ -561,6 +666,12 @@ func renderMEMBlock(hits []MemoryRecallHit) string {
 			break
 		}
 		sb.WriteString(item)
+	}
+	// 06A deterministic fact lane: current values render after the summary
+	// items, outside the per-item budget (facts are tiny and authoritative
+	// for scalar questions).
+	for _, f := range facts {
+		sb.WriteString(memtrust.FactLine(f.Key, f.Value, f.Basis, f.Scope, f.UpdatedAt) + "\n")
 	}
 	return sb.String()
 }
@@ -579,19 +690,135 @@ func memoryPointer(h MemoryRecallHit) string {
 	return fmt.Sprintf("[session_key=%s segments=%s]", h.SessionKey, strings.Join(parts, ","))
 }
 
-// injectMEMContext inserts a [MEM]-prefixed context message carrying the
-// recalled memories, replacing any previous [MEM] injection (no stacking
-// across ReAct iterations). Parallel to injectKBContext.
-func injectMEMContext(hc *HookContext, hits []MemoryRecallHit) {
-	insertContextMessage(hc, "[MEM]", provider.Message{
-		Role:    "user",
-		Content: renderMEMBlock(hits),
-		// Runtime injection, not a user turn: keeps the block out of web
-		// history, the FTS index, the diary, and the auto-persist /
-		// auto-title turn counts. The synthetic memory_search pair emitted
-		// alongside it is the visible form.
-		Origin: provider.OriginInjected,
-	})
+// blockDigest is the C2 reuse key: sha256 of the exact bytes the model
+// would see. Deterministic renderers make equal digests mean equal content.
+func blockDigest(block string) string {
+	sum := sha256.Sum256([]byte(block))
+	return hex.EncodeToString(sum[:])
+}
+
+// syntheticSearchCall builds the persisted search pair shared by the MEM and
+// KB lanes. json.Marshal keeps untrusted query text valid for strict providers.
+func syntheticSearchCall(name, query string, limit int, result string) SyntheticToolCall {
+	args, _ := json.Marshal(struct {
+		Query string `json:"query"`
+		Limit int    `json:"limit"`
+	}{query, limit})
+	return SyntheticToolCall{Name: name, Args: string(args), Result: result}
+}
+
+// memHitIDsKey renders the recall batch identity: the summary row ids whose
+// synthetic memory_search pair is already persisted in history. Same ids →
+// the pair is never Append'ed again (C2: 只记一次), no matter how many
+// turns re-recall the same batch.
+func memHitIDsKey(hits []MemoryRecallHit) string {
+	parts := make([]string, len(hits))
+	for i, h := range hits {
+		parts[i] = fmt.Sprint(h.ID)
+	}
+	return strings.Join(parts, ",")
+}
+
+// laneInjectState is one lane's C2 bookkeeping: what the previous turn
+// injected (digest), whether the one-shot reuse was already spent, and
+// which recall/search batch already has its synthetic pair persisted.
+type laneInjectState struct {
+	digest   string // digest of the last block injected
+	batchKey string // batch identity of the last persisted synthetic pair ([MEM]: summary ids; [KB]: the digest)
+	pairText string // exact synthetic pair result text (reuse visibility probe)
+	reused   bool   // the one-consecutive-reuse allowance is spent
+}
+
+type laneInjectDecision int
+
+const (
+	injectFull laneInjectDecision = iota
+	injectDuplicate
+	injectReuse
+)
+
+// decide centralizes the C2 policy shared by the MEM and KB lanes. Strict KB
+// responses disable dedup/reuse but still use the same full-injection path.
+func (l *laneInjectState) decide(msgs []provider.Message, block, digest string, allowDedup bool) laneInjectDecision {
+	if allowDedup && messagesContainExact(msgs, block) {
+		return injectDuplicate
+	}
+	if allowDedup && l.canReuse(msgs, digest) {
+		return injectReuse
+	}
+	return injectFull
+}
+
+// canReuse reports the one-shot cross-turn reuse: this turn's block renders
+// byte-identical to the previous injection AND that turn's persisted pair
+// is still visible in history. When this turn's recall renders byte-identical
+// to the immediately previous turn's, the full block is not re-sent — the
+// model reads the content from the persisted synthetic pair in history.
+func (l *laneInjectState) canReuse(msgs []provider.Message, digest string) bool {
+	return !l.reused && l.digest == digest && l.pairText != "" && messagesContainExact(msgs, l.pairText)
+}
+
+// markInjected records a full injection (or a strict-mode pair) of digest.
+func (l *laneInjectState) markInjected(digest string) {
+	l.digest = digest
+	l.reused = false
+}
+
+// sessionInjectState is the per-session C2 state, one lane each.
+type sessionInjectState struct {
+	mem laneInjectState
+	kb  laneInjectState
+}
+
+// injectStateRegistry holds the per-session C2 states for ONE AutoQueryHook
+// closure (per agent). Hooks of different agents are independent; within an
+// agent, distinct sessions may fire concurrently, so the map is
+// mutex-guarded. State is process-local: a restart re-persists one
+// duplicate pair at worst — the accepted tradeoff vs. persisting digests
+// into the session.
+type injectStateRegistry struct {
+	mu     sync.Mutex
+	states map[string]*sessionInjectState
+	// C6 observability counters (拍板 2026-12-31): how often the reuse
+	// notice replaced a full block. Emitted on each reuse event so the
+	// count is greppable from logs alongside the llm_call_diag cache
+	// metrics.
+	memReuses int
+	kbReuses  int
+}
+
+// maxTrackedSessions bounds the registry: a long-running agent would
+// otherwise keep one state (holding the persisted pair texts) for every
+// session key that ever fired a lane. Past the cap everything resets — an
+// evicted session at worst re-persists one synthetic pair, the same trade
+// a restart already makes.
+const maxTrackedSessions = 256
+
+// stateFor returns (creating if needed) the C2 state for a session key.
+func (r *injectStateRegistry) stateFor(sessionKey string) *sessionInjectState {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st, ok := r.states[sessionKey]
+	if !ok {
+		if len(r.states) >= maxTrackedSessions {
+			r.states = map[string]*sessionInjectState{}
+		}
+		st = &sessionInjectState{}
+		r.states[sessionKey] = st
+	}
+	return st
+}
+
+// countReuse bumps and returns the lane's cumulative reuse count.
+func (r *injectStateRegistry) countReuse(lane string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if lane == "kb" {
+		r.kbReuses++
+		return r.kbReuses
+	}
+	r.memReuses++
+	return r.memReuses
 }
 
 // buildMemoryResultSummary renders the memory lane's synthetic
@@ -739,15 +966,6 @@ func renderKBBlock(results []KBResult, citations []string) string {
 		sb.WriteString("When you use a fact from the sources above, cite it inline with the bracketed id.\n\n")
 	}
 	return sb.String()
-}
-
-func injectKBContext(hc *HookContext, results []KBResult, citations []string) {
-	insertContextMessage(hc, "[KB]", provider.Message{
-		Role:    "user",
-		Content: renderKBBlock(results, citations),
-		// Same as the [MEM] injection: runtime context, not a user turn.
-		Origin: provider.OriginInjected,
-	})
 }
 
 func indicatorNotFoundMsg() string {

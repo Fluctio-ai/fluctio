@@ -499,6 +499,29 @@ export type DiagReportEntry = {
   time: string;
 };
 
+// DiagCacheMetrics is the C6 panel payload (拍板 2026-12-31): prompt-cache
+// health over a window — the hit ratio the cache-rescue work is judged by,
+// and the per-call prefix-write volume (what each prefix break costs).
+export type DiagCacheMetrics = {
+  days: number;
+  calls: number;
+  cacheHitRatio: number;
+  avgCacheCreation: number;
+};
+
+export async function fetchDiagCacheMetrics(
+  opts: { days: number; agentId?: string; signal?: AbortSignal },
+): Promise<DiagCacheMetrics> {
+  const q = new URLSearchParams({ days: String(opts.days) });
+  if (opts.agentId?.trim()) q.set("agentId", opts.agentId.trim());
+  const res = await apiFetch(`/api/diag/cache-metrics?${q.toString()}`, { signal: opts.signal });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error((body as { error?: string } | null)?.error || `HTTP ${res.status}`);
+  }
+  return (await res.json()) as DiagCacheMetrics;
+}
+
 export async function listDiagReports(): Promise<DiagReportEntry[]> {
   const res = await apiFetch("/api/diag/reports");
   if (!res.ok) return [];
